@@ -128,7 +128,10 @@ jobs:
         # default-features = false, so it is not compiled in. 0548 is in `ZipStreamReader`,
         # which the updater does not use (it extracts with `ZipArchive`).
         # REMOVE when tauri-plugin-updater ships zip >= 9 (re-run `cargo audit` to confirm).
-        run: cargo audit --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429 --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0548
+        # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 IFMA backend): the 5.x copy is on the patched 5.1; the 4.1.3
+        # left comes from pulsar-core's spake2 0.4. 4.1.3 compiles that backend only on a nightly compiler
+        # (`#[cfg(nightly)]`), and this app builds on stable. REMOVE when spake2 moves to curve25519-dalek 5.x.
+        run: cargo audit --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429 --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0548 --ignore RUSTSEC-2026-0620
 
       - name: Stop the whole run (a job failed)
         if: failure()
