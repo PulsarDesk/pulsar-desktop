@@ -162,8 +162,10 @@ impl CaptureDevice {
 		// Create the device on the adapter that OWNS this output. DRIVER_TYPE_UNKNOWN is
 		// mandatory when you pass a specific adapter (HARDWARE would assert).
 		let (device, context) = Self::create_device(&adapter)?;
-		let want_hdr = want_hdr
-			&& adapter.GetDesc1().map(|d| d.VendorId == 0x10DE).unwrap_or(false);
+		// HDR capture on any adapter: NVENC (same device) and the display GPU's own Media Foundation
+		// HEVC Main10 encoder both take the FP16 frames; an encoder that cannot makes lib.rs
+		// rebuild this output in SDR.
+		let want_hdr = want_hdr;
 
 		// SetMaximumFrameLatency(1): never let the GPU queue more than one frame — keeps
 		// capture→encode latency minimal. It lives on IDXGIDevice1 (NOT the base

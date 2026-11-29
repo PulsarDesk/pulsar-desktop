@@ -5,6 +5,7 @@
 fn main() {
 	print!("{}", pulsar_capture::mf_report());
 	println!("mf_codecs (non-NVIDIA display GPU): {:?}", pulsar_capture::mf_codecs());
+	println!("mf_hevc_main10 (HDR10 through Media Foundation): {}", pulsar_capture::mf_hevc_main10());
 }
 
 #[cfg(not(windows))]

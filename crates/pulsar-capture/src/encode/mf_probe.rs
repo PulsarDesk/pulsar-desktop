@@ -6,6 +6,7 @@
 use std::ffi::c_void;
 
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use windows::core::Interface;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::VARIANT;
 
@@ -134,6 +135,71 @@ pub fn mf_codecs() -> &'static [Codec] {
 		super::cap_dbg(&format!("mf_codecs: {out:?} (adapters {vendors:04X?})"));
 		out
 	})
+}
+
+/// Whether a non-NVIDIA display GPU of this machine encodes HEVC Main10 from P010 through Media
+/// Foundation (the HDR10 stream of the `dxgi-mf` path, `encode/mf.rs`): its HEVC MFT takes a Main10
+/// output type with the BT.2020 / PQ tags and a P010 input type. Cached for the process.
+pub fn mf_hevc_main10() -> bool {
+	use std::sync::OnceLock;
+	static CACHE: OnceLock<bool> = OnceLock::new();
+	*CACHE.get_or_init(|| unsafe {
+		let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+		if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
+			return false;
+		}
+		let vendors: Vec<u32> = hardware_vendors().into_iter().filter(|v| *v != 0x10DE).collect();
+		let only = hardware_vendors().len() == 1;
+		let mut ok = false;
+		let mut why = String::new();
+		for &ven in &vendors {
+			let Some(m) = mft_for_vendor(hardware_mfts(Codec::H265), ven, only) else { continue };
+			match main10_types(&m) {
+				Ok(()) => {
+					ok = true;
+					why = m.name.clone();
+					break;
+				}
+				Err(e) => why = format!("{}: {e}", m.name),
+			}
+		}
+		let _ = MFShutdown();
+		super::cap_dbg(&format!("mf_hevc_main10: {ok} ({why})"));
+		ok
+	})
+}
+
+/// Main10 out + P010 in on a fresh instance of `m` (shut down after).
+unsafe fn main10_types(m: &HwMft) -> Result<(), String> {
+	let t: IMFTransform = m.activate.ActivateObject().map_err(|e| format!("activate: {e}"))?;
+	if let Ok(a) = t.GetAttributes() {
+		let _ = a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+	}
+	let r = (|| -> Result<(), String> {
+		let (w, h, fps) = (1920u32, 1080u32, 60u32);
+		let pack = |hi: u32, lo: u32| ((hi as u64) << 32) | lo as u64;
+		let out = MFCreateMediaType().map_err(|e| e.to_string())?;
+		out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+		out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC).map_err(|e| e.to_string())?;
+		out.SetUINT32(&MF_MT_AVG_BITRATE, 20_000_000).map_err(|e| e.to_string())?;
+		out.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)).map_err(|e| e.to_string())?;
+		out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1)).map_err(|e| e.to_string())?;
+		out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
+		out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_10.0 as u32).map_err(|e| e.to_string())?;
+		t.SetOutputType(0, &out, 0).map_err(|e| format!("Main10 output type: {e}"))?;
+		let inp = MFCreateMediaType().map_err(|e| e.to_string())?;
+		inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+		inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010).map_err(|e| e.to_string())?;
+		inp.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)).map_err(|e| e.to_string())?;
+		inp.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1)).map_err(|e| e.to_string())?;
+		inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
+		t.SetInputType(0, &inp, 0).map_err(|e| format!("P010 input type: {e}"))?;
+		Ok(())
+	})();
+	if let Ok(s) = t.cast::<IMFShutdown>() {
+		let _ = s.Shutdown();
+	}
+	r
 }
 
 /// The `ICodecAPI` knobs the encoder questions turn on, with their names.

@@ -276,9 +276,17 @@ CLI cannot be asked for one) and no RFI. Now `make_on_stream` starts the native 
 - **Colour / HDR / 4:4:4** (wip/all merge): the VideoProcessor converts BT.709 limited
   (`d3d::set_sdr_colour_spaces`) and both media types carry the BT.709 limited attributes
   (`set_type_with_colour`; an MFT that rejects them gets the type again without — see "Colour
-  space"). The path is 8-bit 4:2:0: an HDR10 or 4:4:4 request streams SDR 4:2:0 here
-  (`start_capture_encode`: `mf_only` plans neither). Its RTP goes through the shared
-  `RtpEgress` (1136-byte packets, `rtp::MTU` = pulsar-core `RTP_MAX_PACKET`).
+  space"). 4:4:4 requests stream 4:2:0 here. **HDR10** (2026-11-29, LOCAL, measured on the
+  Snapdragon laptop to the PS5): HEVC only — DXGI duplicates the HDR monitor as FP16 (no
+  longer NVIDIA-only), `hdr_conv.rs` writes P010 BT.2020 PQ (one converter per encode surface)
+  and the MFT encodes HEVC Main10 (`eAVEncH265VProfile_Main_420_10`, P010 input); the HDR10 SEI
+  goes on every keyframe. No long-term references in an HDR build. The Qualcomm HEVC MFT takes
+  the BT.2020 / PQ media-type tags but fails START_OF_STREAM with them (E_INVALIDARG; BT.709
+  primaries + transfer pass) — `MfEncoder::new` then builds it again untagged, so the VUI
+  carries no colour description. The host advertises `hdr` when `mf_hevc_main10()` (the HEVC
+  MFT takes Main10 out + P010 in) is true. Measured: 1080p120 Main10, 119 shown/s on the PS5, 0
+  lost. Its RTP goes through the shared `RtpEgress` (1136-byte packets, `rtp::MTU` =
+  pulsar-core `RTP_MAX_PACKET`).
 - **Live**: bitrate (`AVEncCommonMeanBitRate` + Max + BufferSize, next frame), keyframe on
   request (`AVEncVideoForceKeyFrame`: the very next frame), monitor switch (the thread rebuilds).
 - **Loss recovery = long-term references** where the MFT has `AVEncVideoLTRBufferControl` /

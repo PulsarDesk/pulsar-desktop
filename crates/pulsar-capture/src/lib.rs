@@ -523,7 +523,7 @@ mod encode;
 pub use encode::gpu_vendors;
 // The display GPU's hardware encoders through Media Foundation (non-NVIDIA hosts' native path).
 #[cfg(windows)]
-pub use encode::mf_probe::{mf_codecs, mf_report};
+pub use encode::mf_probe::{mf_codecs, mf_hevc_main10, mf_report};
 #[cfg(any(windows, target_os = "linux"))]
 pub use encode::{nvenc_codecs, nvenc_supported};
 // Linux: the NVENC SDK on a CUDA context, fed system-memory NV12 frames (the host's x11grab /
@@ -697,7 +697,7 @@ impl AnyEncoder {
 	fn is_hdr(&self) -> bool {
 		match self {
 			AnyEncoder::Nv(e) => e.is_hdr(),
-			AnyEncoder::Mf(_) => false,
+			AnyEncoder::Mf(e) => e.is_hdr(),
 		}
 	}
 	unsafe fn submit(&mut self, frame: &Frame, pts: i64, rtp_ts: u32) -> Result<(), String> {
@@ -908,10 +908,10 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 			// too it stays (the host tells the client — CaptureStats::encoded stays 0).
 			let mut dry_switched_on: Option<u32> = None;
 			let qpc = dxgi::platform::Qpc::new();
-			// HDR10 (CaptureConfig::hdr): only HEVC / AV1 have a 10-bit NVENC encode. Cleared
-			// for the rest of the session when an HDR encoder build fails (the stream then goes
-			// on in SDR instead of leaving the native path).
-			let mut hdr_ok = cfg.hdr && !mf_only && matches!(cfg.codec, Codec::H265 | Codec::Av1);
+			// HDR10 (CaptureConfig::hdr): HEVC / AV1 on NVENC, HEVC Main10 on a Media Foundation
+			// encoder (`encode/mf.rs`). Cleared for the rest of the session when an HDR encoder
+			// build fails (the stream then goes on in SDR instead of leaving the native path).
+			let mut hdr_ok = cfg.hdr && matches!(cfg.codec, Codec::H265 | Codec::Av1);
 			loop {
 				// Another monitor → plan again; a probe step / fallback may have picked the source.
 				if output_idx != plan_output {
@@ -956,11 +956,11 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 						.map(CapSource::Wgc)
 				} else {
 					let build = |s: path::MonSource| match s {
-						// HDR is an NVENC-only path: the display GPU's own Media Foundation encoder
-						// (DxgiMf) keeps the SDR capture.
+						// HDR (FP16 capture) for NVENC and for the display GPU's own Media
+						// Foundation encoder (DxgiMf, HEVC Main10).
 						path::MonSource::Dxgi | path::MonSource::DxgiMf => dxgi::CaptureDevice::create(
 							output_idx,
-							hdr_ok && s != path::MonSource::DxgiMf,
+							hdr_ok,
 							stop_t.clone(),
 							fast_transient,
 						)
@@ -1033,9 +1033,9 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 					encode_log(&format!("4:4:4 asked for, but {w}x{h}@{} is past its encode budget — 4:2:0", cfg.fps));
 				}
 				let mf_path = mf_only || (cfg.window_hwnd.is_none() && source.is_mf());
-				// HDR10 only on the NVENC path (Media Foundation is 8-bit here). An HDR10 stream is
-				// P010 4:2:0: it wins over a 4:4:4 request (neither is remembered as refused).
-				let hdr = if mf_path { None } else { cap.hdr() };
+				// HDR10 (NVENC, or Media Foundation HEVC Main10). An HDR10 stream is P010 4:2:0: it
+				// wins over a 4:4:4 request (neither is remembered as refused).
+				let hdr = cap.hdr();
 				if want444 && hdr.is_some() {
 					encode_log("4:4:4 asked for, but this stream is HDR10 (P010 4:2:0) — 4:2:0");
 				}

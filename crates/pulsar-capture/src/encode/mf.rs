@@ -126,6 +126,8 @@ struct OutputSide {
 	/// The parameter sets (Annex-B), prepended to a keyframe that comes without them.
 	seq_header: Vec<u8>,
 	trace: bool,
+	/// HDR10 stream: its mastering data, sent with every keyframe (as the NVENC path does).
+	hdr: Option<crate::hdr::HdrMeta>,
 }
 
 // The MFT is an async MFT: free-threaded by contract (its events arrive on MF work queues and
@@ -202,6 +204,9 @@ impl OutputSide {
 				v.extend_from_slice(&au);
 				au = v;
 			}
+		}
+		if let (true, Some(m)) = (key, self.hdr.as_ref()) {
+			au = crate::hdr::with_hdr_metadata(self.codec, &au, m);
 		}
 		if meta.recovery.is_some() && !key {
 			// The client resumes decoding at this tag (same as NVENC's RFI frame).
@@ -313,6 +318,9 @@ pub struct MfEncoder {
 	vproc: ID3D11VideoProcessor,
 	vp_enum: ID3D11VideoProcessorEnumerator,
 	surfaces: Vec<(ID3D11Texture2D, Option<ID3D11VideoProcessorOutputView>)>,
+	/// HDR10 (`EncParams::hdr`, HEVC): FP16 scRGB frames → P010 BT.2020 PQ surfaces by the shader
+	/// passes of `hdr_conv.rs`, one converter per surface; the stream is HEVC Main10.
+	hdr_conv: Vec<super::hdr_conv::HdrConverter>,
 	next_surface: usize,
 	in_view: Option<(*mut c_void, ID3D11VideoProcessorInputView)>,
 	input: InputMode,
@@ -343,6 +351,26 @@ impl MfEncoder {
 		context: &ID3D11DeviceContext,
 		p: &super::EncParams,
 	) -> Result<Self, String> {
+		match Self::build(device, context, p, true) {
+			// HDR10 with the BT.2020 / PQ media-type tags first; an encoder that takes the types
+			// but refuses to start with them (the Qualcomm HEVC MFT: START_OF_STREAM
+			// E_INVALIDARG, measured 2026-11-29) is built again untagged. Its stream then carries
+			// no colour description in the VUI; the HDR10 SEI (mastering display, light level)
+			// on every keyframe and the 10-bit stream the client asked for say what it is.
+			Err(e) if p.hdr.is_some() && e.contains("STREAM") => {
+				cap_dbg(&format!("mf: HDR10 with colour tags refused ({e}); again without them"));
+				Self::build(device, context, p, false)
+			}
+			r => r,
+		}
+	}
+
+	unsafe fn build(
+		device: &ID3D11Device,
+		context: &ID3D11DeviceContext,
+		p: &super::EncParams,
+		hdr_tags: bool,
+	) -> Result<Self, String> {
 		// 1. The encoder MFT of THIS adapter (a hybrid host lists NVIDIA's too).
 		let vendor = adapter_vendor(device).ok_or("mf: capture adapter unknown")?;
 		if vendor == VENDOR_NVIDIA {
@@ -371,6 +399,15 @@ impl MfEncoder {
 		let cap_h = if p.capture_height >= 2 { p.capture_height & !1 } else { h };
 		let fps = p.fps.max(1);
 		let subtype = mf_probe::subtype(p.codec);
+		// HDR10: HEVC Main10 from P010 (AV1 / H.264 have no 10-bit path here). An HDR build that
+		// cannot be made fails, and the caller rebuilds this output in SDR.
+		let hdr = p.hdr.is_some();
+		if hdr && p.codec != Codec::H265 {
+			return Err(format!("mf: HDR10 only with HEVC here (asked {:?})", p.codec));
+		}
+		if hdr && !super::hdr_conv::p010_render_supported(device) {
+			return Err("mf: HDR — this GPU cannot render into P010".into());
+		}
 
 		let only_gpu = mf_probe::hardware_vendors().len() == 1;
 		let mft = mf_probe::mft_for_vendor(mf_probe::hardware_mfts(p.codec), vendor, only_gpu)
@@ -384,6 +421,9 @@ impl MfEncoder {
 			let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
 		}
 		let sysmem = !d3d11_aware || env_flag("PULSAR_MF_SYSMEM");
+		if hdr && sysmem {
+			return Err("mf: HDR needs an encoder that takes D3D11 surfaces".into());
+		}
 
 		// 2. Share the capture device with it (multithread-protected: the MFT works on it from
 		//    its own threads while the capture context records the colour conversion).
@@ -412,7 +452,12 @@ impl MfEncoder {
 		let gop = (fps * idr_sec).max(1);
 		let vbv_frames = std::env::var("PULSAR_MF_VBV_FRAMES").ok().and_then(|s| s.parse::<u32>().ok()).filter(|&v| v > 0).unwrap_or(1);
 		set_rate_control(&codec_api, bps, fps, gop, vbv_frames, p.low_latency);
-		let ltr_wanted = p.rfi && p.codec != Codec::Av1 && std::env::var("PULSAR_MF_LTR").map(|v| v != "0").unwrap_or(true);
+		// (Not for HDR10: an LTR-buffer setting with a Main10 type is refused at BEGIN_STREAMING
+		// on the Qualcomm MFT; the client asks for a keyframe when its repair fails.)
+		let ltr_wanted = p.rfi
+			&& !hdr
+			&& p.codec != Codec::Av1
+			&& std::env::var("PULSAR_MF_LTR").map(|v| v != "0").unwrap_or(true);
 		let ltr_ok = ltr_wanted
 			&& codec_api.IsSupported(&CODECAPI_AVEncVideoLTRBufferControl).is_ok()
 			&& codec_api.IsSupported(&CODECAPI_AVEncVideoUseLTRFrame).is_ok()
@@ -433,20 +478,37 @@ impl MfEncoder {
 			Codec::H264 => {
 				let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
 			}
+			Codec::H265 if hdr => {
+				out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_10.0 as u32).map_err(|e| e.to_string())?;
+			}
 			Codec::H265 => {
 				let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32);
 			}
 			Codec::Av1 => {}
 		}
-		let out_tagged = set_type_with_colour(&out, "SetOutputType", |t| transform.SetOutputType(0, t, 0))?;
+		let colour = if hdr { &HDR_COLOUR } else { &SDR_COLOUR };
+		let out_tagged = if hdr && !hdr_tags {
+			transform.SetOutputType(0, &out, 0).map_err(|e| format!("SetOutputType: {e}"))?;
+			false
+		} else {
+			set_type_with_colour(&out, "SetOutputType", colour, |t| transform.SetOutputType(0, t, 0))?
+		};
 		let inp = MFCreateMediaType().map_err(|e| e.to_string())?;
 		inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-		inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.to_string())?;
+		inp.SetGUID(&MF_MT_SUBTYPE, if hdr { &MFVideoFormat_P010 } else { &MFVideoFormat_NV12 }).map_err(|e| e.to_string())?;
 		inp.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)).map_err(|e| e.to_string())?;
 		inp.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1)).map_err(|e| e.to_string())?;
 		inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
-		let in_tagged = set_type_with_colour(&inp, "SetInputType", |t| transform.SetInputType(0, t, 0))?;
-		cap_dbg(&format!("mf: BT.709 limited colour attributes: output {out_tagged}, input {in_tagged}"));
+		let in_tagged = if hdr && !hdr_tags {
+			transform.SetInputType(0, &inp, 0).map_err(|e| format!("SetInputType: {e}"))?;
+			false
+		} else {
+			set_type_with_colour(&inp, "SetInputType", colour, |t| transform.SetInputType(0, t, 0))?
+		};
+		cap_dbg(&format!(
+			"mf: {} colour attributes: output {out_tagged}, input {in_tagged}",
+			if hdr { "BT.2020 PQ limited (HDR10, Main10)" } else { "BT.709 limited" }
+		));
 		// Again with the types set: some encoders (AMD's HEVC one) reset the rate control when
 		// the output type lands and otherwise run at their own default rate (measured: 60 Mbit
 		// for a 20 Mbit request).
@@ -459,8 +521,15 @@ impl MfEncoder {
 		super::d3d::set_sdr_colour_spaces(&vctx, &vproc); // BT.709 limited, as the media type says
 		let nsurf = std::env::var("PULSAR_MF_SURFACES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| (1..=8).contains(n)).unwrap_or(SURFACES);
 		let mut surfaces = Vec::with_capacity(nsurf);
+		let mut hdr_conv = Vec::new();
 		for _ in 0..if sysmem { 1 } else { nsurf } {
-			surfaces.push((nv12_texture(device, w, h)?, None));
+			if hdr {
+				let t = p010_texture(device, w, h)?;
+				hdr_conv.push(super::hdr_conv::HdrConverter::new(device, &t, w, h, p.rotation)?);
+				surfaces.push((t, None));
+			} else {
+				surfaces.push((nv12_texture(device, w, h)?, None));
+			}
 		}
 		let input = if sysmem { InputMode::SysMem(staging_texture(device, w, h)?) } else { InputMode::Dxgi };
 
@@ -485,6 +554,7 @@ impl MfEncoder {
 			out_size: info.cbSize.max(1 << 20),
 			seq_header: Vec::new(),
 			trace: std::env::var_os("PULSAR_MF_TRACE").is_some(),
+			hdr: p.hdr,
 		};
 		let sh = shared.clone();
 		let out_thread = std::thread::Builder::new()
@@ -504,6 +574,7 @@ impl MfEncoder {
 			vproc,
 			vp_enum,
 			surfaces,
+			hdr_conv,
 			next_surface: 0,
 			in_view: None,
 			input,
@@ -523,12 +594,13 @@ impl MfEncoder {
 		};
 		// From here `enc`'s Drop shuts the MFT down (and joins the thread) on an error.
 		started.0 = false;
-		enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(|e| e.to_string())?;
-		enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(|e| e.to_string())?;
+		enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(|e| format!("mf: BEGIN_STREAMING: {e}"))?;
+		enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(|e| format!("mf: START_OF_STREAM: {e}"))?;
 		cap_dbg(&format!(
-			"mf: encoder \"{}\" vendor=0x{vendor:04X} {w}x{h}@{fps} {:?} {} kbps input={} ltr={ltr_on} (asked rfi={})",
+			"mf: encoder \"{}\" vendor=0x{vendor:04X} {w}x{h}@{fps} {:?}{} {} kbps input={} ltr={ltr_on} (asked rfi={})",
 			enc.name,
 			p.codec,
+			if hdr { " HDR10 Main10" } else { "" },
 			bps / 1000,
 			if sysmem { "sysmem" } else { "dxgi" },
 			p.rfi
@@ -537,6 +609,11 @@ impl MfEncoder {
 	}
 
 	/// The MFT's friendly name (e.g. "QCOM Hardware Encoder - H264").
+	/// An HDR10 build (FP16 scRGB in, P010 PQ HEVC Main10 out).
+	pub fn is_hdr(&self) -> bool {
+		!self.hdr_conv.is_empty()
+	}
+
 	pub fn name(&self) -> &str {
 		&self.name
 	}
@@ -614,10 +691,21 @@ impl MfEncoder {
 			st.ltr.as_mut().map(|l| l.before_encode(n, key)).unwrap_or_default()
 		};
 
+		// The frame must be what this build converts (FP16 for HDR10, BGRA for SDR); lib.rs
+		// rebuilds on a mismatch before calling here.
+		let fp16 = frame.format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+		if fp16 != self.is_hdr() {
+			return Err(format!("mf: frame format {:?} does not match the encoder (hdr={})", frame.format, self.is_hdr()));
+		}
 		let t_blt = Instant::now();
 		let surface = self.next_surface;
 		self.next_surface = (self.next_surface + 1) % self.surfaces.len();
-		self.blt(frame.texture, surface)?;
+		if self.is_hdr() {
+			let ctx = self.context.clone();
+			self.hdr_conv[surface].run(&ctx, frame.texture)?;
+		} else {
+			self.blt(frame.texture, surface)?;
+		}
 		let buffer = self.input_buffer(surface)?;
 		let blt_ms = t_blt.elapsed().as_millis();
 
@@ -810,24 +898,34 @@ const SDR_COLOUR: [(&GUID, i32); 4] = [
 	(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0),
 ];
 
-/// Set a media type with the [`SDR_COLOUR`] attributes. `SetUINT32` never fails, so an MFT that
+/// HDR10: BT.2020 non-constant-luminance matrix and primaries, SMPTE ST 2084 (PQ) transfer,
+/// limited range — what `hdr_conv.rs` writes into the P010.
+const HDR_COLOUR: [(&GUID, i32); 4] = [
+	(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0),
+	(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0),
+	(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0),
+	(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0),
+];
+
+/// Set a media type with the [`SDR_COLOUR`] (or [`HDR_COLOUR`]) attributes. `SetUINT32` never fails, so an MFT that
 /// dislikes them rejects the WHOLE type at `set`: then the type goes again without them (the
 /// conversion stays BT.709 limited, only the VUI may stay empty, which clients read as BT.709
 /// limited too), so the colour tag never costs the native encoder. `Ok(true)` = tagged.
 unsafe fn set_type_with_colour(
 	t: &IMFMediaType,
 	what: &str,
+	colour: &[(&GUID, i32); 4],
 	set: impl Fn(&IMFMediaType) -> windows::core::Result<()>,
 ) -> Result<bool, String> {
-	for (key, v) in SDR_COLOUR {
-		let _ = t.SetUINT32(key, v as u32);
+	for (key, v) in colour {
+		let _ = t.SetUINT32(*key, *v as u32);
 	}
 	let Err(e) = set(t) else { return Ok(true) };
-	for (key, _) in SDR_COLOUR {
-		let _ = t.DeleteItem(key);
+	for (key, _) in colour {
+		let _ = t.DeleteItem(*key);
 	}
-	set(t).map_err(|e2| format!("{what}: {e2} (with the BT.709 colour attributes: {e})"))?;
-	cap_dbg(&format!("mf: {what} rejected the BT.709 colour attributes ({e}); set without them"));
+	set(t).map_err(|e2| format!("{what}: {e2} (with the colour attributes: {e})"))?;
+	cap_dbg(&format!("mf: {what} rejected the colour attributes ({e}); set without them"));
 	Ok(false)
 }
 
@@ -915,6 +1013,32 @@ unsafe fn nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Te
 		}
 	}
 	Err("mf: NV12 texture".into())
+}
+
+/// The encoder's P010 input (HDR10): a render target for the scRGB → PQ shader passes, and
+/// (when the driver allows it) an encoder input.
+unsafe fn p010_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
+	for bind in [D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0, D3D11_BIND_RENDER_TARGET.0] {
+		let desc = D3D11_TEXTURE2D_DESC {
+			Width: w,
+			Height: h,
+			MipLevels: 1,
+			ArraySize: 1,
+			Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010,
+			SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+			Usage: D3D11_USAGE_DEFAULT,
+			BindFlags: bind as u32,
+			CPUAccessFlags: 0,
+			MiscFlags: 0,
+		};
+		let mut t = None;
+		if device.CreateTexture2D(&desc, None, Some(&mut t)).is_ok() {
+			if let Some(t) = t {
+				return Ok(t);
+			}
+		}
+	}
+	Err("mf: P010 texture".into())
 }
 
 /// CPU-readable NV12 copy for an MFT that only takes system memory.
@@ -1010,6 +1134,54 @@ mod tests {
 			let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
 			for codec in [Codec::H264, Codec::H265] {
 				bars_through(&dev, &ctx, codec, &bars, bw, h, w);
+			}
+		}
+	}
+
+	/// HDR10 (Main10 from P010) builds on this machine's MF HEVC encoder, or says why not.
+	#[test]
+	fn mf_hdr10_encoder_builds() {
+		// SAFETY: D3D11 / MF calls on a device and encoder owned by this test.
+		unsafe {
+			let (mut dev, mut ctx) = (None, None);
+			if D3D11CreateDevice(
+				None,
+				D3D_DRIVER_TYPE_HARDWARE,
+				HMODULE::default(),
+				D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+				Some(&[D3D_FEATURE_LEVEL_11_0]),
+				D3D11_SDK_VERSION,
+				Some(&mut dev),
+				None,
+				Some(&mut ctx),
+			)
+			.is_err()
+			{
+				eprintln!("no D3D11 video device: skipped");
+				return;
+			}
+			let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+			for (fps, hdr) in [(120u32, false), (120, true), (60, true)] {
+				let p = super::super::EncParams {
+					width: 1920,
+					height: 1080,
+					capture_width: 1920,
+					capture_height: 1080,
+					fps,
+					bitrate_kbps: 25000,
+					dest: "rtp://127.0.0.1:9".into(),
+					codec: Codec::H265,
+					low_latency: true,
+					intra_refresh: false,
+					rotation: 0,
+					rfi: true,
+					hdr: hdr.then(crate::hdr::HdrMeta::default),
+					yuv444: false,
+				};
+				match MfEncoder::new(&dev, &ctx, &p) {
+					Ok(e) => eprintln!("fps {fps} hdr {hdr}: built {} (hdr {})", e.name(), e.is_hdr()),
+					Err(e) => eprintln!("fps {fps} hdr {hdr}: {e}"),
+				}
 			}
 		}
 	}
