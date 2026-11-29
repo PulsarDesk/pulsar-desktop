@@ -3,6 +3,7 @@
 	import type { Config } from '#lib/types.js';
 	import TwoFactor from './TwoFactor.svelte';
 	import PairedDevices from './PairedDevices.svelte';
+	import { enforceOtpRule, otpToggle } from '#lib/otpRule.js';
 
 	// Unattended access, the custom connect password and two-factor auth are backed by the
 	// core Config (the host enforces all three). 2FA also covers unattended access: such a
@@ -20,6 +21,22 @@
 	// The elevate-on-launch toggle only does anything on a Windows host (UAC), so only show it
 	// there — a non-Windows host has no UAC to request.
 	const IS_WINDOWS = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
+
+	// The one-time password switch: unused while unattended access is on, and it can only be
+	// off while a connect password is set (another way in). See `otpRule.ts`.
+	const otp = $derived(otpToggle(config));
+	function toggleOtp() {
+		if (!config || otp.disabled) return;
+		config.one_time_password = !otp.on;
+		saveConfig?.();
+	}
+	function setConnectPw(v: string) {
+		if (!config) return;
+		config.connect_password = v;
+		// Removing the password while the one-time password is off turns it back on.
+		enforceOtpRule(config);
+		saveConfig?.();
+	}
 </script>
 
 <div class="subgroup">{t('settings.subAccess')}</div>
@@ -45,11 +62,22 @@
 				value={config.connect_password ?? ''}
 				placeholder={t('settings.connectPwPlaceholder')}
 				disabled={config.unattended_access}
-				onchange={(e) => { if (config) { config.connect_password = (e.currentTarget as HTMLInputElement).value.trim(); saveConfig?.(); } }}
+				onchange={(e) => setConnectPw((e.currentTarget as HTMLInputElement).value.trim())}
 				aria-label={t('settings.connectPw')}
 			/>
 		{/if}
 	</div>
+</div>
+<div class="srow">
+	<div class="st">
+		<b>{t('settings.otp')}</b><span>{t('settings.otpDesc')}</span>
+		{#if otp.note === 'unattended'}
+			<span class="blocked">{t('settings.otpUnattended')}</span>
+		{:else if otp.note === 'needPassword'}
+			<span class="blocked">{t('settings.otpNeedPw')}</span>
+		{/if}
+	</div>
+	<button class="toggle" aria-label={t('settings.otp')} class:on={otp.on} aria-pressed={otp.on} disabled={otp.disabled} onclick={toggleOtp}><span class="knob"></span></button>
 </div>
 <TwoFactor bind:config {saveConfig} />
 <div class="subgroup">{t('settings.subTrusted')}</div>

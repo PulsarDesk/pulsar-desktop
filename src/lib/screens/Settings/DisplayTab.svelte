@@ -371,6 +371,10 @@
 	<input class="prange" type="range" min="5" max="100" step="5" bind:value={gameStore.host.bitrate} onchange={saveGames} aria-label={t('settings.streamBitrateAria')} />
 </div>
 <div class="srow">
+	<div class="st"><b>{t('settings.virtualMonitor')}</b><span>{t('settings.virtualMonitorDesc')}</span></div>
+	<button class="toggle" aria-label={t('settings.virtualMonitor')} class:on={ui.virtualMonitor === true} aria-pressed={ui.virtualMonitor === true} onclick={() => { ui.virtualMonitor = ui.virtualMonitor !== true; saveUi(); }}><span class="knob"></span></button>
+</div>
+<div class="srow">
 	<div class="st">
 		<b>{t('settings.encoder')}</b>
 		<span>{t('settings.encoderDesc')}</span>

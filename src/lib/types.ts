@@ -21,6 +21,9 @@ export interface Config {
 	unattended_access: boolean;
 	/** Optional persistent connect password (alternative to the rotating one-time password). */
 	connect_password?: string;
+	/** Issue a one-time password while unattended access is off (default on). Off only with a
+	 * connect password set — see `otpRule.ts` / core `Config::enforce_otp_rule`. */
+	one_time_password?: boolean;
 	/** Stream this host's audio to the client (host → client). */
 	transmit_audio: boolean;
 	/** Silence this host's local speakers while streaming. */

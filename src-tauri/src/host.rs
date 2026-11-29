@@ -224,10 +224,13 @@ fn media_features() -> Vec<String> {
 	// 10-bit PQ (HEVC Main10 / AV1); needs an NVENC with HEVC or AV1. No other host path has an
 	// HDR capture (ffmpeg grabs, macOS ScreenCaptureKit / VideoToolbox here, Linux x11grab /
 	// PipeWire all hand over 8-bit SDR — see docs/agents/host-encode.md), so they never claim it.
+	// The display GPU's own Media Foundation HEVC encoder does it too when it takes Main10 from
+	// P010 (`pulsar_capture::mf_hevc_main10`, e.g. Qualcomm Snapdragon, measured 2026-11-29).
 	#[cfg(windows)]
 	if pulsar_capture::nvenc_codecs()
 		.iter()
 		.any(|c| matches!(c, pulsar_capture::Codec::H265 | pulsar_capture::Codec::Av1))
+		|| pulsar_capture::mf_hevc_main10()
 	{
 		v.push(pulsar_core::service::media::FEAT_HDR.to_string());
 	}
@@ -425,6 +428,11 @@ impl Drop for SessionCleanupGuard {
 			// A host window resized to a split pane's shape goes back to where it was.
 			if let Some(prev) = st.win_prev.take() {
 				crate::display_mode::restore_window(prev);
+			}
+			// The session's virtual monitor goes (and the old display layout comes back).
+			#[cfg(windows)]
+			if let Some(v) = st.virt.take() {
+				crate::virtual_monitor::close(v);
 			}
 		}
 		// Linux: close the XDG ScreenCast portal session so the compositor's
@@ -847,9 +855,9 @@ pub(crate) async fn bring_online(
 	};
 
 	// Issue a fresh one-time password for this online session (unless unattended
-	// access is on, in which case no password is required).
-	let require_auth = !cfg.unattended_access;
-	let password = if require_auth {
+	// access is on, in which case no password is required, or the one-time password is
+	// switched off — Settings → Security; clients then use the connect password).
+	let password = if cfg.otp_active() {
 		pulsar_core::service::gen_password()
 	} else {
 		String::new()
@@ -998,8 +1006,10 @@ pub(crate) async fn bring_online(
 				// unattended_access was ON when go_online ran, so we set the password
 				// to ""), lazily generate one now and emit it so the Home screen can
 				// display it.  This is idempotent: if another connection already
-				// generated it, we find it non-empty and skip.
-				if require_auth {
+				// generated it, we find it non-empty and skip. Not while the one-time
+				// password is switched off (Settings → Security): none is issued then.
+				let otp_on = app_h.state::<AppState>().config.lock().unwrap().otp_active();
+				if require_auth && otp_on {
 					let mut pw_guard = password_store.lock().unwrap();
 					if pw_guard.is_empty() {
 						let fresh = pulsar_core::service::gen_password();

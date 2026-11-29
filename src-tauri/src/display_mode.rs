@@ -58,6 +58,10 @@ pub struct AdaptState {
 	pub win_prev: Option<WindowPrev>,
 	/// The last `(hwnd, w, h)` window-fit target acted on (same no-repeat rule as `last`).
 	pub win_last: Option<(i64, u32, u32)>,
+	/// A virtual monitor of the pane's exact size this session streams (Windows, when the host allows it and no
+	/// real mode has the pane's shape): closed on teardown, when adaptation goes off or a real mode fits.
+	#[cfg(windows)]
+	pub virt: Option<crate::virtual_monitor::VirtualMonitor>,
 }
 
 #[cfg(windows)]
@@ -264,6 +268,139 @@ mod win {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Virtual-monitor layout (Windows): the session's virtual monitor as the primary display at the pane's size
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+mod win_layout {
+	use windows_sys::Win32::Graphics::Gdi::{
+		ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_NORESET, CDS_SET_PRIMARY,
+		CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICEW, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH,
+		DM_POSITION, ENUM_CURRENT_SETTINGS,
+	};
+
+	const ATTACHED: u32 = 0x1; // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+	const PRIMARY: u32 = 0x4; // DISPLAY_DEVICE_PRIMARY_DEVICE
+
+	/// Every attached display's mode and position before the change, and which one was primary.
+	pub struct Layout {
+		saved: Vec<(Vec<u16>, DEVMODEW, bool)>,
+	}
+
+	fn attached() -> Vec<(Vec<u16>, DEVMODEW, bool)> {
+		let mut out = Vec::new();
+		for i in 0.. {
+			// SAFETY: plain Win32 enumeration into structs we own.
+			unsafe {
+				let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+				dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+				if EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) == 0 {
+					break;
+				}
+				if dd.StateFlags & ATTACHED == 0 {
+					continue;
+				}
+				let n = dd.DeviceName.iter().position(|c| *c == 0).unwrap_or(dd.DeviceName.len());
+				let name: Vec<u16> = dd.DeviceName[..n].iter().copied().chain(std::iter::once(0)).collect();
+				let mut dm: DEVMODEW = std::mem::zeroed();
+				dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+				if EnumDisplaySettingsW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
+					continue;
+				}
+				out.push((name, dm, dd.StateFlags & PRIMARY != 0));
+			}
+		}
+		out
+	}
+
+	fn wide_name(dxgi_name: &str) -> Vec<u16> {
+		let full = if dxgi_name.starts_with(r"\\.\") { dxgi_name.to_string() } else { format!(r"\\.\{dxgi_name}") };
+		full.encode_utf16().chain(std::iter::once(0)).collect()
+	}
+
+	/// Display `dxgi_name` (a `list_displays` name) to `w`x`h` and primary, the others moved so the layout keeps
+	/// its shape around it. The old layout, or `None` (nothing changed) when Windows refuses.
+	pub fn make_primary_at(dxgi_name: &str, w: u32, h: u32) -> Option<Layout> {
+		let target = wide_name(dxgi_name);
+		let saved = attached();
+		let (_, tdm, _) = saved.iter().find(|(n, _, _)| *n == target)?;
+		// SAFETY: the position union fields of a display DEVMODEW.
+		let (tx, ty) = unsafe { (tdm.Anonymous1.Anonymous2.dmPosition.x, tdm.Anonymous1.Anonymous2.dmPosition.y) };
+		unsafe {
+			for (name, dm, _) in &saved {
+				let mut d = *dm;
+				let flags;
+				if *name == target {
+					d.dmPelsWidth = w;
+					d.dmPelsHeight = h;
+					d.Anonymous1.Anonymous2.dmPosition.x = 0;
+					d.Anonymous1.Anonymous2.dmPosition.y = 0;
+					d.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
+					flags = CDS_SET_PRIMARY | CDS_UPDATEREGISTRY | CDS_NORESET;
+				} else {
+					d.Anonymous1.Anonymous2.dmPosition.x -= tx;
+					d.Anonymous1.Anonymous2.dmPosition.y -= ty;
+					d.dmFields = DM_POSITION;
+					flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+				}
+				let rc = ChangeDisplaySettingsExW(name.as_ptr(), &d, std::ptr::null_mut(), flags, std::ptr::null());
+				if rc != DISP_CHANGE_SUCCESSFUL {
+					tracing::warn!(rc, "virtual-monitor: the layout change was refused");
+					return None;
+				}
+			}
+			let rc = ChangeDisplaySettingsExW(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null());
+			if rc != DISP_CHANGE_SUCCESSFUL {
+				tracing::warn!(rc, "virtual-monitor: applying the layout failed");
+				return None;
+			}
+		}
+		Some(Layout { saved })
+	}
+
+	/// The layout before `make_primary_at`, for the displays still there.
+	pub fn restore_layout(layout: Layout) {
+		// SAFETY: the saved DEVMODEWs are complete current-settings copies.
+		unsafe {
+			for (name, dm, primary) in &layout.saved {
+				let mut d = *dm;
+				d.dmFields |= DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+				let flags = CDS_UPDATEREGISTRY | CDS_NORESET | if *primary { CDS_SET_PRIMARY } else { 0 };
+				let _ = ChangeDisplaySettingsExW(name.as_ptr(), &d, std::ptr::null_mut(), flags, std::ptr::null());
+			}
+			let rc = ChangeDisplaySettingsExW(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null());
+			tracing::info!(rc, "virtual-monitor: the old display layout back");
+		}
+	}
+
+	/// How far the best real mode of `display_idx` is from the `w`x`h` shape (`score`'s aspect distance, 0 =
+	/// the same shape, 10000 = twice as wide or as tall); `None` when the display cannot be read.
+	pub fn best_aspect_dist(display_idx: u32, w: u32, h: u32) -> Option<i64> {
+		let displays = pulsar_capture::list_displays();
+		let (_i, name, _w, _h, _p) = displays.into_iter().nth(display_idx as usize)?;
+		let device = wide_name(&name);
+		let mut best: Option<i64> = None;
+		for i in 0u32.. {
+			// SAFETY: enumeration into a struct we own.
+			let ok = unsafe {
+				let mut dm: DEVMODEW = std::mem::zeroed();
+				dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+				if EnumDisplaySettingsW(device.as_ptr(), i, &mut dm) == 0 {
+					None
+				} else {
+					Some((dm.dmPelsWidth, dm.dmPelsHeight))
+				}
+			};
+			let Some((mw, mh)) = ok else { break };
+			let d = ((mw as i64 * h as i64 - mh as i64 * w as i64).abs() * 10_000) / (w as i64 * h as i64).max(1);
+			best = Some(best.map_or(d, |b| b.min(d)));
+		}
+		best
+	}
+}
+#[cfg(windows)]
+pub use win_layout::{best_aspect_dist, make_primary_at, restore_layout, Layout};
 
 // ---------------------------------------------------------------------------
 // Per-window fit (Windows): resize ONE host app window to a split pane's shape

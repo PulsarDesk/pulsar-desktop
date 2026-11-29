@@ -195,6 +195,8 @@ export interface UiSettings {
 	hdr: boolean;
 	/** "HDR öner": with `hdr` (Otomatik HDR) off, offer HDR in a card while the host screen is HDR. */
 	hdrSuggest: boolean;
+	/** Host: screen adaptation may use a virtual monitor of the client's exact pane size (Windows, Virtual Display Driver). */
+	virtualMonitor: boolean;
 	unattended: boolean;
 	tray: boolean;
 	/** Pad Guide/PS button brings a hidden/background Pulsar forward in gaming mode. */
@@ -348,6 +350,7 @@ const DEFAULTS: UiSettings = {
 	ringtonePath: '',
 	hdr: false,
 	hdrSuggest: true,
+	virtualMonitor: false,
 	unattended: true,
 	tray: true,
 	padWake: false,

@@ -293,9 +293,11 @@ pub(crate) fn merge_config(
 	cfg.node_port = c.node_port;
 	cfg.port_mapping = c.port_mapping;
 	cfg.transmit_audio = c.transmit_audio;
-	// Fixed in seat mode (contract §2): no in-app relay, never unattended.
+	// Fixed in seat mode (contract §2): no in-app relay, never unattended, and the seat
+	// manager reads the one-time password (`auth.otp.get`), so it is always issued.
 	cfg.use_local_relay = false;
 	cfg.unattended_access = false;
+	cfg.one_time_password = true;
 	if let Some(k) = relay_key {
 		cfg.set_relay_key(&relay, Some(k.to_string()));
 	}
@@ -628,6 +630,7 @@ mod tests {
 		let mut cfg = pulsar_core::config::Config {
 			use_local_relay: true,
 			unattended_access: true,
+			one_time_password: false,
 			..Default::default()
 		};
 		let changed = merge_config(
@@ -644,6 +647,7 @@ mod tests {
 		);
 		assert_eq!(cfg.node_port, 48100);
 		assert!(!cfg.use_local_relay && !cfg.unattended_access && !cfg.port_mapping);
+		assert!(cfg.one_time_password);
 		assert_eq!(cfg.relay_key_for("r.example:21116"), Some("k"));
 		assert!(changed.contains(&"display_name") && changed.contains(&"node_port"));
 		// Same again: nothing changed.

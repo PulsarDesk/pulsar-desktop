@@ -454,6 +454,9 @@ pub(crate) struct StreamCfg {
 	/// card offering the switch (✓ switches this session to HDR, ✗ dismisses it until the host
 	/// leaves HDR again).
 	pub(crate) hdr_suggest: bool,
+	/// Screen adaptation may use a virtual monitor of the client's exact pane size (Settings › Display ›
+	/// "Virtual monitor for screen adaptation"; Windows with the Virtual Display Driver installed).
+	pub(crate) virtual_monitor: bool,
 }
 
 impl Default for StreamCfg {
@@ -476,6 +479,7 @@ impl Default for StreamCfg {
 			vaapi_device: crate::drm_node::DEFAULT_NODE.into(),
 			hdr: false,
 			hdr_suggest: true,
+			virtual_monitor: false,
 		}
 	}
 }

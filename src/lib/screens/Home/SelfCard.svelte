@@ -13,6 +13,9 @@
 		/** Host has unattended access ON → no one-time password is issued; anyone with
 		 * the ID can connect without approval. */
 		unattended?: boolean;
+		/** The one-time password is switched off (Settings → Security): none is issued, clients
+		 * use the connect password, the Allow/Deny prompt or a pairing. */
+		otpOff?: boolean;
 		hostSessions: { sid: number; peer: string; since: number }[];
 		/** Peer map-key → the client's own device id (pushed via DataMsg::PeerId): show
 		 * the client's ID even on a direct/same-LAN connect (peer key is an ip:port then). */
@@ -34,6 +37,7 @@
 		online = false,
 		connecting = false,
 		unattended = false,
+		otpOff = false,
 		hostSessions,
 		hostClientIds = {},
 		hostNames = {},
@@ -71,7 +75,7 @@
 	}
 	let pwCopied = $state(false);
 	async function copyPw() {
-		if (unattended || !online || !selfPw) return;
+		if (unattended || otpOff || !online || !selfPw) return;
 		if (await copyText(selfPw)) {
 			pwCopied = true;
 			setTimeout(() => (pwCopied = false), 1400);
@@ -119,6 +123,9 @@
 	{/if}
 	<div class="sep"></div>
 	<div class="lab">{t('home.otp')}</div>
+	{#if otpOff && !unattended}
+		<div class="otpoff">{t('home.otpOff')}</div>
+	{:else}
 	<div class="row">
 		<span class="pw mono selectable">{unattended ? '—' : online ? selfPw || '—' : '—'}</span>
 		<button
@@ -140,6 +147,7 @@
 			<Icon name="refresh" size={16} />
 		</button>
 	</div>
+	{/if}
 	{#if unattended}
 		<!-- Unattended access bypasses the one-time-password gate entirely: warn loudly so
 		     the operator knows anyone who can reach this ID connects without approval. -->
@@ -174,6 +182,12 @@
 </div>
 
 <style>
+	.otpoff {
+		font-size: 13px;
+		color: var(--text-faint);
+		line-height: 1.45;
+		margin-top: 2px;
+	}
 	.row {
 		display: flex;
 		align-items: center;

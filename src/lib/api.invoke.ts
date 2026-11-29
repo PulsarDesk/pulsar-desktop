@@ -3,6 +3,7 @@
 // to a mock so the UI is fully usable without the native shell.
 
 import type { Config } from './types';
+import { otpActive } from './otpRule';
 
 export const isTauri =
 	typeof window !== 'undefined' &&
@@ -18,6 +19,7 @@ const DEFAULT_CONFIG: Config = {
 	language: 'en',
 	unattended_access: false,
 	connect_password: '',
+	one_time_password: true,
 	totp_secret: '',
 	transmit_audio: true,
 	mute_host_audio: false,
@@ -61,9 +63,9 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 		case 'go_online':
 			return Promise.resolve('482 913 056' as unknown as T);
 		case 'session_password':
-			return Promise.resolve('7yf2-qk' as unknown as T);
+			return Promise.resolve((otpActive(mockConfig) ? '7yf2-qk' : '') as unknown as T);
 		case 'new_password':
-			return Promise.resolve('m4kp-zd' as unknown as T);
+			return Promise.resolve((otpActive(mockConfig) ? 'm4kp-zd' : '') as unknown as T);
 		case 'connect': {
 			// Mirror the core's behavior: relay-only tunnels, otherwise direct.
 			const transport = mockConfig.network_mode === 'relay-only' ? 'relay' : 'direct';

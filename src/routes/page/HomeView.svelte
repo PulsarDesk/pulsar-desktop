@@ -25,6 +25,8 @@
 		connError: string;
 		/** Host's unattended-access toggle — when ON no one-time password is issued. */
 		unattended: boolean;
+		/** The one-time password is switched off (Settings → Security): none is issued. */
+		otpOff?: boolean;
 		connectErr: string;
 		hostSessions: { sid: number; peer: string; since: number }[];
 		/** Peer map-key → the client's own device id (pushed via DataMsg::PeerId). */
@@ -63,6 +65,7 @@
 		connecting,
 		connError,
 		unattended,
+		otpOff = false,
 		connectErr,
 		hostSessions,
 		hostClientIds,
@@ -123,6 +126,7 @@
 				{online}
 				{connecting}
 				{unattended}
+				{otpOff}
 				{hostSessions}
 				{hostClientIds}
 				{hostNames}

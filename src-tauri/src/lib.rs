@@ -44,6 +44,8 @@ mod mac_activate;
 // best-fit display mode for a client split-pane and revert on teardown. Windows, Linux
 // (X11 xrandr + wlroots/KDE/GNOME Wayland) and macOS (CoreGraphics).
 mod display_mode;
+#[cfg(windows)]
+mod virtual_monitor;
 // Same-host co-op input isolation (opt-in ProtoInput component, Windows host).
 mod coop;
 mod events;

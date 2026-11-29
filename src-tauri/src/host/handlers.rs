@@ -2221,11 +2221,47 @@ fn live_change(prev: &StreamReq, req: &StreamReq) -> Option<(bool, bool)> {
 /// holds, so whatever is left applied here is reverted on teardown. The monitor switch exists on
 /// Windows, Linux (X11 / wlroots / KDE / GNOME Wayland) and macOS; the per-window fit works on
 /// Windows, Linux X11 and macOS (`display_mode::fit_window`; a no-op stub elsewhere).
+/// With `allow_virtual` (Settings › Display › virtual monitor) and a pane shape no real mode of the monitor has,
+/// the stream moves to a virtual monitor of exactly that size (`virtual_monitor`): its capture index is returned,
+/// and the caller streams it instead of `req.display_idx`.
 fn apply_screen_adaptation(
 	req: &StreamReq,
 	adapt_state: &Arc<Mutex<crate::display_mode::AdaptState>>,
-) {
+	allow_virtual: bool,
+) -> Option<u32> {
 	let mut st = adapt_state.lock().unwrap();
+	// A virtual monitor for the pane (Windows): kept while the same shape is asked, made when no real mode is
+	// close to it (more than 2 % off), closed otherwise.
+	#[cfg(windows)]
+	{
+		let want = req.adapt.filter(|_| allow_virtual && req.window_hwnd.is_none());
+		if let Some((w, h)) = want {
+			if let Some(v) = st.virt.as_ref().filter(|v| v.size == (w, h)) {
+				return Some(v.display_idx);
+			}
+			let off = crate::display_mode::best_aspect_dist(req.display_idx, w, h).map_or(true, |d| d > 200);
+			if off {
+				if let Some(v) = st.virt.take() {
+					crate::virtual_monitor::close(v);
+				}
+				if let Some(prev) = st.prev.take() {
+					crate::display_mode::revert(prev);
+				}
+				st.last = None;
+				let hz = if req.fps > 60 { 120 } else { 60 };
+				if let Some(v) = crate::virtual_monitor::open(w, h, hz) {
+					let idx = v.display_idx;
+					st.virt = Some(v);
+					return Some(idx);
+				}
+			}
+		}
+		if let Some(v) = st.virt.take() {
+			crate::virtual_monitor::close(v);
+		}
+	}
+	#[cfg(not(windows))]
+	let _ = allow_virtual;
 	// Per-window capture overrides the monitor — drop any monitor-mode change we applied. With an
 	// adapt target the WINDOW itself is fitted to the pane's shape instead (restored later).
 	if let Some(hwnd) = req.window_hwnd {
@@ -2237,7 +2273,7 @@ fn apply_screen_adaptation(
 			Some((w, h)) => {
 				let target = (hwnd, w, h);
 				if st.win_last == Some(target) {
-					return;
+					return None;
 				}
 				// Another window / pane size: restore the old placement first, then fit anew.
 				if let Some(prev) = st.win_prev.take() {
@@ -2253,7 +2289,7 @@ fn apply_screen_adaptation(
 				st.win_last = None;
 			}
 		}
-		return;
+		return None;
 	}
 	// Back to a whole-monitor capture: give a fitted window back its own placement.
 	if let Some(prev) = st.win_prev.take() {
@@ -2266,7 +2302,7 @@ fn apply_screen_adaptation(
 			// Same target we already acted on → nothing to do (don't re-run the best-fit every
 			// frame, and don't flap the mode). `last` is set even when no mode was applied.
 			if st.last == Some(target) {
-				return;
+				return None;
 			}
 			// A different target (display switched, or a different pane size): revert the prior
 			// change FIRST so the previous monitor (or the previous mode on the same monitor) is
@@ -2288,6 +2324,7 @@ fn apply_screen_adaptation(
 			st.last = None;
 		}
 	}
+	None
 }
 
 /// Build the per-session `on_stream` handler. A (re-)stream request restarts
@@ -2463,7 +2500,7 @@ pub(super) fn make_on_stream(
 	// forwarder and refreshed on EVERY request below, before any fast path returns: an ABR step
 	// is applied live (the forwarders keep running), so they'd otherwise pace a stale rate.
 	let pace_target_kbps = Arc::new(std::sync::atomic::AtomicU32::new(0));
-	move |req: StreamReq, addr: SocketAddr| {
+	move |mut req: StreamReq, addr: SocketAddr| {
 		// SECURITY: media goes only through the encrypted session (media-over-session, see the
 		// media destinations below). A request without it (a pre-mos client) gets NO stream and
 		// a stream-error line on the client, never plaintext RTP — refused before any fast path
@@ -2487,7 +2524,11 @@ pub(super) fn make_on_stream(
 		// SessionCleanupGuard). Per-window capture (WGC) has no monitor mode, so it ignores adapt
 		// entirely. The mode change is intentionally allowed to trip the host display-mode watcher
 		// / native encoder rebuild downstream — that's how the capture picks up the new geometry.
-		apply_screen_adaptation(&req, &adapt_state);
+		let allow_virtual = stream_cfg.lock().unwrap().virtual_monitor;
+		if let Some(idx) = apply_screen_adaptation(&req, &adapt_state, allow_virtual) {
+			// The stream goes to the session's virtual monitor (the pane's exact size).
+			req.display_idx = idx;
+		}
 		// A restart the host itself ordered (failover.rs, the window watcher): no live fast path
 		// and no "unchanged bitrate step" absorb may swallow it.
 		#[cfg(windows)]

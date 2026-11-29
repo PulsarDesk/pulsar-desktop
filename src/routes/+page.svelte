@@ -40,6 +40,7 @@
 	import { t, i18n, i18nReady } from '#lib/i18n.svelte.js';
 	import { theme } from '#lib/theme.svelte.js';
 	import type { Config } from '#lib/types.js';
+	import { otpActive, otpSwitch } from '#lib/otpRule.js';
 	import Connecting from '#lib/screens/Connecting.svelte';
 	import SessionView from '#lib/screens/Session.svelte';
 	import Home from '#lib/screens/Home.svelte';
@@ -611,14 +612,18 @@
 		if (configTick.n === lastConfigTick || isPopup || !isTauri) return;
 		lastConfigTick = configTick.n;
 		api.getConfig().then((c) => {
-			const wasUnattended = config?.unattended_access ?? true;
+			const wasActive = config ? otpActive(config) : false;
 			config = c;
-			// Proactively mint an OTP when unattended access is toggled OFF while
-			// online: the lazy per-connection mint (host.rs) runs AFTER a client
-			// connects, but the client needs the code before it can connect —
-			// chicken-and-egg.  Minting here makes the code visible on the Home
-			// screen the instant the host is re-secured.
-			if (online && wasUnattended && !c.unattended_access && !selfPw) {
+			// Proactively mint an OTP when it comes back into use while online (unattended
+			// access toggled OFF, or the one-time password switched back ON): the lazy
+			// per-connection mint (host.rs) runs AFTER a client connects, but the client
+			// needs the code before it can connect — chicken-and-egg.  Minting here makes
+			// the code visible on the Home screen the instant the host is re-secured.
+			// (set_config already mints it and emits `session-password`; this is the
+			// fallback when that event lost the race.)
+			if (!otpActive(c)) {
+				selfPw = '';
+			} else if (online && !wasActive && !selfPw) {
 				api.newPassword().then((pw) => { selfPw = pw; }).catch(() => {});
 			}
 		}).catch(() => {});
@@ -862,7 +867,8 @@
 		// The one-time password rotates after each successful auth (host-side) — reflect
 		// the fresh code in the SelfCard immediately instead of waiting for a re-poll.
 		onSessionPassword((pw) => {
-			if (!config?.unattended_access) selfPw = pw;
+			// An empty code (unattended / one-time password switched off) always applies.
+			if (!config?.unattended_access || !pw) selfPw = pw;
 		});
 		// The relay restarted and reissued a DIFFERENT 9-digit ID (it lost its
 		// pubkey→id map). goOnline() reads the ID once, so without this the Home
@@ -1339,7 +1345,8 @@
 				bitrate_kbps: gameStore.host.bitrate * 1000,
 				encoder: ui.encoder,
 				hdr: ui.hdr,
-				hdr_suggest: ui.hdrSuggest !== false
+				hdr_suggest: ui.hdrSuggest !== false,
+				virtual_monitor: ui.virtualMonitor === true
 			})
 			.catch(() => {});
 	});
@@ -1458,6 +1465,7 @@
 				{connecting}
 				{connError}
 				unattended={config?.unattended_access ?? false}
+				otpOff={!config?.unattended_access && !otpSwitch(config)}
 				connectErr={sm.connectErr}
 				{hostSessions}
 				{hostClientIds}

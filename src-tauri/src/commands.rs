@@ -40,10 +40,15 @@ pub(crate) async fn get_config(state: State<'_, AppState>) -> Result<Config, Str
 pub(crate) async fn set_config(
 	app: AppHandle,
 	state: State<'_, AppState>,
-	config: Config,
+	mut config: Config,
 ) -> Result<(), String> {
 	crate::i18n::set_lang(&config.language);
+	// The one-time password can only be off while a connect password is set; removing the
+	// password turns it back on (the UI applies the same rule, this is the backstop).
+	config.enforce_otp_rule();
 	*state.config.lock().unwrap() = config.clone();
+	// The one-time password follows the unattended / one-time-password switches at once.
+	sync_otp(&app);
 	// The LAN beacon follows the device name and the unattended switch at once (an unattended
 	// host does not announce itself, see `host::beacon_silent`).
 	crate::host::refresh_beacon(&app).await;
@@ -245,18 +250,46 @@ pub(crate) async fn set_stream_settings(
 }
 
 /// The one-time password a client must enter to connect to this host (empty until
-/// online, or when unattended access is enabled).
+/// online, while unattended access is enabled, or while the one-time password is off).
 #[tauri::command]
 pub(crate) async fn session_password(state: State<'_, AppState>) -> Result<String, String> {
 	Ok(state.password.lock().unwrap().clone())
 }
 
-/// Generate a fresh one-time password, invalidating the previous one.
+/// Generate a fresh one-time password, invalidating the previous one. Returns (and
+/// keeps) an empty one while no one-time password is in use (unattended access, or the
+/// one-time password switched off).
 #[tauri::command]
 pub(crate) async fn new_password(state: State<'_, AppState>) -> Result<String, String> {
-	let pw = gen_password();
+	let pw = if state.config.lock().unwrap().otp_active() {
+		gen_password()
+	} else {
+		String::new()
+	};
 	*state.password.lock().unwrap() = pw.clone();
 	Ok(pw)
+}
+
+/// Bring the one-time-password store in line with the config (after a settings change):
+/// clear it while no one-time password is in use, mint a fresh one when it comes back on
+/// while online. Emits `session-password` so the Home screen follows at once.
+pub(crate) fn sync_otp(app: &AppHandle) {
+	use tauri::{Emitter, Manager};
+	let state = app.state::<AppState>();
+	let active = state.config.lock().unwrap().otp_active();
+	let online = state.node.lock().unwrap().is_some();
+	let fresh = {
+		let mut g = state.password.lock().unwrap();
+		match pulsar_core::config::otp_store_action(active, online, g.is_empty()) {
+			Some(mint) => {
+				*g = if mint { gen_password() } else { String::new() };
+				g.clone()
+			}
+			None => return,
+		}
+	};
+	let _ = app.emit("session-password", fresh);
+	crate::seat::otp_changed();
 }
 
 /// Rotate the one-time password after it has successfully authenticated a
@@ -264,14 +297,15 @@ pub(crate) async fn new_password(state: State<'_, AppState>) -> Result<String, S
 /// `session-password` so the Home screen's displayed code updates without a
 /// reconnect. NOT called for the persistent connect password (that one is
 /// intentionally reusable) — only when the rotating OTP was the credential that
-/// matched. No-op when unattended access made the OTP empty (no code to rotate).
+/// matched. No-op when no OTP is in use (unattended access or the one-time password
+/// switched off left it empty — no code to rotate).
 pub(crate) fn rotate_session_password(app: &AppHandle) {
 	use tauri::{Emitter, Manager};
 	let state = app.state::<AppState>();
 	let fresh = {
 		let mut g = state.password.lock().unwrap();
 		if g.is_empty() {
-			return; // unattended (no OTP in use) — nothing to rotate
+			return; // no OTP in use (unattended / switched off) — nothing to rotate
 		}
 		let pw = gen_password();
 		*g = pw.clone();
@@ -1128,3 +1162,4 @@ pub(crate) async fn test_controller_rumble(uuid: String) -> Result<(), String> {
 	}
 	Ok(())
 }
+

@@ -155,3 +155,22 @@ What Duo offers for input (Duo 1.6 binaries, static analysis):
 No other relative mouse source exists in a seat: ViGEm has no mouse, and no virtual HID
 mouse driver is installed. Duo's per-seat device mechanism covers pads only, so Pulsar
 keeps `SendInput` for the mouse in Duo seats.
+
+## Virtual monitor for screen adaptation (Virtual Display Driver)
+
+`src-tauri/src/virtual_monitor.rs`: with Settings › Display › "Virtual monitor for screen adaptation" on
+(`StreamCfg.virtual_monitor`, default off) and a split-pane adapt size no real mode of the monitor has (aspect
+more than 2 % off, `display_mode::best_aspect_dist`), the host adds a monitor of exactly that size through the
+open-source Virtual Display Driver (VirtualDrivers/Virtual-Display-Driver, MIT, SignPath-signed; installed
+separately): mode added to `vdd_settings.xml`, `SETDISPLAYCOUNT n+1` on `\.\pipe\MTTVirtualDisplayPipe`, new
+output found in `list_displays()`, made primary at the pane size (`display_mode::make_primary_at`), and the
+stream's `display_idx` points at it. Session end / adapt off / a fitting real mode: layout restored, count back.
+macOS / Linux: not used (real modes only).
+
+- Writing `vdd_settings.xml` needs rights on its folder (`C:\VirtualDisplayDriver` or the `VDDPATH` registry value);
+  a host without them logs and falls back to the old real-mode path.
+- **Windows ARM64 (24H2+) refuses the SignPath-signed package** ("root certificate which is not trusted by the
+  trust provider", even with the cert in TrustedPublisher) — the driver's README says test signing may be needed.
+  Not installed on the ARM64 laptop for that reason; test on an x64 host.
+- UNTESTED live (2026-11-29). The driver is machine-wide: changing its monitor count also affects other Windows
+  sessions using it.
