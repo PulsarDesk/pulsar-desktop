@@ -13,6 +13,7 @@
   <a href="https://github.com/PulsarDesk/pulsar-desktop/releases/latest"><img src="https://img.shields.io/badge/macOS-Download-5B57E0?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS"></a>
   <a href="https://github.com/PulsarDesk/pulsar-desktop/releases/latest"><img src="https://img.shields.io/badge/Linux-Download-5B57E0?style=for-the-badge&logo=linux&logoColor=white" alt="Download for Linux"></a>
   <a href="https://github.com/PulsarDesk/pulsar-mobile/releases/latest/download/Pulsar-android.apk"><img src="https://img.shields.io/badge/Android-Download-13B3D4?style=for-the-badge&logo=android&logoColor=white" alt="Download for Android"></a>
+  <a href="https://github.com/PulsarDesk/pulsar-embedded/releases/latest"><img src="https://img.shields.io/badge/PS5-Download-5B57E0?style=for-the-badge&logo=playstation&logoColor=white" alt="Download for PS5"></a>
 </p>
 
 <p align="center">
@@ -177,6 +178,7 @@ More: [docs/development.md](docs/development.md). Issues and pull requests are w
 
 <p align="center">
   <a href="https://github.com/PulsarDesk/pulsar-mobile">📱 Pulsar Mobile</a> ·
+  <a href="https://github.com/PulsarDesk/pulsar-embedded">🎮 Pulsar for PS5</a> ·
   <a href="https://github.com/PulsarDesk/relay">🛰️ Pulsar Relay</a> ·
   <a href="https://github.com/PulsarDesk/pulsar-core">🧩 pulsar-core</a> ·
   <a href="https://pulsardesk.com">🌐 pulsardesk.com</a>
