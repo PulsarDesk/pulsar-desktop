@@ -4,6 +4,7 @@
 	import type { Config, NetworkMode } from '#lib/types.js';
 	import { api, onNodePort } from '#lib/api.js';
 	import { t } from '#lib/i18n.svelte.js';
+	import { ui, saveUi } from '#lib/settings.svelte.js';
 
 
 	let {
@@ -109,6 +110,23 @@
 				config.port_mapping = !(config.port_mapping ?? true);
 				saveConfig();
 			}
+		}}><span class="knob"></span></button
+	>
+</div>
+<!-- Wake a sleeping PS5 host on this LAN before connecting (wake_store.rs). -->
+<div class="srow">
+	<div class="st">
+		<b>{t('settings.wakeHosts')}</b>
+		<span>{t('settings.wakeHostsDesc')}</span>
+	</div>
+	<button
+		class="toggle"
+		aria-label={t('settings.wakeHosts')}
+		class:on={ui.wakeHosts !== false}
+		aria-pressed={ui.wakeHosts !== false}
+		onclick={() => {
+			ui.wakeHosts = ui.wakeHosts === false;
+			saveUi();
 		}}><span class="knob"></span></button
 	>
 </div>

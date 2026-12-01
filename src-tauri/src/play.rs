@@ -279,7 +279,21 @@ pub(crate) async fn start_remote_play(
 		let cfg = state.config.lock().unwrap();
 		(cfg.network_mode, cfg.relay.clone())
 	};
-	let (mut sess, peer_label) = connect_target(&app, &node, disc, &target, net_mode, &relay).await?;
+	// A PlayStation host that sent its wake details (wake_store.rs): wake it first; a console in rest mode needs
+	// about 20 s to come up and register, so a failed connect is tried again until then.
+	let woke = crate::wake_store::wake(&app, &target);
+	let wake_until = std::time::Instant::now() + std::time::Duration::from_secs(45);
+	let (mut sess, peer_label) = loop {
+		match connect_target(&app, &node, disc.clone(), &target, net_mode, &relay).await {
+			Ok(c) => break c,
+			Err(e) if woke && std::time::Instant::now() < wake_until => {
+				tracing::info!(%target, error = %e, "wake: the host is not up yet; trying again");
+				tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+				let _ = crate::wake_store::wake(&app, &target);
+			}
+			Err(e) => return Err(e),
+		}
+	};
 	// The host's E2E-verified key â€” "reverse direction" lets exactly this host back in.
 	let host_pubkey: Option<[u8; 32]> = sess.peer_pubkey().await.map(Into::into);
 	// Real connection phase: the transport is now actually established (direct P2P or
@@ -614,6 +628,7 @@ pub(crate) async fn start_remote_play(
 										if game_mode { 1 } else { 0 },
 										aq_pref
 									);
+									let _ = writeln!(si, "{}", crate::master_volume::render_line());
 									let _ = writeln!(si, "msens {}", crate::kbdhook::mouse_sensitivity());
 									let _ = writeln!(si, "ptrfree {}", if crate::kbdhook::pointer_free() { 1 } else { 0 });
 									let _ = writeln!(si, "{}", crate::winpin::render_line(id));
@@ -932,6 +947,7 @@ pub(crate) async fn start_remote_play(
 											if game_mode { 1 } else { 0 },
 											aq_pref
 										);
+										let _ = writeln!(si, "{}", crate::master_volume::render_line());
 										let _ = writeln!(si, "msens {}", crate::kbdhook::mouse_sensitivity());
 										let _ = writeln!(si, "ptrfree {}", if crate::kbdhook::pointer_free() { 1 } else { 0 });
 										let _ = writeln!(si, "{}", crate::winpin::render_line(id));

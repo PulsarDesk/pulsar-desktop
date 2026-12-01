@@ -67,6 +67,8 @@ mod legacy_install;
 mod kbdhook;
 mod mic_capture;
 mod pcm_out;
+mod master_volume;
+mod wake_store;
 mod ringtone;
 mod call;
 // Audio → App sounds, client side: the host's app list to the renderer, its mutes back.
@@ -999,6 +1001,8 @@ pub fn run() {
 			list_input_devices,
 			send_clipboard,
 			clipboard_sync::set_clipboard_sync,
+			master_volume::set_master_volume,
+			wake_store::set_wake_hosts,
 			twofa::totp_begin,
 			twofa::totp_verify,
 			pairing::list_paired_devices,

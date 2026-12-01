@@ -1158,12 +1158,17 @@ pub(crate) async fn set_ds5_settings(
 	Ok(())
 }
 
-/// Headphone level per DualSense uuid (0-100), from the UI store (`ui.headsetVolume`):
-/// the software gain on each pad's headset mix (`ds5/headset.rs`). Applies live.
+/// Headphone level per DualSense uuid (0-100, up to 200 with boost on), from the UI store
+/// (`ui.headsetVolume`, `ui.headsetBoost`): the software gain on each pad's headset mix
+/// (`ds5/headset.rs`). Applies live. `boost` absent = leave the boost switches as they are.
 #[tauri::command]
 pub(crate) async fn set_ds5_headset_volume(
 	map: std::collections::HashMap<String, u8>,
+	boost: Option<std::collections::HashMap<String, bool>>,
 ) -> Result<(), String> {
+	if let Some(b) = boost {
+		crate::ds5::headset::set_boosts(b);
+	}
 	crate::ds5::headset::set_volumes(map);
 	Ok(())
 }

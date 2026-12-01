@@ -514,6 +514,7 @@ fn finish_release() {
 fn released_effects() {
 	*lock(&ANCHOR) = None;
 	os::associate(true);
+	os::hide_cursor(false);
 }
 
 /// Pulsar's window focus changed (the app's per-window focus map). Losing it is not always
@@ -674,6 +675,9 @@ fn apply_pointer_mode(click: Option<(f64, f64)>) {
 		released_effects();
 		return;
 	}
+	// The local cursor hides while engaged, as on Windows and Linux: the host's own pointer is
+	// in the video (free cursor included), a second one on top only gets in the way.
+	os::hide_cursor(true);
 	let pos = click.or_else(os::cursor_pos);
 	let rect = video_rect();
 	if let (Some((x, y)), Some(r)) = (pos, rect) {

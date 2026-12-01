@@ -60,8 +60,15 @@ export const api = {
 	 * switch applies from the next connection. */
 	setDs5Settings: (settings: Ds5Settings) =>
 		invoke<void>('set_ds5_settings', { settings }),
-	setDs5HeadsetVolume: (map: Record<string, number>) =>
-		invoke<void>('set_ds5_headset_volume', { map }),
+	/** Pulsar's own volume (0-100) over everything it plays here: session, call, ringtone and a
+	 *  DualSense's headphones. Applied at once; running renderers follow. */
+	setMasterVolume: (level: number) => invoke<void>('set_master_volume', { level }),
+	/** Wake a sleeping PlayStation host (Remote Play wake credential it sent) before connecting. */
+	setWakeHosts: (on: boolean) => invoke<void>('set_wake_hosts', { on }),
+	/** Headphone level per DualSense uuid (0-100, up to 200 with boost) and, when given, the
+	 *  boost switches (uuid → on). */
+	setDs5HeadsetVolume: (map: Record<string, number>, boost?: Record<string, boolean>) =>
+		invoke<void>('set_ds5_headset_volume', { map, boost: boost ?? null }),
 	/** Set the disabled-controller set (uuid hex list). Disabled pads aren't forwarded. */
 	setDisabledControllers: (uuids: string[]) =>
 		invoke<void>('set_disabled_controllers', { uuids }),

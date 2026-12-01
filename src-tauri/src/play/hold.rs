@@ -903,6 +903,11 @@ pub(super) async fn hold_session(
 								}
 								let _ = app_ev.emit("host-stats", PlayStats { id, label });
 							}
+							DataMsg::WakeInfo { mac, credential, port } => {
+								// A PlayStation host's wake details: kept so the next connect can wake it from rest
+								// (wake_store.rs), with its LAN address when this session runs direct.
+								crate::wake_store::remember(&app_ev, &peer_key, mac, credential, port, start_path.1);
+							}
 							DataMsg::HdrMeta { sdr_white_nits, peak_nits } => {
 								// The HDR10 stream's brightness reference (host SDR content
 								// brightness + monitor peak): the renderer tone-maps PQ to SDR

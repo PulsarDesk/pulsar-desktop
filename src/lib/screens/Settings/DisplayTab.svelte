@@ -233,6 +233,22 @@
 <div class="subdesc">{t('settings.subAudioDesc')}</div>
 <div class="srow">
 	<div class="st">
+		<b>{t('settings.masterVolume', { n: ui.masterVolume ?? 100 })}</b>
+		<span>{t('settings.masterVolumeDesc')}</span>
+	</div>
+	<input
+		class="prange"
+		type="range"
+		min="0"
+		max="100"
+		step="5"
+		aria-label={t('settings.masterVolumeAria')}
+		value={ui.masterVolume ?? 100}
+		oninput={(e) => { ui.masterVolume = Math.round(Number(e.currentTarget.value)); saveUi(); }}
+	/>
+</div>
+<div class="srow">
+	<div class="st">
 		<b>{t('settings.audioQuality')}</b>
 		<span>{t('settings.audioQualityDesc')}</span>
 	</div>

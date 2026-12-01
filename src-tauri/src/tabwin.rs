@@ -574,8 +574,15 @@ pub(crate) async fn tab_detach(
 			.decorations(false)
 			.resizable(true)
 			.maximizable(true)
-			.focused(true)
-			.build();
+			.focused(true);
+		// macOS: the system's traffic lights and real fullscreen, like the main window.
+		#[cfg(target_os = "macos")]
+		let built = built
+			.decorations(true)
+			.title_bar_style(tauri::TitleBarStyle::Overlay)
+			.hidden_title(true)
+			.traffic_light_position(tauri::LogicalPosition::new(16.0, 22.0));
+		let built = built.build();
 		let _ = tx.send(built.map(|_| ()).map_err(|e| e.to_string()));
 	});
 	if posted.is_err() {

@@ -235,34 +235,56 @@ pub struct Picker {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadsetBar {
 	pub uuid: String,
-	/// 0-100.
+	/// 0-100, up to [`HEADSET_BOOST_MAX`] with boost on.
 	pub volume: u8,
+	/// Boost on: the bar spans 0-200 % (above 100 the app amplifies, soft-limited).
+	pub boost: bool,
 	/// The pad's light-bar colour, when the game set one.
 	pub rgb: Option<[u8; 3]>,
 }
 
 static HEADSETS: std::sync::Mutex<Vec<HeadsetBar>> = std::sync::Mutex::new(Vec::new());
 
-/// Parse `uuid:volume:rrggbb,...` (rgb `-` = unknown; empty = no pad routed).
+/// Highest level of a bar with boost on (twice the amplitude).
+pub const HEADSET_BOOST_MAX: u8 = 200;
+
+impl HeadsetBar {
+	/// The top of this bar's range.
+	fn max(&self) -> u8 {
+		if self.boost {
+			HEADSET_BOOST_MAX
+		} else {
+			100
+		}
+	}
+}
+
+/// Parse `uuid:volume:rrggbb:boost,...` (rgb `-` = unknown, boost `1`/`0`, absent from an
+/// older app = off; empty = no pad routed).
 pub fn parse_headsets(line: &str) -> Vec<HeadsetBar> {
 	line.trim()
 		.split(',')
 		.filter_map(|e| {
-			let mut p = e.splitn(3, ':');
+			let mut p = e.splitn(4, ':');
 			let uuid = p.next()?.trim();
 			if uuid.is_empty() {
 				return None;
 			}
-			let volume = p.next()?.parse::<u8>().ok()?.min(100);
+			let volume = p.next()?.trim().parse::<u8>().ok()?;
 			let rgb = p.next().and_then(|h| {
+				let h = h.trim();
 				let v = u32::from_str_radix(h, 16).ok().filter(|_| h.len() == 6)?;
 				Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 			});
-			Some(HeadsetBar {
+			let boost = p.next().is_some_and(|b| b.trim() == "1");
+			let mut bar = HeadsetBar {
 				uuid: uuid.to_string(),
 				volume,
+				boost,
 				rgb,
-			})
+			};
+			bar.volume = bar.volume.min(bar.max());
+			Some(bar)
 		})
 		.collect()
 }
@@ -281,6 +303,16 @@ fn set_headset_volume_local(uuid: &str, v: u8) {
 	for b in HEADSETS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
 		if b.uuid == uuid {
 			b.volume = v;
+		}
+	}
+}
+
+/// Optimistic local boost switch (off brings a boosted level back to 100).
+fn set_headset_boost_local(uuid: &str, on: bool) {
+	for b in HEADSETS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+		if b.uuid == uuid {
+			b.boost = on;
+			b.volume = b.volume.min(b.max());
 		}
 	}
 }
@@ -553,6 +585,20 @@ pub const RESTART_FIELDS: [&str; 8] =
 /// every backend (the render thread only reads it).
 static AUDIO_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const AUDIO_QUALITIES: [&str; 4] = ["auto", "standard", "high", "raw"];
+
+/// Pulsar's own volume, 0-100 (the app's `audio vol=N`; a drag mirrors it optimistically and
+/// sends `mvol N`). Covers everything Pulsar plays on this computer.
+static MASTER_VOLUME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
+
+pub fn set_master_volume(v: &str) {
+	if let Ok(n) = v.trim().parse::<u8>() {
+		MASTER_VOLUME.store(n.min(100), std::sync::atomic::Ordering::Relaxed);
+	}
+}
+
+fn master_volume() -> u8 {
+	MASTER_VOLUME.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn set_audio_quality(v: &str) {
 	if let Some(i) = AUDIO_QUALITIES.iter().position(|q| *q == v) {
@@ -1765,20 +1811,23 @@ fn draw_root(
 				*sel = 0;
 			}
 		}
-		let step = |v: u8, up: bool| {
-			if up {
-				v.saturating_add(HEADSET_STEP).min(100)
-			} else {
-				v.saturating_sub(HEADSET_STEP)
-			}
-		};
 		if let Some(b) = bars.get(i) {
 			if nav.left || nav.right {
-				let v = step(b.volume, nav.right);
+				let v = if nav.right {
+					b.volume.saturating_add(HEADSET_STEP).min(b.max())
+				} else {
+					b.volume.saturating_sub(HEADSET_STEP)
+				};
 				if v != b.volume {
 					set_headset_volume_local(&b.uuid, v);
 					cmds.push(OverlayCmd::Set("hpvol", format!("{},{v}", b.uuid)));
 				}
+			}
+			// Cross / Enter on a bar: boost on or off.
+			if nav.activate {
+				let on = !b.boost;
+				set_headset_boost_local(&b.uuid, on);
+				cmds.push(OverlayCmd::Set("hpboost", format!("{},{}", b.uuid, u8::from(on))));
 			}
 		}
 		nav = moved;
@@ -1797,10 +1846,18 @@ fn draw_root(
 				Some((slot, _, name, ..)) => format!("{} {} · {}", t("controllers.slot"), slot + 1, name),
 				None => "DualSense".to_string(),
 			};
-			if let Some(v) = headset_bar(ui, b, &label, nav_active && *hp_sel == Some(i)) {
-				set_headset_volume_local(&b.uuid, v);
-				cmds.push(OverlayCmd::Set("hpvol", format!("{},{v}", b.uuid)));
-				*hp_sel = Some(i);
+			match headset_bar(ui, b, &label, nav_active && *hp_sel == Some(i)) {
+				Some(BarInput::Level(v)) => {
+					set_headset_volume_local(&b.uuid, v);
+					cmds.push(OverlayCmd::Set("hpvol", format!("{},{v}", b.uuid)));
+					*hp_sel = Some(i);
+				}
+				Some(BarInput::Boost(on)) => {
+					set_headset_boost_local(&b.uuid, on);
+					cmds.push(OverlayCmd::Set("hpboost", format!("{},{}", b.uuid, u8::from(on))));
+					*hp_sel = Some(i);
+				}
+				None => {}
 			}
 		}
 		ui.add_space(6.0);
@@ -1886,11 +1943,23 @@ fn draw_root(
 	}
 }
 
-/// One headphone volume bar: a light-bar swatch + the pad's label + the level, then a
-/// draggable track. Returns the new level when the mouse set one.
-fn headset_bar(ui: &mut egui::Ui, b: &HeadsetBar, label: &str, selected: bool) -> Option<u8> {
+/// What the mouse did on a headphone bar.
+enum BarInput {
+	/// A new level.
+	Level(u8),
+	/// The boost pill was clicked: the new state.
+	Boost(bool),
+}
+
+/// One headphone volume bar: a light-bar swatch + the pad's label + a boost pill + the level,
+/// then a draggable track (0-100, or 0-200 with a mark at 100 while boosted).
+fn headset_bar(ui: &mut egui::Ui, b: &HeadsetBar, label: &str, selected: bool) -> Option<BarInput> {
 	let w = ui.available_width();
 	let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click_and_drag());
+	let top = rect.top() + 10.0;
+	// The boost pill, left of the level.
+	let pill = egui::Rect::from_center_size(egui::pos2(rect.right() - 74.0, top), egui::vec2(56.0, 15.0));
+	let pill_resp = ui.interact(pill, ui.id().with(("hpboost", &b.uuid)), egui::Sense::click());
 	let p = ui.painter();
 	if selected {
 		p.rect_filled(rect.expand(2.0), 10.0, CYAN);
@@ -1898,7 +1967,6 @@ fn headset_bar(ui: &mut egui::Ui, b: &HeadsetBar, label: &str, selected: bool) -
 	} else {
 		p.rect_filled(rect, 8.0, if resp.hovered() { ROW_HOVER } else { ROW_BG });
 	}
-	let top = rect.top() + 10.0;
 	let swatch = match b.rgb {
 		Some([r, g, bl]) => egui::Color32::from_rgb(r, g, bl),
 		None => egui::Color32::from_gray(90),
@@ -1912,32 +1980,53 @@ fn headset_bar(ui: &mut egui::Ui, b: &HeadsetBar, label: &str, selected: bool) -
 		egui::FontId::proportional(12.0),
 		text_col,
 	);
+	let (pill_bg, pill_fg) = if b.boost {
+		(ACCENT, egui::Color32::WHITE)
+	} else if pill_resp.hovered() {
+		(ROW_HOVER, egui::Color32::from_gray(210))
+	} else {
+		(egui::Color32::from_rgb(62, 66, 84), egui::Color32::from_gray(170))
+	};
+	p.rect_filled(pill, 7.5, pill_bg);
+	p.text(pill.center(), egui::Align2::CENTER_CENTER, t("headset.boost"), egui::FontId::proportional(10.0), pill_fg);
 	p.text(
 		egui::pos2(rect.right() - 10.0, top),
 		egui::Align2::RIGHT_CENTER,
 		format!("{} %", b.volume),
 		egui::FontId::monospace(11.5),
-		text_col,
+		if b.volume > 100 { ACCENT } else { text_col },
 	);
 	let track = egui::Rect::from_min_max(
 		egui::pos2(rect.left() + 10.0, rect.bottom() - 11.0),
 		egui::pos2(rect.right() - 10.0, rect.bottom() - 6.0),
 	);
 	p.rect_filled(track, 2.5, egui::Color32::from_rgb(62, 66, 84));
-	let frac = b.volume as f32 / 100.0;
+	let max = b.max() as f32;
+	let frac = b.volume as f32 / max;
 	let fill = egui::Rect::from_min_max(
 		track.min,
 		egui::pos2(track.left() + track.width() * frac, track.bottom()),
 	);
 	p.rect_filled(fill, 2.5, ACCENT);
+	if b.boost {
+		// Where 100 % (no boost) sits on the 0-200 track.
+		let x = track.left() + track.width() * (100.0 / max);
+		p.line_segment(
+			[egui::pos2(x, track.top() - 3.0), egui::pos2(x, track.bottom() + 3.0)],
+			egui::Stroke::new(1.5, egui::Color32::from_gray(200)),
+		);
+	}
 	p.circle_filled(egui::pos2(fill.right(), track.center().y), 5.0, egui::Color32::WHITE);
-	if resp.hovered() {
-		resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+	if pill_resp.clicked() {
+		return Some(BarInput::Boost(!b.boost));
+	}
+	if resp.hovered() || pill_resp.hovered() {
+		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
 	}
 	if resp.dragged() || resp.clicked() {
 		let x = resp.interact_pointer_pos()?.x;
-		let v = (((x - track.left()) / track.width()).clamp(0.0, 1.0) * 100.0).round() as u8;
-		return (v != b.volume).then_some(v);
+		let v = (((x - track.left()) / track.width()).clamp(0.0, 1.0) * max).round() as u8;
+		return (v != b.volume).then_some(BarInput::Level(v));
 	}
 	None
 }
@@ -2389,7 +2478,7 @@ fn draw_audio(
 	// An incoming call takes two rows (Answer, Decline).
 	let call_rows = if call.phase == CallPhase::In { 2 } else { 1 };
 	let mut rows = Rows::new(
-		4 + call_rows + usize::from(mics.known) + usize::from(spks.known) + usize::from(apps.is_some()),
+		5 + call_rows + usize::from(mics.known) + usize::from(spks.known) + usize::from(apps.is_some()),
 		input,
 	);
 	let mut open_apps = false;
@@ -2426,7 +2515,13 @@ fn draw_audio(
 			}
 		}
 	}
-	let base = call_rows;
+	// Pulsar's own volume: everything Pulsar plays here (session, call, ringtone, a pad's
+	// headphones). macOS has no per-app mixer, so this is the way to tame a loud host.
+	if let Some(v) = rows.slider(ui, call_rows, t("audio.volume"), master_volume(), 100) {
+		MASTER_VOLUME.store(v, std::sync::atomic::Ordering::Relaxed);
+		cmds.push(OverlayCmd::Set("mvol", v.to_string()));
+	}
+	let base = call_rows + 1;
 	let host = if st.audio_tx { "on" } else { "off" };
 	if let Some(v) = rows.choice(ui, base, t("audio.host"), host, &onoff, None) {
 		cmds.push(OverlayCmd::Set("atx", v));
@@ -3734,6 +3829,53 @@ impl<'a> Rows<'a> {
 
 	/// A row that does something (no value): a click, or A / Enter with the cursor on it.
 	/// `accent` colours the label while it is lit; a disabled row is dimmed and inert.
+	/// A level row: label, value and a track. Left / right step it by 5 while the cursor is on
+	/// it; the mouse drags or clicks the track. Returns the new value.
+	fn slider(&mut self, ui: &mut egui::Ui, row: usize, label: &str, value: u8, max: u8) -> Option<u8> {
+		let h = row_h(ui.ctx());
+		let (rect, _resp, selected) = self.frame(ui, row, h)?;
+		let cy = rect.center().y;
+		let col = if selected { CYAN } else { egui::Color32::from_gray(218) };
+		ui.painter().text(
+			egui::pos2(rect.left() + 14.0, cy),
+			egui::Align2::LEFT_CENTER,
+			label,
+			egui::FontId::proportional(13.5),
+			col,
+		);
+		ui.painter().text(
+			egui::pos2(rect.right() - 14.0, cy),
+			egui::Align2::RIGHT_CENTER,
+			format!("{value} %"),
+			egui::FontId::monospace(12.0),
+			col,
+		);
+		let left = rect.left() + 14.0 + text_w(ui, label, 13.5) + 18.0;
+		let right = rect.right() - 62.0;
+		let track = egui::Rect::from_min_max(egui::pos2(left, cy - 2.5), egui::pos2(right.max(left + 40.0), cy + 2.5));
+		let hit = ui.interact(track.expand2(egui::vec2(6.0, 10.0)), ui.id().with(("slider", row)), egui::Sense::click_and_drag());
+		let p = ui.painter();
+		p.rect_filled(track, 2.5, egui::Color32::from_rgb(62, 66, 84));
+		let frac = f32::from(value) / f32::from(max.max(1));
+		let fill = egui::Rect::from_min_max(track.min, egui::pos2(track.left() + track.width() * frac, track.bottom()));
+		p.rect_filled(fill, 2.5, ACCENT);
+		p.circle_filled(egui::pos2(fill.right(), track.center().y), 6.0, egui::Color32::WHITE);
+		if hit.hovered() {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
+		if hit.dragged() || hit.clicked() {
+			if let Some(pos) = hit.interact_pointer_pos() {
+				let v = (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * f32::from(max)).round() as u8;
+				return (v != value).then_some(v);
+			}
+		}
+		if selected && (self.nav.left || self.nav.right) {
+			let v = if self.nav.right { value.saturating_add(5).min(max) } else { value.saturating_sub(5) };
+			return (v != value).then_some(v);
+		}
+		None
+	}
+
 	fn action(&mut self, ui: &mut egui::Ui, row: usize, label: &str, accent: egui::Color32, enabled: bool) -> bool {
 		let Some((rect, resp, selected)) = self.frame(ui, row, row_h(ui.ctx())) else {
 			return false;
@@ -4689,14 +4831,19 @@ mod deferred_restart_tests {
 		assert_eq!(
 			parse_headsets("abc:80:00ff10,def:100:-"),
 			vec![
-				HeadsetBar { uuid: "abc".into(), volume: 80, rgb: Some([0, 255, 16]) },
-				HeadsetBar { uuid: "def".into(), volume: 100, rgb: None },
+				HeadsetBar { uuid: "abc".into(), volume: 80, boost: false, rgb: Some([0, 255, 16]) },
+				HeadsetBar { uuid: "def".into(), volume: 100, boost: false, rgb: None },
 			]
 		);
 		assert!(parse_headsets("").is_empty());
 		assert!(parse_headsets(" ").is_empty());
 		assert_eq!(parse_headsets("x:250:zz")[0].volume, 100, "clamped, bad rgb ignored");
 		assert_eq!(parse_headsets("x:250:zz")[0].rgb, None);
+		// Boost: the fourth field; the range goes to 200.
+		let b = parse_headsets("x:150:-:1,y:150:-:0");
+		assert_eq!((b[0].boost, b[0].volume), (true, 150));
+		assert_eq!((b[1].boost, b[1].volume), (false, 100), "no boost: clamped to 100");
+		assert_eq!(parse_headsets("x:250:-:1")[0].volume, HEADSET_BOOST_MAX);
 	}
 
 	fn key(ctx: &egui::Context, st: &OverlayState, ui: &mut UiState, k: egui::Key) -> Vec<OverlayCmd> {
@@ -4736,6 +4883,21 @@ mod deferred_restart_tests {
 		assert_eq!(ui.hp_sel, Some(1));
 		let out = key(&ctx, &st, &mut ui, egui::Key::ArrowLeft);
 		assert_eq!(sets(&out), vec![("hpvol", "pad-b,45".to_string())]);
+		// Boost on from the pad (Enter = Cross): the bar now goes past 100.
+		set_headsets("pad-a:100:ff0000,pad-b:45:-");
+		let out = key(&ctx, &st, &mut ui, egui::Key::Enter);
+		assert_eq!(sets(&out), vec![("hpboost", "pad-b,1".to_string())]);
+		assert!(headsets()[1].boost);
+		key(&ctx, &st, &mut ui, egui::Key::ArrowUp);
+		let out = key(&ctx, &st, &mut ui, egui::Key::ArrowRight);
+		assert_eq!(sets(&out), vec![], "pad-a has no boost: stays at 100");
+		key(&ctx, &st, &mut ui, egui::Key::ArrowDown);
+		set_headsets("pad-a:100:ff0000,pad-b:100:-:1");
+		let out = key(&ctx, &st, &mut ui, egui::Key::ArrowRight);
+		assert_eq!(sets(&out), vec![("hpvol", "pad-b,105".to_string())]);
+		let out = key(&ctx, &st, &mut ui, egui::Key::Enter);
+		assert_eq!(sets(&out), vec![("hpboost", "pad-b,0".to_string())]);
+		assert_eq!(headsets()[1].volume, 100, "boost off: back to 100");
 		key(&ctx, &st, &mut ui, egui::Key::ArrowDown);
 		assert_eq!((ui.hp_sel, ui.sel), (None, 0), "into the box grid");
 		key(&ctx, &st, &mut ui, egui::Key::ArrowUp);
@@ -5102,16 +5264,38 @@ mod rows_tests {
 	}
 
 	#[test]
+	fn the_pulsar_volume_row_steps_and_follows_the_app() {
+		set_master_volume("100");
+		let st = open_state();
+		let (ctx, mut ui) = opened(View::Audio, &st);
+		// Rows: call (0), Pulsar volume (1).
+		press(&ctx, &st, &mut ui, egui::Key::ArrowDown);
+		assert_eq!(ui.sub_sel, 1);
+		let out = press(&ctx, &st, &mut ui, egui::Key::ArrowLeft);
+		assert_eq!(out, vec![("mvol", "95".to_string())]);
+		assert_eq!(master_volume(), 95, "mirrored at once");
+		let out = press(&ctx, &st, &mut ui, egui::Key::ArrowRight);
+		assert_eq!(out, vec![("mvol", "100".to_string())]);
+		let out = press(&ctx, &st, &mut ui, egui::Key::ArrowRight);
+		assert!(out.is_empty(), "already at the top");
+		set_master_volume("40");
+		assert_eq!(master_volume(), 40, "the app's `audio vol=40`");
+		set_master_volume("250");
+		assert_eq!(master_volume(), 100, "clamped");
+	}
+
+	#[test]
 	fn the_device_pickers_follow_the_app_lists_and_emit_picks() {
 		assert!(audio_devices_line("micdevs * Mic%20A Headset%20%28USB%29"));
 		assert!(audio_devices_line("spkdevs Gone%20Speaker Speakers"));
 		let st = open_state();
 		let (ctx, mut ui) = opened(View::Audio, &st);
-		// Rows: call, host, host speakers, mic, mic device (4), output device (5), quality.
-		for _ in 0..4 {
+		// Rows: call, Pulsar volume, host, host speakers, mic, mic device (5), output device (6),
+		// quality.
+		for _ in 0..5 {
 			press(&ctx, &st, &mut ui, egui::Key::ArrowDown);
 		}
-		assert_eq!(ui.sub_sel, 4);
+		assert_eq!(ui.sub_sel, 5);
 		// Three options (default + two mics) side by side: right stages, A confirms.
 		let mut out = press(&ctx, &st, &mut ui, egui::Key::ArrowRight);
 		if ui.picker.is_none() && ui.pending.is_none() {

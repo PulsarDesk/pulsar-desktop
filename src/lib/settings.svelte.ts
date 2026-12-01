@@ -244,6 +244,17 @@ export interface UiSettings {
 	 *  plays through the pad's headset jack ("Controller headset jack"). Set from the in-session
 	 *  menu's bars (`ov set hpvol`) or here; pushed with `set_ds5_headset_volume`. */
 	headsetVolume: Record<string, number>;
+	/** DualSense headphone boost per pad uuid (true = the level goes up to 200 %: twice the
+	 *  amplitude, soft-limited). Turning it off brings a level above 100 back to 100. Set here or
+	 *  from the in-session menu's bar (`ov set hpboost`). */
+	headsetBoost: Record<string, boolean>;
+	/** Pulsar's own volume, 0-100 (default 100): everything Pulsar plays on this computer
+	 *  (session audio, voice call, ringtone, a DualSense's headphones). Set in Settings → Audio
+	 *  or the in-session menu's Audio view (`ov set mvol`); pushed with `set_master_volume`. */
+	masterVolume: number;
+	/** Wake a sleeping PS5 host on this LAN before connecting (its Remote Play wake credential, which the host
+	 *  sends a trusted client). On by default; pushed with `set_wake_hosts`. */
+	wakeHosts: boolean;
 	/** Per-controller DISABLED flag keyed by uuid hex (true = off). A disabled pad isn't
 	 * forwarded to the host and doesn't rumble. Absent = enabled. */
 	controllerDisabled: Record<string, boolean>;
@@ -369,6 +380,9 @@ const DEFAULTS: UiSettings = {
 	controllerEmulation: {},
 	controllerRumble: {},
 	headsetVolume: {},
+	headsetBoost: {},
+	masterVolume: 100,
+	wakeHosts: true,
 	controllerDisabled: {},
 	touchpadAsMouse: true,
 	appMode: 'remote',

@@ -74,8 +74,10 @@ impl PcmOut {
 		if pcm.is_empty() {
 			return;
 		}
-		// SAFETY: `stream` is live; SDL copies `pcm.len()` bytes out of the slice.
+		// SAFETY: `stream` is live; SDL copies `pcm.len()` bytes out of the slice. Pulsar's own
+		// volume (`master_volume`) is the stream's gain.
 		unsafe {
+			sdl3_sys::audio::SDL_SetAudioStreamGain(self.stream, crate::master_volume::gain());
 			if live && self.queued_ms() > MAX_QUEUED_MS {
 				sdl3_sys::audio::SDL_ClearAudioStream(self.stream);
 			}

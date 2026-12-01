@@ -430,6 +430,27 @@ pub(crate) fn open_approval_window(
 		Ok(win) => {
 			OPEN_POPUP_COUNT.fetch_add(1, Ordering::Relaxed);
 			let _ = win.request_user_attention(Some(tauri::UserAttentionType::Critical));
+			// The call above lands before the popup is on screen, and Windows does not flash a
+			// window that is not shown yet: ask again once it is, and flash the main window's
+			// taskbar button too, so a host busy in another app sees Pulsar wants an answer.
+			let handle = app.clone();
+			let label = format!("approve-{id}");
+			std::thread::spawn(move || {
+				std::thread::sleep(std::time::Duration::from_millis(400));
+				let h = handle.clone();
+				let _ = handle.run_on_main_thread(move || {
+					if let Some(w) = h.get_webview_window(&label) {
+						if !w.is_focused().unwrap_or(false) {
+							let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+						}
+					}
+					if let Some(main) = h.get_webview_window("main") {
+						if !main.is_focused().unwrap_or(false) {
+							let _ = main.request_user_attention(Some(tauri::UserAttentionType::Critical));
+						}
+					}
+				});
+			});
 			Some(PopupSlotGuard { app: app.clone(), id })
 		}
 		Err(e) => {
@@ -449,6 +470,10 @@ fn close_approval_window(app: &AppHandle, id: u64) {
 	// operator dismissed it with the OS chrome — that's fine, we just skip).
 	if let Some(win) = app.get_webview_window(&format!("approve-{id}")) {
 		let _ = win.close();
+	}
+	// Answered (or timed out): the main window's taskbar button stops asking for attention.
+	if let Some(main) = app.get_webview_window("main") {
+		let _ = main.request_user_attention(None);
 	}
 }
 

@@ -763,8 +763,10 @@ impl SdlOut {
 			self.target_ms = t;
 			self.last_ease = now;
 		}
-		// SAFETY: as in queued_ms; SDL copies the buffer.
+		// SAFETY: as in queued_ms; SDL copies the buffer. Pulsar's own volume (`master_volume`)
+		// is the stream's gain: SDL applies it as the device pulls, so a change is heard at once.
 		unsafe {
+			sdl3_sys::audio::SDL_SetAudioStreamGain(self.stream, crate::master_volume::gain());
 			SDL_PutAudioStreamData(
 				self.stream,
 				pcm.as_ptr() as *const std::ffi::c_void,

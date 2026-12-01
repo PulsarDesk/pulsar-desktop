@@ -88,6 +88,10 @@
 		return () => unlistenResize?.();
 	});
 
+	// macOS draws its own traffic lights over the left of this toolbar (`ui_start.rs`): no
+	// min/max/close of ours there, and the version moves right to clear them.
+	const isMacWindow = typeof navigator !== 'undefined' && /Macintosh|Mac OS X/i.test(navigator.userAgent);
+
 	// Frameless window controls — minimize / maximize-restore / close via the Tauri window API.
 	async function winCtl(action: 'min' | 'max' | 'close') {
 		if (!isTauri) return;
@@ -157,7 +161,7 @@
 
 <!-- App toolbar (the OS now draws the title bar + window controls + drag/resize). -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="chrome" data-tauri-drag-region onmousedown={onBarDown}>
+<div class="chrome" class:mac={isMacWindow} data-tauri-drag-region onmousedown={onBarDown}>
 	<!-- The version sits on the left: the right group grows with every new button. -->
 	<span class="mono ver">{ver ? `Pulsar v${ver}` : 'Pulsar'}</span>
 	<div class="ctitle">{title}</div>
@@ -256,7 +260,7 @@
 			<Icon name="gaming" size={16} />
 		</button>
 		{/if}
-		{#if isTauri}
+		{#if isTauri && !isMacWindow}
 			<div class="winctl">
 				<button class="wc" onclick={() => winCtl('min')} title={t('chrome.minimize')} aria-label={t('chrome.minimize')}>
 					<Icon name="winmin" size={15} />
@@ -283,6 +287,10 @@
 		background: var(--surface);
 		user-select: none;
 		position: relative;
+	}
+	/* Room for the macOS traffic lights (three 12 px buttons from x = 16). */
+	.chrome.mac {
+		padding-left: 84px;
 	}
 	.ctitle {
 		position: absolute;

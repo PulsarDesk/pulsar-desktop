@@ -225,6 +225,21 @@ fn try_create(app: &AppHandle) -> Result<(), String> {
 	else {
 		return Err("no `main` window in tauri.conf".into());
 	};
+	// macOS: a titled window with a transparent, title-less bar under the app's own toolbar
+	// (`Chrome.svelte`, which hides its own min/max/close there). The system's traffic lights sit
+	// in the toolbar, and fullscreen is the real one (its own Space, menu bar and Dock hidden):
+	// AppKit only gives native fullscreen to a titled window — a frameless one just grew to the
+	// screen's size and stayed a window.
+	#[cfg(target_os = "macos")]
+	let cfg = {
+		let mut cfg = cfg;
+		cfg.decorations = true;
+		cfg.title_bar_style = tauri::TitleBarStyle::Overlay;
+		cfg.hidden_title = true;
+		// Vertically centred in the 44 px toolbar.
+		cfg.traffic_light_position = Some(tauri::utils::config::LogicalPosition { x: 16.0, y: 22.0 });
+		cfg
+	};
 	let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 		WebviewWindowBuilder::from_config(app, &cfg).and_then(|b| b.build())
 	}));

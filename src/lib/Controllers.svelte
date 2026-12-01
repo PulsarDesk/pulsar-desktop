@@ -75,7 +75,7 @@
 		// populated before a session starts (no extra IPC if unchanged — same values).
 		api.setControllerEmulation($state.snapshot(ui.controllerEmulation) as Record<string, string>);
 		api.setControllerRumble($state.snapshot(ui.controllerRumble) as Record<string, string>);
-		api.setDs5HeadsetVolume($state.snapshot(ui.headsetVolume) as Record<string, number>).catch(() => {});
+		pushHeadset();
 		// Same for the disabled set, so the play reader knows which pads to ignore.
 		api.setDisabledControllers(Object.keys($state.snapshot(ui.controllerDisabled)));
 	});
@@ -86,11 +86,32 @@
 		api.setControllerRumble($state.snapshot(ui.controllerRumble) as Record<string, string>);
 	}
 
+	function pushHeadset() {
+		api.setDs5HeadsetVolume(
+			$state.snapshot(ui.headsetVolume) as Record<string, number>,
+			$state.snapshot(ui.headsetBoost ?? {}) as Record<string, boolean>,
+		).catch(() => {});
+	}
+
 	function setHeadsetVolume(uuid: string, e: Event) {
 		const v = Math.round(Number((e.currentTarget as HTMLInputElement).value));
-		ui.headsetVolume[uuid] = Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : 100;
+		const max = ui.headsetBoost?.[uuid] ? 200 : 100;
+		ui.headsetVolume[uuid] = Number.isFinite(v) ? Math.min(max, Math.max(0, v)) : 100;
 		saveUi();
-		api.setDs5HeadsetVolume($state.snapshot(ui.headsetVolume) as Record<string, number>).catch(() => {});
+		pushHeadset();
+	}
+
+	/** Boost on: the bar goes to 200 %. Off: a level above 100 comes back to 100. */
+	function toggleHeadsetBoost(uuid: string) {
+		ui.headsetBoost ??= {};
+		const on = !ui.headsetBoost[uuid];
+		if (on) ui.headsetBoost[uuid] = true;
+		else {
+			delete ui.headsetBoost[uuid];
+			if ((ui.headsetVolume[uuid] ?? 100) > 100) ui.headsetVolume[uuid] = 100;
+		}
+		saveUi();
+		pushHeadset();
 	}
 
 	function setDisabled(uuid: string, off: boolean) {
@@ -222,13 +243,24 @@
 									class="hp-range"
 									type="range"
 									min="0"
-									max="100"
+									max={ui.headsetBoost?.[pad.uuid] ? 200 : 100}
 									step="5"
 									use:navItem
 									value={ui.headsetVolume[pad.uuid] ?? 100}
 									oninput={(e) => setHeadsetVolume(pad.uuid, e)}
 								/>
-								<span class="hp-val mono">{ui.headsetVolume[pad.uuid] ?? 100}%</span>
+								<span class="hp-val mono" class:boosted={(ui.headsetVolume[pad.uuid] ?? 100) > 100}
+									>{ui.headsetVolume[pad.uuid] ?? 100}%</span
+								>
+								<button
+									type="button"
+									class="seg-btn hp-boost"
+									class:on={!!ui.headsetBoost?.[pad.uuid]}
+									aria-pressed={!!ui.headsetBoost?.[pad.uuid]}
+									title={t('controllers.headsetBoostHint')}
+									use:navItem
+									onclick={() => toggleHeadsetBoost(pad.uuid)}
+								>{t('controllers.headsetBoost')}</button>
 							</div>
 						{/if}
 					</li>
@@ -328,6 +360,13 @@
 		color: var(--text-muted);
 		width: 4ch;
 		text-align: right;
+	}
+	.hp-val.boosted {
+		color: var(--accent-fg, var(--accent));
+		font-weight: 600;
+	}
+	.hp-boost {
+		flex: none;
 	}
 	.seg-lab {
 		font-size: 11.5px;

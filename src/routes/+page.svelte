@@ -1314,6 +1314,18 @@
 		api.setAudioDevices(ui.micDevice ?? '', ui.speakerDevice ?? '').catch(() => {});
 	});
 
+	// Waking a sleeping PS5 host before connecting (Settings → Network) follows the setting.
+	$effect(() => {
+		if (isPopup) return;
+		api.setWakeHosts(ui.wakeHosts !== false).catch(() => {});
+	});
+
+	// Pulsar's own volume (Settings → Display → Audio, session menu → Audio) follows the setting.
+	$effect(() => {
+		if (isPopup) return;
+		api.setMasterVolume(ui.masterVolume ?? 100).catch(() => {});
+	});
+
 	// Ringtone of an incoming voice call (Settings → Display → Audio) follows the setting.
 	$effect(() => {
 		if (isPopup) return;

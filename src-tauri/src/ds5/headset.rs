@@ -46,6 +46,10 @@ const QUEUE: usize = 64;
 pub const DEFAULT_VOLUME: u8 = 100;
 /// Range of the volume bar: 1 % = -40 dB, 100 % = 0 dB, 0 % = mute.
 const RANGE_DB: f32 = 40.0;
+/// Highest level with boost on: 200 % = twice the amplitude (+6 dB), soft-limited.
+pub const MAX_BOOST_VOLUME: u8 = 200;
+/// Where the soft limiter of a boosted mix starts bending (below it a boost is a plain gain).
+const LIMIT_KNEE: f32 = 0.8;
 
 /// Where the client's player sends one decoded packet.
 pub enum Tap {
@@ -64,6 +68,8 @@ pub struct RoutedPad {
 	pub slot: u8,
 	pub uuid: String,
 	pub volume: u8,
+	/// Boost on: the bar goes to [`MAX_BOOST_VOLUME`].
+	pub boost: bool,
 	/// Light-bar colour the game set last (None = never set).
 	pub rgb: Option<[u8; 3]>,
 }
@@ -80,8 +86,10 @@ struct Routes {
 	claims: HashMap<u64, BTreeMap<u8, Claim>>,
 	/// (play id, slot) of every pad that wants the client output silent.
 	silencers: HashSet<(u64, u8)>,
-	/// Volume per pad uuid (0-100).
+	/// Volume per pad uuid (0-100; up to [`MAX_BOOST_VOLUME`] for a pad with boost on).
 	volumes: HashMap<String, u8>,
+	/// Pads with boost on (the UI's `ui.headsetBoost`).
+	boost: HashSet<String>,
 }
 
 static ROUTES: Mutex<Option<Routes>> = Mutex::new(None);
@@ -119,6 +127,7 @@ pub fn routed_pads(play_id: u64) -> Vec<RoutedPad> {
 						slot: *slot,
 						uuid: c.uuid.clone(),
 						volume: r.volumes.get(&c.uuid).copied().unwrap_or(DEFAULT_VOLUME),
+						boost: r.boost.contains(&c.uuid),
 						rgb: c.rgb,
 					})
 					.collect()
@@ -127,15 +136,15 @@ pub fn routed_pads(play_id: u64) -> Vec<RoutedPad> {
 	})
 }
 
-/// The `hpvol` line for the renderer: `uuid:volume:rrggbb,...` (rgb `-` when unknown),
-/// empty when no pad is routed.
+/// The `hpvol` line for the renderer: `uuid:volume:rrggbb:boost,...` (rgb `-` when unknown,
+/// boost `1`/`0`), empty when no pad is routed.
 pub fn overlay_line(pads: &[RoutedPad]) -> String {
 	pads.iter()
 		.map(|p| {
 			let rgb = p.rgb.map_or("-".to_string(), |[r, g, b]| {
 				format!("{r:02x}{g:02x}{b:02x}")
 			});
-			format!("{}:{}:{rgb}", p.uuid, p.volume)
+			format!("{}:{}:{rgb}:{}", p.uuid, p.volume, u8::from(p.boost))
 		})
 		.collect::<Vec<_>>()
 		.join(",")
@@ -143,12 +152,48 @@ pub fn overlay_line(pads: &[RoutedPad]) -> String {
 
 /// All saved levels (the UI's `ui.headsetVolume`), replacing the previous map.
 pub fn set_volumes(map: HashMap<String, u8>) {
-	with(|r| r.volumes = map.into_iter().map(|(k, v)| (k, v.min(100))).collect());
+	with(|r| {
+		r.volumes = map.into_iter().map(|(k, v)| (k, v.min(MAX_BOOST_VOLUME))).collect();
+		clamp_unboosted(r);
+	});
+}
+
+/// All saved boost switches (the UI's `ui.headsetBoost`), replacing the previous set.
+pub fn set_boosts(map: HashMap<String, bool>) {
+	with(|r| {
+		r.boost = map.into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect();
+		clamp_unboosted(r);
+	});
+}
+
+/// One pad's boost switch, live (from the in-session menu). Off brings a boosted level back
+/// to 100.
+pub fn set_boost(uuid: &str, on: bool) {
+	with(|r| {
+		if on {
+			r.boost.insert(uuid.to_string());
+		} else {
+			r.boost.remove(uuid);
+		}
+		clamp_unboosted(r);
+	});
+}
+
+/// A level above 100 only stands while that pad's boost is on.
+fn clamp_unboosted(r: &mut Routes) {
+	for (uuid, v) in r.volumes.iter_mut() {
+		if !r.boost.contains(uuid) {
+			*v = (*v).min(100);
+		}
+	}
 }
 
 /// One pad's level, live (from the in-session menu).
 pub fn set_volume(uuid: &str, volume: u8) {
-	with(|r| r.volumes.insert(uuid.to_string(), volume.min(100)));
+	with(|r| {
+		let max = if r.boost.contains(uuid) { MAX_BOOST_VOLUME } else { 100 };
+		r.volumes.insert(uuid.to_string(), volume.min(max));
+	});
 }
 
 fn volume(uuid: &str) -> u8 {
@@ -156,11 +201,13 @@ fn volume(uuid: &str) -> u8 {
 }
 
 /// Linear gain for a volume level: 0 = mute, 1..=100 spans -40..0 dB (even steps for the
-/// ear, unlike a linear bar where the top half barely changes anything).
+/// ear, unlike a linear bar where the top half barely changes anything); boost levels
+/// 101..=200 go linearly from 1.0 to 2.0 (+6 dB), soft-limited in [`apply_gain`].
 pub fn gain(volume: u8) -> f32 {
-	match volume.min(100) {
+	match volume.min(MAX_BOOST_VOLUME) {
 		0 => 0.0,
 		100 => 1.0,
+		v if v > 100 => 1.0 + (v - 100) as f32 / 100.0,
 		v => 10f32.powf((v as f32 - 100.0) / 99.0 * RANGE_DB / 20.0),
 	}
 }
@@ -354,7 +401,8 @@ impl PadHeadset {
 		if self.out.is_empty() {
 			return;
 		}
-		let target = gain(volume(&self.uuid));
+		// The pad's own level times Pulsar's own volume (`master_volume`).
+		let target = gain(volume(&self.uuid)) * crate::master_volume::gain();
 		for mut s in std::mem::take(&mut self.out) {
 			self.slots += 1;
 			if let Some(p) = s.pcm.as_mut() {
@@ -405,11 +453,27 @@ fn apply_gain(pcm: &mut [f32], from: f32, to: f32) {
 	if frames == 0 || (from == 1.0 && to == 1.0) {
 		return;
 	}
+	let boosted = from > 1.0 || to > 1.0;
 	for (i, fr) in pcm.chunks_exact_mut(2).enumerate() {
 		let g = from + (to - from) * (i + 1) as f32 / frames as f32;
 		fr[0] *= g;
 		fr[1] *= g;
+		if boosted {
+			fr[0] = soft_limit(fr[0]);
+			fr[1] = soft_limit(fr[1]);
+		}
 	}
+}
+
+/// A boosted sample kept under full scale without a hard clip: unchanged up to
+/// [`LIMIT_KNEE`], then bent smoothly towards 1.0.
+fn soft_limit(x: f32) -> f32 {
+	let a = x.abs();
+	if a <= LIMIT_KNEE {
+		return x;
+	}
+	let room = 1.0 - LIMIT_KNEE;
+	(LIMIT_KNEE + room * ((a - LIMIT_KNEE) / room).tanh()).copysign(x)
 }
 
 /// The pad's speaker format (same as `audio::SpeakerEncoder`): 48 kHz stereo CELT low
@@ -498,7 +562,9 @@ mod tests {
 	fn gain_curve_and_ramp() {
 		assert_eq!(gain(0), 0.0);
 		assert_eq!(gain(100), 1.0);
-		assert_eq!(gain(200), 1.0, "clamped");
+		assert_eq!(gain(200), 2.0, "boost: twice the amplitude");
+		assert_eq!(gain(250), 2.0, "clamped");
+		assert!((100..200).all(|v| gain(v) < gain(v + 1)));
 		assert!((20.0 * gain(1).log10() + 40.0).abs() < 0.01, "1 % = -40 dB");
 		let mid = 20.0 * gain(50).log10();
 		assert!((-21.0..-19.0).contains(&mid), "50 % ≈ -20 dB ({mid})");
@@ -510,6 +576,32 @@ mod tests {
 		let mut u = vec![0.3f32; 4];
 		apply_gain(&mut u, 1.0, 1.0);
 		assert_eq!(u, vec![0.3; 4]);
+		// Boosted: quiet samples are a plain gain, loud ones are bent under full scale.
+		let mut q = vec![0.2f32, -0.2];
+		apply_gain(&mut q, 2.0, 2.0);
+		assert_eq!(q, vec![0.4, -0.4]);
+		let mut l = vec![0.9f32, -0.9];
+		apply_gain(&mut l, 2.0, 2.0);
+		assert!(l[0] > 0.8 && l[0] < 1.0 && l[1] == -l[0], "soft-limited: {l:?}");
+	}
+
+	#[test]
+	fn boost_allows_up_to_200_and_off_brings_it_back_to_100() {
+		set_boosts(HashMap::new());
+		set_volume("boost-pad", 180);
+		assert_eq!(volume("boost-pad"), 100, "no boost: capped at 100");
+		set_boost("boost-pad", true);
+		set_volume("boost-pad", 180);
+		assert_eq!(volume("boost-pad"), 180);
+		set_volume("boost-pad", 250);
+		assert_eq!(volume("boost-pad"), MAX_BOOST_VOLUME);
+		set_boost("boost-pad", false);
+		assert_eq!(volume("boost-pad"), 100, "boost off: back to 100");
+		set_boosts(HashMap::from([("boost-pad".to_string(), true)]));
+		set_volumes(HashMap::from([("boost-pad".to_string(), 150)]));
+		assert_eq!(volume("boost-pad"), 150);
+		set_boosts(HashMap::new());
+		assert_eq!(volume("boost-pad"), 100);
 	}
 
 	#[test]
@@ -519,16 +611,18 @@ mod tests {
 				slot: 0,
 				uuid: "abc".into(),
 				volume: 80,
+				boost: false,
 				rgb: Some([0, 255, 16]),
 			},
 			RoutedPad {
 				slot: 2,
 				uuid: "def".into(),
-				volume: 100,
+				volume: 150,
+				boost: true,
 				rgb: None,
 			},
 		];
-		assert_eq!(overlay_line(&pads), "abc:80:00ff10,def:100:-");
+		assert_eq!(overlay_line(&pads), "abc:80:00ff10:0,def:150:-:1");
 		assert_eq!(overlay_line(&[]), "");
 	}
 
@@ -647,6 +741,7 @@ mod tests {
 				slot: 0,
 				uuid: "pad-a".into(),
 				volume: DEFAULT_VOLUME,
+				boost: false,
 				rgb: Some([1, 2, 3])
 			}]
 		);

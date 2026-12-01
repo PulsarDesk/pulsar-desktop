@@ -58,6 +58,7 @@ mod os {
 	}
 	pub fn warp(_x: f64, _y: f64) {}
 	pub fn associate(_connected: bool) {}
+	pub fn hide_cursor(_hide: bool) {}
 	pub fn buttons_down() -> bool {
 		false
 	}

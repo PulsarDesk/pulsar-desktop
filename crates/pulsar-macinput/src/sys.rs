@@ -110,6 +110,7 @@ extern "C" {
 	pub static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
 
 	pub fn CFRelease(cf: CFTypeRef);
+	pub fn CFStringCreateWithCString(allocator: CFTypeRef, c_str: *const std::ffi::c_char, encoding: u32) -> CFStringRef;
 	pub fn CFMachPortCreateRunLoopSource(allocator: CFTypeRef, port: CFMachPortRef, order: isize) -> CFRunLoopSourceRef;
 	pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
 	pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
@@ -164,6 +165,14 @@ extern "C" {
 	pub fn CGEventCreate(source: *mut c_void) -> CGEventRef;
 	pub fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
 	pub fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+	pub fn CGMainDisplayID() -> u32;
+	pub fn CGDisplayHideCursor(display: u32) -> i32;
+	pub fn CGDisplayShowCursor(display: u32) -> i32;
+	// Private (SkyLight, re-exported by CoreGraphics): let this process hide the cursor while
+	// another app is frontmost. Our renderer is a separate process; while its window has the
+	// focus, a plain CGDisplayHideCursor from here would be ignored.
+	pub fn _CGSDefaultConnection() -> i32;
+	pub fn CGSSetConnectionProperty(cid: i32, target_cid: i32, key: CFStringRef, value: CFTypeRef) -> i32;
 	pub fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
 	pub fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
 	pub fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;

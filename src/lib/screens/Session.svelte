@@ -1204,18 +1204,42 @@
 					}
 					break;
 				}
-				// DualSense headphone bar on the overlay hub: `ov set hpvol uuid,level` (0-100).
-				// Rust already applied it live; persist it per pad and resync the map.
-				case 'hpvol': {
+				// DualSense headphone bar on the overlay hub: `ov set hpvol uuid,level` (0-100, up
+				// to 200 with boost) and its boost pill `ov set hpboost uuid,0|1`. Rust already
+				// applied them live; persist them per pad and resync the maps.
+				// Pulsar's own volume from the Audio view: `ov set mvol N` (0-100). Rust already
+				// applied it; persist it (the +page effect pushes it back, a no-op).
+				case 'mvol': {
+					const v = Number(val);
+					if (Number.isFinite(v)) {
+						ui.masterVolume = Math.min(100, Math.max(0, Math.round(v)));
+						saveUi();
+					}
+					break;
+				}
+				case 'hpvol':
+				case 'hpboost': {
 					const comma = val.indexOf(',');
 					if (comma < 0) break;
 					const uuid = val.slice(0, comma);
 					const v = Number(val.slice(comma + 1));
-					if (uuid && Number.isFinite(v)) {
-						ui.headsetVolume[uuid] = Math.min(100, Math.max(0, Math.round(v)));
-						saveUi();
-						api.setDs5HeadsetVolume($state.snapshot(ui.headsetVolume) as Record<string, number>).catch(() => {});
+					if (!uuid || !Number.isFinite(v)) break;
+					ui.headsetBoost ??= {};
+					if (field === 'hpboost') {
+						if (v) ui.headsetBoost[uuid] = true;
+						else {
+							delete ui.headsetBoost[uuid];
+							if ((ui.headsetVolume[uuid] ?? 100) > 100) ui.headsetVolume[uuid] = 100;
+						}
+					} else {
+						const max = ui.headsetBoost[uuid] ? 200 : 100;
+						ui.headsetVolume[uuid] = Math.min(max, Math.max(0, Math.round(v)));
 					}
+					saveUi();
+					api.setDs5HeadsetVolume(
+						$state.snapshot(ui.headsetVolume) as Record<string, number>,
+						$state.snapshot(ui.headsetBoost) as Record<string, boolean>,
+					).catch(() => {});
 					break;
 				}
 				// Overlay enable/disable SET: the egui Controllers view emits

@@ -310,13 +310,27 @@ pub(crate) fn start_render_reader(
 				match (it.next(), it.next()) {
 					(Some("ov"), Some("set")) => {
 						if let (Some(field), Some(val)) = (it.next(), it.next()) {
-							// DualSense headphone bar (`hpvol uuid,level`): apply at once on the pad
-							// thread's next block; the webview persists it (ui.headsetVolume).
+							// DualSense headphone bar (`hpvol uuid,level`) and its boost switch
+							// (`hpboost uuid,0|1`): apply at once on the pad thread's next block; the
+							// webview persists them (ui.headsetVolume, ui.headsetBoost).
 							// Not logged: a drag sends one per step.
-							if field == "hpvol" {
+							// Pulsar's own volume from the Audio view (`mvol N`): applied at once;
+							// the webview persists it (ui.masterVolume).
+							if field == "mvol" {
+								if let Ok(v) = val.parse::<u8>() {
+									crate::master_volume::set(v);
+								}
+								let _ = app.emit("overlay-cmd", (cur_id, field.to_string(), val.to_string()));
+								continue 'lines;
+							}
+							if field == "hpvol" || field == "hpboost" {
 								if let Some((uuid, v)) = val.split_once(',') {
 									if let Ok(v) = v.parse::<u8>() {
-										crate::ds5::headset::set_volume(uuid, v);
+										if field == "hpboost" {
+											crate::ds5::headset::set_boost(uuid, v != 0);
+										} else {
+											crate::ds5::headset::set_volume(uuid, v);
+										}
 									}
 								}
 								let _ = app.emit("overlay-cmd", (cur_id, field.to_string(), val.to_string()));

@@ -577,6 +577,40 @@ pub fn associate(connected: bool) {
 	}
 }
 
+/// Hide (`true`) or show the cursor. Balanced here: CoreGraphics counts hides, so a second
+/// hide without a show in between would leave it hidden after release.
+pub fn hide_cursor(hide: bool) {
+	static HIDDEN: AtomicBool = AtomicBool::new(false);
+	static BACKGROUND: std::sync::Once = std::sync::Once::new();
+	if HIDDEN.swap(hide, SeqCst) == hide {
+		return;
+	}
+	BACKGROUND.call_once(|| {
+		// SAFETY: a static C string; the CFString is released after use. The property call is
+		// harmless when the key is unknown (it only returns an error).
+		unsafe {
+			let key = CFStringCreateWithCString(std::ptr::null(), c"SetsCursorInBackground".as_ptr(), 0x0800_0100);
+			if !key.is_null() {
+				let cid = _CGSDefaultConnection();
+				let r = CGSSetConnectionProperty(cid, cid, key, kCFBooleanTrue);
+				CFRelease(key);
+				if r != 0 {
+					tracing::warn!(r, "cursor: SetsCursorInBackground refused (hiding only while Pulsar is frontmost)");
+				}
+			}
+		}
+	});
+	// SAFETY: plain calls on the main display.
+	unsafe {
+		let d = CGMainDisplayID();
+		if hide {
+			CGDisplayHideCursor(d);
+		} else {
+			CGDisplayShowCursor(d);
+		}
+	}
+}
+
 pub fn buttons_down() -> bool {
 	// SAFETY: plain queries.
 	unsafe { (0..3).any(|b| CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, b)) }
