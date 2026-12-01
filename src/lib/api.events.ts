@@ -55,6 +55,15 @@ export type NavInput = {
 /** Subscribe to the gilrs→webview controller-nav bridge (started via api.gamepadNavStart).
  * The only pad-nav input on Linux (no webview Gamepad API), preferred everywhere. */
 export const onGamepadNav = (cb: (s: NavInput) => void) => listenTo<NavInput>('gamepad-nav', cb);
+/** One game's large art (a console's key art, a JPEG `data:` URL), fetched in the
+ * background after `listRemoteGames(target)` returned the list. */
+export type GameArt = { target: string; id: string; image: string };
+export const onGameArt = (cb: (a: GameArt) => void) => listenTo<GameArt>('game-art', cb);
+/** The host of a game list said who it is with the list (name and/or picture data URL),
+ * before any stream. */
+export type GameHostIdentity = { target: string; name: string | null; avatar: string | null };
+export const onGameHostIdentity = (cb: (h: GameHostIdentity) => void) =>
+	listenTo<GameHostIdentity>('game-host-identity', cb);
 /** Linux .deb/.rpm update download progress (bytes; total 0 = unknown). */
 export const onPkgUpdateProgress = (cb: (p: { received: number; total: number }) => void) =>
 	listenTo<{ received: number; total: number }>('pkg-update-progress', cb);

@@ -5,7 +5,10 @@
 use pulsar_core::config::Config;
 // Controller reading + rumble are via crate::controllers (SDL3) now, not gilrs.
 use pulsar_core::pipeline::HwEncoder;
-use pulsar_core::service::{gen_password, request_games, request_launch, GameInfo};
+use pulsar_core::service::{
+	decode_data, decode_game_art, gen_password, request_games, request_launch, send_bye, send_game_art_request, DataMsg,
+	GameInfo,
+};
 use pulsar_core::Transport;
 use tauri::{AppHandle, Emitter, State};
 
@@ -421,7 +424,74 @@ pub(crate) async fn list_remote_games(
 	if !auth_result? {
 		return Err(crate::i18n::t("err.denied").into());
 	}
-	request_games(&mut sess).await.map_err(|e| e.to_string())
+	let games = request_games(&mut sess).await.map_err(|e| e.to_string())?;
+	// Large art (a console's key art) does not fit in the list's one datagram: ask for it
+	// game by game on the same session, in the background, and hand each one to the UI as
+	// a `game-art` event. The first unanswered request ends it (an older host does not know
+	// the message); a host without art for a game answers empty. Meanwhile a host may say
+	// who it is (name, picture) with the list: that goes to the UI as `game-host-identity`.
+	// A console's home card (`desktop`, kind `console-home`) has art too (what is in front);
+	// a desktop host's `desktop` card already carries its live screenshot. Asked last, so an
+	// unexpected silence about it costs no game its art.
+	let mut ids: Vec<String> = games.iter().filter(|g| g.id != "desktop").map(|g| g.id.clone()).collect();
+	if games.iter().any(|g| g.id == "desktop" && g.kind == "console-home") {
+		ids.push("desktop".into());
+	}
+	tauri::async_runtime::spawn(async move {
+		'games: for id in ids {
+			if send_game_art_request(&mut sess, &id).await.is_err() {
+				break;
+			}
+			loop {
+				let bytes = match tokio::time::timeout(std::time::Duration::from_secs(3), sess.recv()).await {
+					Ok(Some(b)) => b,
+					_ => break 'games,
+				};
+				if let Some((got, image)) = decode_game_art(&bytes) {
+					if got != id {
+						continue;
+					}
+					if !image.is_empty() {
+						let _ = app.emit("game-art", GameArt { target: target.clone(), id, image });
+					}
+					break;
+				}
+				match decode_data(&bytes) {
+					Some(DataMsg::Avatar(png)) => {
+						let identity = HostIdentity {
+							target: target.clone(),
+							name: None,
+							avatar: Some(crate::avatar::data_url(&png)),
+						};
+						let _ = app.emit("game-host-identity", identity);
+					}
+					Some(DataMsg::PeerName(name)) => {
+						let identity = HostIdentity { target: target.clone(), name: Some(name), avatar: None };
+						let _ = app.emit("game-host-identity", identity);
+					}
+					_ => {}
+				}
+			}
+		}
+		let _ = send_bye(&mut sess).await;
+	});
+	Ok(games)
+}
+
+/// Who the host of a game list is, as it said with the list (`list_remote_games`).
+#[derive(Clone, serde::Serialize)]
+struct HostIdentity {
+	target: String,
+	name: Option<String>,
+	avatar: Option<String>,
+}
+
+/// One game's large art, fetched after the list (`list_remote_games`).
+#[derive(Clone, serde::Serialize)]
+struct GameArt {
+	target: String,
+	id: String,
+	image: String,
 }
 
 /// Same-host co-op component status for Settings.

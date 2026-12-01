@@ -2863,6 +2863,8 @@ pub(crate) async fn bring_online(
 						}
 					}),
 					on_reverse: Box::new(on_reverse),
+					// No separate large art: a desktop host's covers travel in the list itself.
+					game_art: Box::new(|_: &str| String::new()),
 					stream_caps: Box::new({
 						let answer = crate::caps_guard::guarded(app_h.clone(), media_features, stream_caps);
 						move || {

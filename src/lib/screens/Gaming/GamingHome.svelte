@@ -119,6 +119,24 @@
 		tick().then(() => nav.focusFirst());
 	}
 
+	// The hero shows the selected device: the one holding the (pad / keyboard) focus or under
+	// the mouse. None at first (the hero then shows the screen's title).
+	let selId = $state('');
+	const sel = $derived.by(() => {
+		if (!selId) return undefined;
+		const lanHost = lanHosts.find((d) => d.id === selId);
+		if (lanHost) return { id: lanHost.id, name: lanHost.name };
+		return recents.find((r) => r.id === selId) ?? devices.find((p) => p.id === selId);
+	});
+
+	// A vertical mouse wheel scrolls a shelf sideways (it has no vertical scroll of its own).
+	function shelfWheel(e: WheelEvent) {
+		const el = e.currentTarget as HTMLElement;
+		if (Math.abs(e.deltaY) <= Math.abs(e.deltaX) || el.scrollWidth <= el.clientWidth) return;
+		e.preventDefault();
+		el.scrollLeft += e.deltaY;
+	}
+
 	// Display image for a recent: the user-chosen `image` (icon: or data URL) wins,
 	// then the pushed identity avatar, else initials.
 	const recentImg = (r: { image?: string; avatar?: string }) =>
@@ -128,131 +146,132 @@
 </script>
 
 <div class="ghome">
+	<!-- Hero: the selected device (pad focus / mouse) big, else the screen's title; the
+	     connect button beside it. Shelves of device tiles below, like the games screen. -->
 	<div class="hero">
-		<span class="eyebrow mono">{t('gaming.eyebrow')}</span>
-		<h1>{t('gaming.title')}</h1>
+		<div class="hmeta">
+			{#if sel}
+				<span class="eyebrow mono">
+					<span class="rdot" class:on={isOnline(sel.id)}></span>
+					{isOnline(sel.id) ? t('home.online') : t('home.unknown')}
+				</span>
+				<h1 class="selectable">{sel.name}</h1>
+				<span class="hid mono selectable">{fmtPeerId(sel.id)}</span>
+			{:else}
+				<span class="eyebrow mono">{t('gaming.eyebrow')}</span>
+				<h1>{t('gaming.devices')}</h1>
+			{/if}
+		</div>
 		<button class="btn btn-primary connect" data-navdefault use:navItem onclick={() => (modalOpen = true)}>
 			<Icon name="connect" size={20} />
 			{t('gaming.connectCta')}
 		</button>
 	</div>
 
-	{#if lanHosts.length}
-		<div class="recents">
-			<div class="rlab"><span class="lpulse"></span>{t('gaming.lan')}</div>
-			<div class="rgrid">
-				{#each lanHosts as d (d.addr + '|' + d.id)}
-					<div class="rrow" data-navgroup>
-						<button class="rcard" data-navcard use:navItem onclick={() => onPickHost(d.id, d.name)}>
-							<span class="ravatar">
-								{#if avatarFor(d.id)}<img class="rimg" src={avatarFor(d.id)} alt="" />{:else}{initials(d.name)}{/if}
-							</span>
-							<span class="rmeta">
-								<span class="rname">{d.name}{@render savedMark(d.id)}</span>
-								<span class="rid mono">{fmtPeerId(d.id)}</span>
-							</span>
-						</button>
-						<div class="ractions">{@render star(d.id, d.name)}</div>
-					</div>
-				{/each}
-			</div>
-		</div>
-	{/if}
-
-	<div class="recents">
-		<div class="rlab">{t('gaming.recents')}</div>
-		{#if recents.length === 0}
-			<div class="empty">{t('gaming.noRecents')}</div>
-		{:else}
-			<div class="rgrid">
-				{#each recents as r (r.id)}
-					<div class="rrow" data-navgroup>
-						<button class="rcard" data-navcard use:navItem onclick={() => onPickHost(r.id, r.name)}>
-							<span class="ravatar">
-								{#if recentImg(r)}
-									<img class="rimg" src={recentImg(r)} alt="" />
-								{:else if recentIcon(r)}
-									<Icon name={recentIcon(r)} size={20} />
-								{:else}{initials(r.name)}{/if}
-							</span>
-							<span class="rmeta">
-								<span class="rname">
-									<span class="rdot" class:on={isOnline(r.id)} title={isOnline(r.id) ? t('home.online') : t('home.unknown')}></span>
-									{r.name}{@render savedMark(r.id)}
-								</span>
-								<span class="rid mono">{fmtPeerId(r.id)}</span>
-							</span>
-						</button>
-						<div class="ractions">
-							{@render star(r.id, r.name)}
-							<button
-								class="ract"
-								use:navItem
-								title={t('home.removeRecent')}
-								aria-label={t('home.removeRecent')}
-								onclick={() => removeFromGameHistory(r.id)}><Icon name="x" size={13} /></button
-							>
-						</div>
-					</div>
-				{/each}
-			</div>
-		{/if}
-	</div>
-
-	<div class="recents">
-		<div class="rlab">
-			{t('gaming.devices')}
-			<button
-				class="radd"
-				use:navItem
-				title={t('gaming.addDevice')}
-				aria-label={t('gaming.addDevice')}
-				onclick={openAdd}><Icon name="plus" size={14} /></button
-			>
-		</div>
-		{#if devices.length === 0}
-			<div class="empty">{t('gaming.noDevices')}</div>
-		{/if}
-		<div class="rgrid">
-			{#each devices as p (p.id)}
-				<div class="rrow" data-navgroup>
-					<button class="rcard" data-navcard use:navItem onclick={() => onPickHost(p.id, p.name)}>
-						<span class="ravatar">
-							{#if recentImg(p)}
-								<img class="rimg" src={recentImg(p)} alt="" />
-							{:else if recentIcon(p)}
-								<Icon name={recentIcon(p)} size={20} />
-							{:else}{initials(p.name)}{/if}
-						</span>
-						<span class="rmeta">
-							<span class="rname">
-								<span class="rdot" class:on={isOnline(p.id)}></span>
-								{p.name}
-							</span>
-							<span class="rid mono">{fmtPeerId(p.id)}</span>
-						</span>
-					</button>
-					<div class="ractions">
-						<button
-							class="ract"
-							use:navItem
-							title={t('recent.edit')}
-							aria-label={t('recent.edit')}
-							onclick={() => openEdit(p)}><Icon name="edit" size={13} /></button
-						>
-						<button
-							class="ract"
-							use:navItem
-							title={t('gaming.removeDevice')}
-							aria-label={t('gaming.removeDevice')}
-							onclick={() => askRemove(p)}><Icon name="x" size={13} /></button
-						>
-					</div>
+	<div class="shelves">
+		{#if lanHosts.length}
+			<section>
+				<div class="rlab"><span class="lpulse"></span>{t('gaming.lan')}</div>
+				<div class="shelf" onwheel={shelfWheel}>
+					{#each lanHosts as d (d.addr + '|' + d.id)}
+						{@render tile({ id: d.id, name: d.name, avatar: avatarFor(d.id) }, 'lan')}
+					{/each}
 				</div>
-			{/each}
-		</div>
+			</section>
+		{/if}
+
+		<section>
+			<div class="rlab">{t('gaming.recents')}</div>
+			{#if recents.length === 0}
+				<div class="empty">{t('gaming.noRecents')}</div>
+			{:else}
+				<div class="shelf" onwheel={shelfWheel}>
+					{#each recents as r (r.id)}
+						{@render tile(r, 'recent')}
+					{/each}
+				</div>
+			{/if}
+		</section>
+
+		<section>
+			<div class="rlab">
+				{t('gaming.devices')}
+				<button
+					class="radd"
+					use:navItem
+					title={t('gaming.addDevice')}
+					aria-label={t('gaming.addDevice')}
+					onclick={openAdd}><Icon name="plus" size={14} /></button
+				>
+			</div>
+			{#if devices.length === 0}
+				<div class="empty">{t('gaming.noDevices')}</div>
+			{:else}
+				<div class="shelf" onwheel={shelfWheel}>
+					{#each devices as p (p.id)}
+						{@render tile(p, 'device')}
+					{/each}
+				</div>
+			{/if}
+		</section>
 	</div>
 </div>
+
+{#snippet tile(p: { id: string; name: string; image?: string; avatar?: string }, kind: 'lan' | 'recent' | 'device')}
+	<div class="trow" data-navgroup>
+		<button
+			class="dtile"
+			class:sel={sel?.id === p.id}
+			data-navcard
+			use:navItem
+			onfocus={() => (selId = p.id)}
+			onpointerenter={() => (selId = p.id)}
+			onclick={() => onPickHost(p.id, p.name)}
+		>
+			<span class="ravatar">
+				{#if recentImg(p)}
+					<img class="rimg" src={recentImg(p)} alt="" />
+				{:else if recentIcon(p)}
+					<Icon name={recentIcon(p)} size={28} />
+				{:else}{initials(p.name)}{/if}
+			</span>
+			<span class="rname">
+				{#if kind !== 'lan'}<span class="rdot" class:on={isOnline(p.id)}></span>{/if}
+				<span class="rtext">{p.name}</span>{#if kind !== 'device'}{@render savedMark(p.id)}{/if}
+			</span>
+			<span class="rid mono">{fmtPeerId(p.id)}</span>
+		</button>
+		<div class="ractions">
+			{#if kind === 'device'}
+				<button
+					class="ract"
+					use:navItem
+					title={t('recent.edit')}
+					aria-label={t('recent.edit')}
+					onclick={() => openEdit(p)}><Icon name="edit" size={13} /></button
+				>
+				<button
+					class="ract"
+					use:navItem
+					title={t('gaming.removeDevice')}
+					aria-label={t('gaming.removeDevice')}
+					onclick={() => askRemove(p)}><Icon name="x" size={13} /></button
+				>
+			{:else}
+				{@render star(p.id, p.name)}
+				{#if kind === 'recent'}
+					<button
+						class="ract"
+						use:navItem
+						title={t('home.removeRecent')}
+						aria-label={t('home.removeRecent')}
+						onclick={() => removeFromGameHistory(p.id)}><Icon name="x" size={13} /></button
+					>
+				{/if}
+			{/if}
+		</div>
+	</div>
+{/snippet}
 
 {#snippet savedMark(id: string)}
 	{#if isSaved(id)}<span class="rsaved" title={t('gaming.saved')}><Icon name="star" size={12} /></span>{/if}
@@ -318,55 +337,70 @@
 	.ghome {
 		flex: 1;
 		min-height: 0;
+		overflow-x: hidden;
 		overflow-y: auto;
 		display: flex;
 		flex-direction: column;
-		align-items: center;
-		padding: 48px 24px 24px;
-		gap: 40px;
+		padding: 40px 0 24px;
+		gap: 28px;
 	}
+	/* Hero: selected device (or the screen title) on the left, the connect button on the right. */
 	.hero {
-		width: 100%;
-		max-width: 440px;
+		display: flex;
+		align-items: flex-end;
+		justify-content: space-between;
+		gap: 24px;
+		padding: 0 40px;
+		min-height: 120px;
+	}
+	.hmeta {
 		display: flex;
 		flex-direction: column;
-		align-items: center;
-		text-align: center;
-		gap: 18px;
+		gap: 6px;
+		min-width: 0;
 	}
 	.eyebrow {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
 		font-size: 11px;
 		letter-spacing: 0.16em;
 		text-transform: uppercase;
 		color: var(--accent-fg);
 	}
 	h1 {
-		font-size: 34px;
-		letter-spacing: -0.03em;
+		margin: 0;
+		font-family: var(--font-display);
+		font-size: clamp(26px, 4.2vw, 46px);
+		font-weight: 700;
+		letter-spacing: -0.02em;
+		line-height: 1.1;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.hid {
+		font-size: 12.5px;
+		color: var(--text-muted);
+		letter-spacing: 0.04em;
 	}
 	.connect {
+		flex: none;
 		justify-content: center;
-		min-width: 240px;
-		padding: 16px 28px;
-		font-size: 17px;
-		margin-top: 4px;
+		min-width: 220px;
+		padding: 15px 26px;
+		font-size: 16px;
 		/* Clip the glass-shine sweep to the button's rounded box. */
 		position: relative;
 		overflow: hidden;
 	}
-	/* Slow left→right "glass/lightning" highlight gliding across the hero connect
-	 * button. Cheap: a single skewed gradient layer animated with `transform`
-	 * (translate only — no blur/filter), so it stays light even on software paint. */
+	/* Slow left→right "glass/lightning" highlight gliding across the connect button. Cheap: one
+	 * skewed gradient layer animated with `transform` only. */
 	.connect::before {
 		content: '';
 		position: absolute;
 		inset: 0;
-		background: linear-gradient(
-			105deg,
-			transparent 30%,
-			rgba(255, 255, 255, 0.35) 50%,
-			transparent 70%
-		);
+		background: linear-gradient(105deg, transparent 30%, rgba(255, 255, 255, 0.35) 50%, transparent 70%);
 		transform: translateX(-150%);
 		/* Finite on purpose: an endless animation makes WebKitGTK repaint this area every display
 		   frame (software rendering on the Orange Pi: the idle home screen held a core at ~90 %). */
@@ -387,22 +421,22 @@
 			opacity: 0;
 		}
 	}
-	.recents {
-		width: 100%;
-		max-width: 760px;
+
+	.shelves {
+		display: flex;
+		flex-direction: column;
+		gap: 14px;
 	}
 	.rlab {
 		display: flex;
 		align-items: center;
-		justify-content: center;
 		gap: 8px;
-		font-size: 11.5px;
+		padding: 0 40px;
+		font-size: 11px;
 		color: var(--text-faint);
 		font-weight: 600;
 		text-transform: uppercase;
 		letter-spacing: 0.08em;
-		margin-bottom: 14px;
-		text-align: center;
 	}
 	.lpulse {
 		width: 7px;
@@ -410,8 +444,7 @@
 		border-radius: 50%;
 		background: var(--ok);
 		flex: none;
-		/* Finite on purpose: an endless animation makes WebKitGTK repaint this area every display
-		   frame (software rendering on the Orange Pi: the idle home screen held a core at ~90 %). */
+		/* Finite on purpose (see .connect::before). */
 		animation: lpulse 1.8s ease-out 3;
 	}
 	@keyframes lpulse {
@@ -426,53 +459,84 @@
 		}
 	}
 	.empty {
+		margin: 8px 40px 0;
 		font-size: 12.5px;
 		color: var(--text-faint);
-		text-align: center;
-		padding: 16px;
+		padding: 14px 16px;
 		border: 1px dashed var(--border);
 		border-radius: var(--r-sm);
+		max-width: 420px;
 	}
-	.rgrid {
-		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-		gap: 10px;
-	}
-	.rrow {
+	/* One horizontal row of tiles. The vertical padding leaves room for the selected tile's
+	   scale + ring (overflow-y is clipped); overflow-y is explicit so it does not compute to
+	   `auto` and become a nav scroll box. */
+	.shelf {
 		display: flex;
+		gap: 16px;
+		overflow-x: auto;
+		overflow-y: hidden;
+		padding: 12px 40px 14px;
+		scroll-padding-inline: 40px;
+		scrollbar-width: none;
+	}
+	.shelf::-webkit-scrollbar {
+		display: none;
+	}
+
+	/* A device tile: picture in the middle, name and id below. Its actions float in the
+	   top-right corner, shown on hover / focus. */
+	.trow {
+		position: relative;
+		flex: none;
+	}
+	.dtile {
+		height: clamp(120px, 20vh, 176px);
+		aspect-ratio: 4 / 3;
+		padding: 14px 12px 12px;
+		display: flex;
+		flex-direction: column;
 		align-items: center;
+		justify-content: center;
 		gap: 6px;
-	}
-	.rrow .rcard {
-		flex: 1;
-		min-width: 0;
-	}
-	.rcard {
-		display: flex;
-		align-items: center;
-		gap: 12px;
-		padding: 11px 13px;
 		background: var(--surface-2);
 		border: 1px solid var(--border);
 		border-radius: var(--r);
-		cursor: pointer;
-		text-align: left;
 		color: var(--text);
-		transition: background var(--dur) var(--ease);
+		cursor: pointer;
+		text-align: center;
+		transition:
+			transform var(--dur) var(--ease),
+			border-color var(--dur) var(--ease),
+			box-shadow var(--dur) var(--ease);
 	}
-	.rcard:hover {
-		background: var(--surface-3);
+	.dtile:hover {
+		border-color: var(--border-strong);
+	}
+	.dtile.sel {
+		transform: scale(1.06);
+		border-color: var(--accent);
+		box-shadow:
+			0 0 0 2px var(--accent),
+			0 10px 28px -8px rgb(0 0 0 / 0.55);
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.dtile {
+			transition: none;
+		}
+		.dtile.sel {
+			transform: none;
+		}
 	}
 	.ravatar {
-		width: 38px;
-		height: 38px;
-		border-radius: 10px;
+		width: 56px;
+		height: 56px;
+		border-radius: 16px;
 		background: var(--accent-soft);
 		color: var(--accent-fg);
 		display: grid;
 		place-items: center;
 		font-weight: 700;
-		font-size: 13px;
+		font-size: 18px;
 		font-family: var(--font-display);
 		flex: none;
 		overflow: hidden;
@@ -482,21 +546,23 @@
 		height: 100%;
 		object-fit: cover;
 	}
-	.rmeta {
-		display: flex;
-		flex-direction: column;
-		line-height: 1.3;
-		min-width: 0;
-	}
 	.rname {
-		font-size: 14.5px;
+		max-width: 100%;
+		font-size: 14px;
 		font-weight: 600;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
+		min-width: 0;
+	}
+	.rtext {
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.rid {
+		font-size: 11px;
+		color: var(--text-faint);
 	}
 	.rdot {
 		width: 7px;
@@ -509,41 +575,14 @@
 		background: var(--ok);
 		box-shadow: 0 0 0 2px color-mix(in oklch, var(--ok) 22%, transparent);
 	}
-	.rid {
-		font-size: 11px;
-		color: var(--text-faint);
-	}
-	/* Card actions (star / edit / remove) float over the card's right edge instead of
-	   taking width beside it: hidden until the card is hovered or holds the (pad) focus, so
-	   the card keeps its full size. A saved star stays visible as a marker. */
-	.rrow {
-		position: relative;
-	}
 	.ractions {
-		--fade: var(--surface-2);
 		position: absolute;
-		top: 1px;
-		bottom: 1px;
-		right: 1px;
+		top: 8px;
+		right: 8px;
 		display: flex;
-		align-items: center;
 		gap: 4px;
-		padding: 0 8px 0 36px;
-		border-radius: 0 var(--r) var(--r) 0;
 		pointer-events: none;
-		/* Shown with the buttons: the card's own colour fades in behind them, so a long name
-		   runs out under a gradient instead of being overdrawn. */
-		background: linear-gradient(90deg, transparent, var(--fade) 30px);
-		opacity: 0;
-		transition: opacity var(--dur) var(--ease);
-	}
-	.rrow:hover .ractions {
-		--fade: var(--surface-3);
-	}
-	.rrow:hover .ractions,
-	.rrow:focus-within .ractions,
-	.rrow:has(:global([data-navfocus])) .ractions {
-		opacity: 1;
+		z-index: 2;
 	}
 	.ract {
 		width: 28px;
@@ -564,9 +603,9 @@
 			opacity var(--dur) var(--ease),
 			transform var(--dur) var(--ease);
 	}
-	.rrow:hover .ract,
-	.rrow:focus-within .ract,
-	.rrow:has(:global([data-navfocus])) .ract {
+	.trow:hover .ract,
+	.trow:focus-within .ract,
+	.trow:has(:global([data-navfocus])) .ract {
 		opacity: 1;
 		transform: none;
 	}
@@ -578,9 +617,8 @@
 	.rstar.on {
 		color: var(--accent);
 	}
-	/* While the pad focus is on one of a card's buttons the card keeps an accent edge, so it
-	   is clear which card the buttons belong to. */
-	.rrow:has(.ract:global([data-navfocus])) .rcard {
+	/* While the pad focus is on one of a tile's buttons the tile keeps an accent edge. */
+	.trow:has(.ract:global([data-navfocus])) .dtile {
 		border-color: var(--accent);
 	}
 	/* Saved marker next to the name (the star button itself only shows on hover/focus). */
@@ -590,9 +628,7 @@
 		flex: none;
 		color: var(--accent);
 	}
-	.rsaved :global(svg) {
-		fill: currentColor;
-	}
+	.rsaved :global(svg),
 	.rstar.on :global(svg) {
 		fill: currentColor;
 	}

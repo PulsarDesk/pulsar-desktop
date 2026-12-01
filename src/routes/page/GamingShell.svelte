@@ -10,7 +10,8 @@
 	import Settings from '#lib/screens/Settings.svelte';
 	import BottomDock from './BottomDock.svelte';
 	import { gamingNav } from '#lib/gamepadNav.svelte.js';
-	import { api, onGamepadNav, type GameInfo } from '#lib/api.js';
+	import { api, onGamepadNav, onGameArt, onGameHostIdentity, type GameInfo } from '#lib/api.js';
+	import { setPeerIdentity } from '#lib/peers.svelte.js';
 	import { t } from '#lib/i18n.svelte.js';
 	import type { Target } from './sessions.svelte';
 
@@ -58,12 +59,15 @@
 	// Live host-desktop thumbnail (from the host's built-in `desktop` entry) for the
 	// pinned Desktop card.
 	let desktopImg = $state('');
+	/// The host's whole-screen card is a console's home screen (shown as "Home screen").
+	let consoleHome = $state(false);
 
 	async function openGames(id: string, name = '') {
 		gamesTarget = id;
 		gamesTargetName = name;
 		hostGames = null;
 		desktopImg = '';
+		consoleHome = false;
 		gamesErr = '';
 		gamesLoading = true;
 		gview = 'games';
@@ -73,8 +77,11 @@
 			// The host always publishes a built-in "desktop" entry (carrying a fresh live
 			// screenshot). Use its image for the pinned Desktop card and drop it from the
 			// list so Desktop isn't shown twice.
-			desktopImg = fetched.find((g) => g.id === 'desktop')?.image ?? '';
-			hostGames = fetched.filter((g) => g.id !== 'desktop');
+			const home = fetched.find((g) => g.id === 'desktop');
+			desktopImg = home?.image || arts.get(id + '|desktop') || '';
+			// A console host's whole-screen card is its home screen, not a desktop.
+			consoleHome = home?.kind === 'console-home';
+			hostGames = withArt(id, fetched.filter((g) => g.id !== 'desktop'));
 		} catch (e) {
 			gamesErr = e instanceof Error ? e.message : String(e);
 		} finally {
@@ -91,9 +98,13 @@
 		gamesTarget = '';
 	}
 	function playPick(gameId: string) {
-		const name = gameId
-			? (hostGames?.find((g) => g.id === gameId)?.title ?? gameId)
-			: t('gaming.desktop');
+		// '' = the whole screen as it is; `desktop` on a console = its home screen first.
+		const name =
+			gameId === 'desktop' && consoleHome
+				? t('gaming.homeScreen')
+				: gameId
+					? (hostGames?.find((g) => g.id === gameId)?.title ?? gameId)
+					: t(consoleHome ? 'gaming.consoleScreen' : 'gaming.desktop');
 		onConnect({ name, id: gamesTarget }, 'game', gameId);
 		backHome();
 	}
@@ -123,14 +134,40 @@
 	let unlistenNav: (() => void) | null = null;
 	let dead = false;
 
+	// A game's large art arrives after the list: it replaces that card's small picture. Kept
+	// per host + game (the art does not change), so an event that beats the list's own reply,
+	// or a later visit, still finds it.
+	let unlistenArt: (() => void) | null = null;
+	let unlistenIdentity: (() => void) | null = null;
+	const arts = new Map<string, string>();
+	const withArt = (target: string, games: GameInfo[]) =>
+		games.map((g) => {
+			const image = arts.get(target + '|' + g.id);
+			return image ? { ...g, image } : g;
+		});
+
 	onMount(() => {
 		onGamepadNav((s) => nav.ingestBridge(s)).then((off) => { if (dead) off(); else unlistenNav = off; });
+		onGameArt((a) => {
+			arts.set(a.target + '|' + a.id, a.image);
+			if (a.id === 'desktop') {
+				if (a.target === gamesTarget) desktopImg = a.image;
+				return;
+			}
+			if (a.target === gamesTarget && hostGames) hostGames = withArt(a.target, hostGames);
+		}).then((off) => { if (dead) off(); else unlistenArt = off; });
+		// The host said who it is with its list: its picture shows before any stream.
+		onGameHostIdentity((h) => {
+			setPeerIdentity(h.target, { name: h.name ?? undefined, avatar: h.avatar ?? undefined });
+		}).then((off) => { if (dead) off(); else unlistenIdentity = off; });
 	});
 	onDestroy(() => {
 		dead = true;
 		nav.stop();
 		api.gamepadNavStop().catch(() => {});
 		unlistenNav?.();
+		unlistenArt?.();
+		unlistenIdentity?.();
 	});
 
 	// Start/stop the pad nav + bridge with visibility: don't poll gilrs or move focus on
@@ -155,6 +192,7 @@
 				targetName={gamesTargetName}
 				games={hostGames}
 				{desktopImg}
+				{consoleHome}
 				loading={gamesLoading}
 				err={gamesErr}
 				onPlay={playPick}

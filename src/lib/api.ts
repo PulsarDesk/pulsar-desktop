@@ -26,7 +26,7 @@ export type {
 
 export { isTauri } from './api.invoke';
 
-export type { NavInput } from './api.events';
+export type { NavInput, GameArt } from './api.events';
 
 export { api } from './api.commands';
 
@@ -98,6 +98,8 @@ export {
 	onTabMergeInto,
 	onInputWindow,
 	onPadJoined,
+	onGameArt,
+	onGameHostIdentity,
 	onControllerConnected,
 	onNodeId,
 	onNodeVersionError,
