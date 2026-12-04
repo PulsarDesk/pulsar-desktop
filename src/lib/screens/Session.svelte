@@ -1078,6 +1078,8 @@
 					break;
 				// "Show my name on my pointer" (Streaming row): saved + sent to the host Rust-side.
 				case 'curlabel': api.setCursorLabel(playId, val === 'on').catch(() => {}); break;
+				// "Only watch" (Streaming row): this session sends the host no input while on.
+				case 'watch': api.setWatchOnly(playId, val === 'on').catch(() => {}); break;
 				case 'ovbtn': controls.setOverlayButton(val === 'on' || val === '1' || val === 'true'); break;
 				// Renderer-side button drag (Windows: the webview hotspot is buried under
 				// the video child): mirror + persist the new position, like the hotspot drag.

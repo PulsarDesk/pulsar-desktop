@@ -30,6 +30,8 @@
 	"pacing": "Kare eşitleme",
 	"curlabel": "İmlecim karşıda görünsün",
 	"info.curlabel": "Kontrol sende değilken (sadece izleme ya da karşıdaki kişi kendi faresini kullanırken) imlecin karşı ekranda adınla gösterilir; böylece bir yeri işaret edebilirsin.",
+	"watch": "Sadece izle",
+	"info.watch": "Açıkken faren, klavyen ve kolların karşıya gitmez. Sadece bu oturum için; varsayılanı Ayarlar → Güvenlik'te.",
 	"on": "Açık",
 	"off": "Kapalı",
 	"muted": "Sessiz",

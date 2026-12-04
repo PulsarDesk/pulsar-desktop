@@ -398,6 +398,9 @@ async fn respawn_render_for_codec(
 					if let Some(on) = seed.curlabel {
 						let _ = writeln!(si, "curlabel {}", if on { 1 } else { 0 });
 					}
+					if let Some(on) = seed.watch {
+						let _ = writeln!(si, "watch {}", if on { 1 } else { 0 });
+					}
 					if let Some(on) = seed.pace {
 						let _ = writeln!(si, "pace {}", if on { 1 } else { 0 });
 					}
@@ -1073,6 +1076,28 @@ pub(crate) async fn set_cursor_label(
 		}
 	}
 	Ok(())
+}
+
+/// Client: "Only watch" for session `id` (Pulsar menu → Streaming): while on, this device sends the host none of
+/// its input. Only this session; the default for new sessions is `Config::watch_only` (Settings → Security).
+#[tauri::command]
+pub(crate) fn set_watch_only(state: State<'_, AppState>, id: u64, on: bool) {
+	let play = state
+		.plays
+		.lock()
+		.unwrap()
+		.get(&id)
+		.map(|p| (p.watch_only.clone(), p.render_stdin.clone(), p.render_seed.clone()));
+	if let Some((flag, stdin, seed)) = play {
+		flag.store(on, std::sync::atomic::Ordering::Relaxed);
+		seed.lock().unwrap().watch = Some(on);
+		use std::io::Write;
+		if let Some(si) = stdin.lock().unwrap().as_mut() {
+			let _ = writeln!(si, "watch {}", if on { 1 } else { 0 });
+			let _ = si.flush();
+		}
+		tracing::info!(id, on, "session: only watch");
+	}
 }
 
 /// Client: move the overlay-open button ("ovbtnpos <x> <y>" stdin line, egui points

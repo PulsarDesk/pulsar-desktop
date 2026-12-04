@@ -30,7 +30,9 @@ const DEFAULT_CONFIG: Config = {
 	request_admin: true,
 	pre_optimize_stream: true,
 	show_remote_cursor: true,
-	share_cursor_label: true
+	share_cursor_label: true,
+	start_view_only: false,
+	watch_only: false
 };
 
 let mockConfig: Config = { ...DEFAULT_CONFIG };
@@ -323,6 +325,7 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 		case 'set_frame_pacing':
 		case 'set_stats_hud':
 		case 'set_cursor_label':
+		case 'set_watch_only':
 		case 'set_overlay_button':
 		case 'set_overlay_button_pos':
 		case 'render_chat_open':

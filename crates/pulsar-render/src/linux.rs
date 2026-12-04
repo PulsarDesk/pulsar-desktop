@@ -60,6 +60,8 @@ static STATS_HUD: AtomicBool = AtomicBool::new(false);
 /// "Show my pointer with my name on the host" (remote mode; synced via stdin `curlabel 0|1`
 /// and the caps line, flippable from the Streaming row). Default ON, like the app's config.
 static CUR_LABEL: AtomicBool = AtomicBool::new(true);
+/// "Only watch": this session sends the host no input (stdin `watch 0|1`, the caps line, the Streaming row).
+static WATCH: AtomicBool = AtomicBool::new(false);
 /// Parsec-style overlay-open button while the overlay is closed (default ON;
 /// frontend-persisted, synced via stdin `ovbtn 0|1`).
 static OVERLAY_BTN: AtomicBool = AtomicBool::new(true);
@@ -696,6 +698,11 @@ pub fn run() {
 						CUR_LABEL.store(v == "1" || v == "on" || v == "true", Ordering::SeqCst);
 					}
 				}
+				Some("watch") => {
+					if let Some(v) = it.next() {
+						WATCH.store(v == "1" || v == "on" || v == "true", Ordering::SeqCst);
+					}
+				}
 				// The host's active encode summary (rest of the line, verbatim).
 				Some("hostenc") => {
 					let rest = line.splitn(2, ' ').nth(1).unwrap_or("").to_string();
@@ -721,6 +728,7 @@ pub fn run() {
 									.store(v == "1" || v == "on" || v == "true", Ordering::SeqCst),
 								"curlabel" => CUR_LABEL
 									.store(v == "1" || v == "on" || v == "true", Ordering::SeqCst),
+								"watch" => WATCH.store(v == "1" || v == "on" || v == "true", Ordering::SeqCst),
 								// Persisted overlay-button state rides the caps line so a
 								// respawn (live codec switch) re-seeds it with everything else.
 								"ovbtn" => OVERLAY_BTN
@@ -1652,6 +1660,7 @@ unsafe fn real_run(wid: u64, mode: Mode) {
 		};
 		state.stats_hud = STATS_HUD.load(Ordering::SeqCst);
 		state.cur_label = CUR_LABEL.load(Ordering::SeqCst);
+		state.watch = WATCH.load(Ordering::SeqCst);
 		state.overlay_btn = OVERLAY_BTN.load(Ordering::SeqCst);
 		state.btn_pos = *OVBTN_POS.lock().unwrap();
 		state.fit = video::fit_label().to_string();
@@ -2775,6 +2784,10 @@ fn emit_cmd(state: &mut OverlayState, c: OverlayCmd) {
 				"curlabel" => {
 					state.cur_label = val == "on";
 					CUR_LABEL.store(val == "on", Ordering::SeqCst);
+				}
+				"watch" => {
+					state.watch = val == "on";
+					WATCH.store(val == "on", Ordering::SeqCst);
 				}
 				"ovbtn" => {
 					state.overlay_btn = val == "on";

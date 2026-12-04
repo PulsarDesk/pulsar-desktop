@@ -30,6 +30,8 @@
 	"pacing": "Frame pacing",
 	"curlabel": "Show my pointer on host",
 	"info.curlabel": "While you can't control the host (view-only, or the person there is using their own mouse), your pointer is shown on their screen with your name so you can point at things.",
+	"watch": "Only watch",
+	"info.watch": "While on, your mouse, keyboard and controllers don't reach the host. Only this session; the default is in Settings → Security.",
 	"on": "On",
 	"off": "Off",
 	"muted": "Muted",

@@ -291,6 +291,8 @@ pub(crate) struct RenderSeed {
 	/// "Show my pointer with my name on the host" ("curlabel 0|1"); a live toggle after
 	/// spawn (the spawn-time value rides the caps line).
 	pub(crate) curlabel: Option<bool>,
+	/// "Only watch" ("watch 0|1"); a live toggle after spawn (the spawn-time value rides the caps line).
+	pub(crate) watch: Option<bool>,
 	/// Frame pacing ("pace 0|1") — `--pace` only covers the spawn-time default; a
 	/// live toggle after spawn is recorded here.
 	pub(crate) pace: Option<bool>,
@@ -428,6 +430,8 @@ pub(crate) struct PlaySession {
 	/// This session's host injects real pen / touch (`FEAT_PEN` / `FEAT_TOUCH`). Per play:
 	/// split-mode panes may talk to hosts of different builds.
 	pub(crate) host_pen_touch: (bool, bool),
+	/// "Only watch": while on, the hold loop sends the host none of this session's input (`set_watch_only`).
+	pub(crate) watch_only: Arc<AtomicBool>,
 }
 
 /// Host-side stream settings pushed from the UI.

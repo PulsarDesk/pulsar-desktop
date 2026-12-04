@@ -368,6 +368,8 @@ export const api = {
 	/** Toggle the always-on mini stats HUD on the native renderer (persisted in ui). */
 	setStatsHud: (id: number, on: boolean) => invoke<void>('set_stats_hud', { id, on }),
 	setCursorLabel: (id: number, on: boolean) => invoke<void>('set_cursor_label', { id, on }),
+	/** "Only watch" for this session: no input goes to the host while on. */
+	setWatchOnly: (id: number, on: boolean) => invoke<void>('set_watch_only', { id, on }),
 	/** Toggle the always-visible overlay-open button on the native renderer. */
 	setOverlayButton: (id: number, on: boolean) => invoke<void>('set_overlay_button', { id, on }),
 	/** Move the overlay-open button (egui points from the renderer's top-left) — streamed

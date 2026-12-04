@@ -42,6 +42,23 @@ const INPUT_BACKLOG_MAX: usize = 64;
 /// Whether this host takes `ev`. Mouse side buttons (3 = back, 4 = forward) go only to hosts
 /// that advertise `FEAT_MOUSE_X`: older hosts turned every button id they did not know into a
 /// LEFT click, so a back-button press clicked on the remote. Ids past forward never go out.
+fn is_unplug(ev: &InputEvent) -> bool {
+	matches!(ev, InputEvent::GamepadDisconnect { .. })
+}
+
+/// Keep a pad event dropped while watching as that pad's latest state (a disconnect forgets the pad).
+fn keep_watched_pad(pads: &mut std::collections::BTreeMap<Option<u8>, InputEvent>, ev: InputEvent) {
+	match ev {
+		InputEvent::Gamepad(_) => {
+			pads.insert(None, ev);
+		}
+		InputEvent::GamepadSlot { slot, .. } => {
+			pads.insert(Some(slot), ev);
+		}
+		_ => {}
+	}
+}
+
 fn host_takes(ev: &InputEvent, host_mouse_x: bool) -> bool {
 	use pulsar_core::input::mouse_button;
 	match *ev {
@@ -257,6 +274,8 @@ pub(super) async fn hold_session(
 	fixed_kbps: Option<u32>,
 	// The host injects the mouse side buttons (`FEAT_MOUSE_X`, see `host_takes`).
 	host_mouse_x: bool,
+	// "Only watch" (`PlaySession::watch_only`): while on, no input goes to the host.
+	watch_only: Arc<AtomicBool>,
 ) {
 	// Client scheduling while this session runs (crates/pulsar-prio, hidden-gaps 1.14): the
 	// session read loop and this receive / forward loop are tokio tasks, and the runtime's
@@ -587,15 +606,38 @@ pub(super) async fn hold_session(
 			}
 		};
 	}
+	// What this session holds down on the host, and the "Only watch" state last seen: turning it on lets go of all of
+	// it, or a key / button / pad that was down at that instant would stay pressed on the host (its up is dropped). The
+	// loop comes round at least every `pen_tick` (50 ms), so the edge is seen without new input.
+	let mut held = pulsar_core::input::held::HeldInput::new();
+	let mut was_watching = false;
+	// Each pad's latest state while watching (dropped), keyed by slot (`None` = the legacy single pad): turning "Only
+	// watch" off sends them at once, so a button held through the toggle reaches the host without waiting for a change.
+	let mut watched_pads: std::collections::BTreeMap<Option<u8>, InputEvent> = std::collections::BTreeMap::new();
 	loop {
 		if !send_flag.load(Ordering::SeqCst) {
 			break;
 		}
+		let watching = watch_only.load(Ordering::Relaxed);
+		if watching && !was_watching {
+			for ev in held.release() {
+				let _ = send_input(&mut sess, &ev).await;
+			}
+		} else if !watching && was_watching {
+			for (_, ev) in std::mem::take(&mut watched_pads) {
+				if send_input(&mut sess, &ev).await.is_ok() {
+					held.observe(&ev);
+				}
+			}
+		}
+		was_watching = watching;
 		// Deadline for a still-pending window-list query, so the select's fallback arm can
 		// resolve it empty if the host never sends a `Windows` reply. `None` disables that arm.
 		let win_deadline = pending_windows.as_ref().map(|(_, d)| *d);
 		tokio::select! {
 			ev = input_rx.recv() => match ev {
+				// A pad unplugged while watching still goes out (it is not control): the host frees its virtual pad.
+				Some(ev) if watch_only.load(Ordering::Relaxed) && !is_unplug(&ev) => keep_watched_pad(&mut watched_pads, ev),
 				Some(ev) if !host_takes(&ev, host_mouse_x) => {}
 				Some(ev) => {
 					let mut dead = false;
@@ -615,6 +657,13 @@ pub(super) async fn hold_session(
 					let mut evs = Vec::with_capacity(batch.len());
 					for ev in batch {
 						// Drained events pass the same side-button gate as the first one.
+						if watch_only.load(Ordering::Relaxed) && !is_unplug(&ev) {
+							keep_watched_pad(&mut watched_pads, ev);
+							continue;
+						}
+						if let InputEvent::GamepadDisconnect { slot } = ev {
+							watched_pads.remove(&Some(slot));
+						}
 						if !host_takes(&ev, host_mouse_x) {
 							continue;
 						}
@@ -631,6 +680,7 @@ pub(super) async fn hold_session(
 							dead = true;
 							break;
 						}
+						held.observe(&ev);
 					}
 					if dead {
 						break;
@@ -652,7 +702,9 @@ pub(super) async fn hold_session(
 					motion.push(now, ev, &mut motion_out);
 				}
 				for ev in motion_out.drain(..) {
-					let _ = send_input(&mut sess, &ev).await;
+					if send_input(&mut sess, &ev).await.is_ok() {
+						held.observe(&ev);
+					}
 				}
 			}
 			// The held-back motion / scroll tail of a burst, when its window closes.
@@ -660,7 +712,9 @@ pub(super) async fn hold_session(
 				motion.deadline().map(tokio::time::Instant::from_std).unwrap_or_else(tokio::time::Instant::now),
 			), if motion.deadline().is_some() => {
 				if let Some(ev) = motion.poll(std::time::Instant::now()) {
-					let _ = send_input(&mut sess, &ev).await;
+					if send_input(&mut sess, &ev).await.is_ok() {
+						held.observe(&ev);
+					}
 				}
 			}
 			d = data_rx.recv() => match d {

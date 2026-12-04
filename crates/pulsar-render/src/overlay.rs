@@ -55,6 +55,8 @@ pub struct OverlayState {
 	/// Let the host show this device's pointer with its name (remote mode, the Streaming row;
 	/// synced over stdin `curlabel 0|1`).
 	pub cur_label: bool,
+	/// "Only watch": this session sends the host no input (the Streaming row; synced over stdin `watch 0|1`).
+	pub watch: bool,
 	/// Parsec-style always-visible overlay-open button (Pulsar mark, top-center)
 	/// while the overlay is CLOSED. Toggleable from the overlay + Settings.
 	pub overlay_btn: bool,
@@ -956,6 +958,7 @@ impl Default for OverlayState {
 			host_active: String::new(),
 			stats_hud: false,
 			cur_label: true,
+			watch: false,
 			overlay_btn: true,
 			btn_pos: BTN_POS_DEFAULT,
 			host_encoders: Vec::new(),
@@ -2295,6 +2298,10 @@ fn draw_stream(
 		if let Some(v) = rows.choice(ui, 8, t("curlabel"), cur, &onoff, Some(t("info.curlabel"))) {
 			cmds.push(OverlayCmd::Set("curlabel", v));
 		}
+	}
+	let watch_cur = if st.watch { "on" } else { "off" };
+	if let Some(v) = rows.choice(ui, 9, t("watch"), watch_cur, &onoff, Some(t("info.watch"))) {
+		cmds.push(OverlayCmd::Set("watch", v));
 	}
 	if rows.picking() {
 		return;

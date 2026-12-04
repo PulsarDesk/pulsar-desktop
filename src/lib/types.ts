@@ -53,6 +53,8 @@ export interface Config {
 	show_remote_cursor?: boolean;
 	/** Client: let the host show this device's name next to the pointer. Default true. */
 	share_cursor_label?: boolean;
+	start_view_only?: boolean;
+	watch_only?: boolean;
 }
 
 export type Transport = 'direct' | 'relay';

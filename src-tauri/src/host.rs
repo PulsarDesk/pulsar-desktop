@@ -1253,8 +1253,10 @@ pub(crate) async fn bring_online(
 							// Unknown until StartStream; make_on_stream will overwrite.
 							mode: crate::state::ConnMode::Remote,
 							// "Allow view-only" from the popup starts the session with control
-							// revoked; every other accept path grants control (false).
-							view_only: approved_view_only,
+							// revoked, and so does "New connections start view-only" (Settings →
+							// Security) for any session but the one this device asked to connect back.
+							view_only: approved_view_only
+								|| (!reverse_back && app_h.state::<AppState>().config.lock().unwrap().start_view_only),
 							cursor_label: true,
 						},
 					);

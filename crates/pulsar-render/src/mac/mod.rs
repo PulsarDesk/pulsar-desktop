@@ -95,6 +95,8 @@ static STATS_HUD: AtomicBool = AtomicBool::new(false);
 /// "Show my pointer with my name on the host" (remote mode; synced via stdin `curlabel 0|1`
 /// and the caps line, flippable from the Streaming row). Default ON, like the app's config.
 static CUR_LABEL: AtomicBool = AtomicBool::new(true);
+/// "Only watch": this session sends the host no input (stdin `watch 0|1`, the caps line, the Streaming row).
+static WATCH: AtomicBool = AtomicBool::new(false);
 /// Parsec-style overlay-open button while closed (`ovbtn 0|1` / caps seed). Default ON
 /// like linux.rs — the frontend only sends `ovbtn` when the user turned it OFF.
 static OVERLAY_BTN: AtomicBool = AtomicBool::new(true);
@@ -539,6 +541,9 @@ fn stdin_control() {
 		} else if let Some(rest) = l.strip_prefix("curlabel ") {
 			let v = rest.trim();
 			CUR_LABEL.store(v == "1" || v == "on" || v == "true", Ordering::SeqCst);
+		} else if let Some(rest) = l.strip_prefix("watch ") {
+			let v = rest.trim();
+			WATCH.store(v == "1" || v == "on" || v == "true", Ordering::SeqCst);
 		} else if let Some(rest) = l.strip_prefix("ovbtn ") {
 			let v = rest.trim();
 			OVERLAY_BTN.store(v == "1" || v == "on" || v == "true", Ordering::SeqCst);
@@ -569,6 +574,7 @@ fn stdin_control() {
 						"displays" => *DISPLAYS.lock().unwrap() = crate::overlay::parse_displays(v),
 						"statshud" => STATS_HUD.store(on, Ordering::SeqCst),
 						"curlabel" => CUR_LABEL.store(on, Ordering::SeqCst),
+						"watch" => WATCH.store(on, Ordering::SeqCst),
 						"ovbtn" => OVERLAY_BTN.store(on, Ordering::SeqCst),
 						"btnpos" => {
 							if let Some((x, y)) = v.split_once(',') {
@@ -831,6 +837,7 @@ fn apply_ov_cmd(ostate: &mut crate::overlay::OverlayState, c: crate::overlay::Ov
 				// (`statshud`/`ovbtn`) just confirms the same value later.
 				"statshud" => STATS_HUD.store(val == "on", Ordering::SeqCst),
 				"curlabel" => CUR_LABEL.store(val == "on", Ordering::SeqCst),
+				"watch" => WATCH.store(val == "on", Ordering::SeqCst),
 				"ovbtn" => OVERLAY_BTN.store(val == "on", Ordering::SeqCst),
 				// Audio toggles apply optimistically (linux.rs parity); the app's
 				// `audio …` line re-syncs the truth after the host acknowledges.
@@ -1418,6 +1425,7 @@ impl Renderer {
 			self.ostate.pace = PACE.load(Ordering::SeqCst);
 			self.ostate.stats_hud = STATS_HUD.load(Ordering::SeqCst);
 			self.ostate.cur_label = CUR_LABEL.load(Ordering::SeqCst);
+			self.ostate.watch = WATCH.load(Ordering::SeqCst);
 			self.ostate.overlay_btn = OVERLAY_BTN.load(Ordering::SeqCst);
 			self.ostate.btn_pos = *OVBTN_POS.lock().unwrap();
 			self.ostate.audio_tx = AUDIO_TX.load(Ordering::SeqCst);

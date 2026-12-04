@@ -89,6 +89,14 @@
 	<div class="st"><b>{t('settings.remoteCursor')}</b><span>{t('settings.remoteCursorDesc')}</span></div>
 	<button class="toggle" aria-label={t('settings.remoteCursor')} class:on={config?.show_remote_cursor ?? true} aria-pressed={config?.show_remote_cursor ?? true} onclick={() => { if (config) { config.show_remote_cursor = !(config.show_remote_cursor ?? true); saveConfig?.(); } }}><span class="knob"></span></button>
 </div>
+<div class="srow">
+	<div class="st"><b>{t('settings.startViewOnly')}</b><span>{t('settings.startViewOnlyDesc')}</span></div>
+	<button class="toggle" aria-label={t('settings.startViewOnly')} class:on={config?.start_view_only ?? false} aria-pressed={config?.start_view_only ?? false} onclick={() => { if (config) { config.start_view_only = !config.start_view_only; saveConfig?.(); } }}><span class="knob"></span></button>
+</div>
+<div class="srow">
+	<div class="st"><b>{t('settings.watchOnly')}</b><span>{t('settings.watchOnlyDesc')}</span></div>
+	<button class="toggle" aria-label={t('settings.watchOnly')} class:on={config?.watch_only ?? false} aria-pressed={config?.watch_only ?? false} onclick={() => { if (config) { config.watch_only = !config.watch_only; saveConfig?.(); } }}><span class="knob"></span></button>
+</div>
 {#if IS_WINDOWS}
 	<div class="srow">
 		<div class="st"><b>{t('settings.requestAdmin')}</b><span>{t('settings.requestAdminDesc')}</span></div>

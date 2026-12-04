@@ -275,6 +275,10 @@ pub(crate) async fn start_remote_play(
 	let disc = state.discovery.lock().unwrap().clone();
 	// "Show my pointer with my name on the host" (Pulsar menu â†’ YayÄ±n; seeds the overlay row).
 	let cur_label = state.config.lock().unwrap().share_cursor_label;
+	// "Only watch" (Settings → Security; Pulsar menu → Streaming during a session): this device sends the host no
+	// input while it is on.
+	let watch_init = state.config.lock().unwrap().watch_only;
+	let watch_only = Arc::new(AtomicBool::new(watch_init));
 	let (net_mode, relay) = {
 		let cfg = state.config.lock().unwrap();
 		(cfg.network_mode, cfg.relay.clone())
@@ -611,14 +615,15 @@ pub(crate) async fn start_remote_play(
 								use std::io::Write as _;
 								let enc = if encoder.is_empty() { "auto" } else { &encoder };
 								let line = format!(
-									"caps codecs={} encoders={} codec={} encoder={} conn={} displays={} curlabel={}",
+									"caps codecs={} encoders={} codec={} encoder={} conn={} displays={} curlabel={} watch={}",
 									allowed.join(","),
 									host_caps.encoders.join(","),
 									codec,
 									enc,
 									if transport == "relay" { "Relay" } else { "P2P" },
 									fmt_displays(&host_caps.displays),
-									u8::from(cur_label)
+									u8::from(cur_label),
+									u8::from(watch_init)
 								);
 								if let Some(si) = overlay_stdin.lock().unwrap().as_mut() {
 									let _ = writeln!(si, "{line}");
@@ -928,14 +933,15 @@ pub(crate) async fn start_remote_play(
 									use std::io::Write as _;
 									let enc = if encoder.is_empty() { "auto" } else { &encoder };
 									let line = format!(
-										"caps codecs={} encoders={} codec={} encoder={} conn={} displays={} curlabel={}",
+										"caps codecs={} encoders={} codec={} encoder={} conn={} displays={} curlabel={} watch={}",
 										allowed.join(","),
 										host_caps.encoders.join(","),
 										codec,
 										enc,
 										if transport == "relay" { "Relay" } else { "P2P" },
 										fmt_displays(&host_caps.displays),
-										u8::from(cur_label)
+										u8::from(cur_label),
+										u8::from(watch_init)
 									);
 									if let Some(si) = overlay_stdin.lock().unwrap().as_mut() {
 										let _ = writeln!(si, "{line}");
@@ -2368,6 +2374,7 @@ pub(crate) async fn start_remote_play(
 		host_touch,
 		fixed_kbps,
 		host_caps.features.iter().any(|f| f == pulsar_core::service::media::FEAT_MOUSE_X),
+		watch_only.clone(),
 	));
 
 	state.plays.lock().unwrap().insert(
@@ -2399,6 +2406,7 @@ pub(crate) async fn start_remote_play(
 			windows_query_tx,
 			host_pubkey,
 			host_pen_touch: (host_pen, host_touch),
+			watch_only,
 		},
 	);
 	Ok(PlayInfo {
