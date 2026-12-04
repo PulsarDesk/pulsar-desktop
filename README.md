@@ -49,7 +49,7 @@
 
 | | Download from the [latest release](https://github.com/PulsarDesk/pulsar-desktop/releases/latest) |
 |---|---|
-| 🪟 **Windows** 10 / 11 | `_x64-setup.exe` (`_arm64-setup.exe` for ARM laptops) |
+| 🪟 **Windows** 10 / 11 | `Pulsar-Setup_…_x64.exe` (`_arm64.exe` for ARM laptops) |
 | 🍎 **macOS** | `_aarch64.dmg` (Apple Silicon), `_x64.dmg` (Intel) |
 | 🐧 **Linux** | `.AppImage`, `.deb` or `.rpm` (x64, arm64) |
 | 🍊 **Orange Pi 5** | `_opi5_arm64.deb` (Ubuntu 22.04 + `ppa:jjriek/rockchip-multimedia`) |

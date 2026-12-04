@@ -553,9 +553,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          mapfile -t files < <(find artifacts -type f)
-          printf '%s\n' "${files[@]}"
-          gh release upload "${{ steps.semrel.outputs.new_release_git_tag }}" "${files[@]}" --clobber
+          # The version release shows only what a person installs: one installer per
+          # platform/arch. Updater-only bundles (the quiet NSIS installer, the macOS
+          # .app.tar.gz) go to the channel release, next to the manifest; signatures are
+          # embedded in the manifest and are not uploaded at all. Every installed version's
+          # updater installs whatever the manifest names, so updates keep working unchanged.
+          if [ "${{ github.ref_name }}" = "dev" ]; then CTAG="updater-dev"; else CTAG="updater-latest"; fi
+          visible=(); hidden=()
+          while IFS= read -r f; do
+            case "$(basename "$f")" in
+              *.sig) ;;
+              *-setup.exe|*.app.tar.gz) hidden+=("$f") ;;
+              *) visible+=("$f") ;;
+            esac
+          done < <(find artifacts -type f)
+          echo "visible:"; printf '  %s\n' "${visible[@]}"
+          echo "updater-only:"; printf '  %s\n' "${hidden[@]}"
+          gh release upload "${{ steps.semrel.outputs.new_release_git_tag }}" "${visible[@]}" --clobber
+          gh release view "$CTAG" >/dev/null 2>&1 || \
+            gh release create "$CTAG" --prerelease --title "Auto-update channel: $CTAG" \
+              --notes "Holds the rolling auto-update manifest and its update bundles. Do not delete."
+          if [ ${#hidden[@]} -gt 0 ]; then gh release upload "$CTAG" "${hidden[@]}" --clobber; fi
 
       - name: Publish update manifest to the channel release
         if: steps.semrel.outputs.new_release_published == 'true'
@@ -568,6 +586,7 @@ jobs:
           if [ "${{ github.ref_name }}" = "dev" ]; then CH="latest-dev.json"; CTAG="updater-dev";
           else CH="latest.json"; CTAG="updater-latest"; fi
           BASE="https://github.com/${{ github.repository }}/releases/download/${{ steps.semrel.outputs.new_release_git_tag }}"
+          export UPDATER_BASE="https://github.com/${{ github.repository }}/releases/download/$CTAG"
           node scripts/gen-update-manifest.mjs \
             artifacts \
             "${{ steps.semrel.outputs.new_release_version }}" \
@@ -575,12 +594,17 @@ jobs:
             "$CH" \
             "${NOTES:-Pulsar ${{ steps.semrel.outputs.new_release_version }}}"
           cat "$CH"
-          # Fixed-tag channel release holds ONLY the rolling manifest, so its asset
-          # download URL is STABLE (the app's updater endpoint points here).
-          gh release view "$CTAG" >/dev/null 2>&1 || \
-            gh release create "$CTAG" --prerelease --title "Auto-update channel: $CTAG" \
-              --notes "Holds the rolling auto-update manifest ($CH). Do not delete."
+          # Fixed-tag channel release holds the rolling manifest (stable URL: the app's
+          # updater endpoint points here) and the current updater-only bundles.
           gh release upload "$CTAG" "$CH" --clobber
+          # Drop the previous version's updater-only bundles (the manifest no longer names
+          # them). Version-less names (Pulsar_<arch>.app.tar.gz) were just overwritten.
+          V="${{ steps.semrel.outputs.new_release_version }}"
+          gh release view "$CTAG" --json assets --jq '.assets[].name' | while IFS= read -r a; do
+            case "$a" in
+              *-setup.exe) case "$a" in *"_${V}_"*) ;; *) gh release delete-asset "$CTAG" "$a" --yes ;; esac ;;
+            esac
+          done
           # The Orange Pi 5 channel (only when its build made it into this release).
           if ls artifacts/*/*_opi5_arm64.deb >/dev/null 2>&1; then
             node scripts/gen-update-manifest.mjs \

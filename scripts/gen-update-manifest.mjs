@@ -1,5 +1,6 @@
 // Build Tauri's dynamic-JSON update manifest from a release's assets.
 // CLI:  node gen-update-manifest.mjs <assetsDir> <version> <base-download-url> <out.json> [notes] [profile]
+// env:  UPDATER_BASE = download base of the updater-only bundles (see isUpdaterOnly)
 // profile: "default" (every desktop platform) or "opi5" (the Orange Pi 5 .deb only — its own
 // channel, so a board running the rkmpp build never updates to the generic arm64 bundles).
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -32,8 +33,15 @@ const OPI5_TARGETS = [
 	{ key: 'linux-aarch64', re: /_opi5_arm64\.deb$/ }
 ];
 
+// Bundles only the updater downloads (the quiet NSIS installer, the macOS .app.tar.gz). They
+// are kept off the visible version release so a person sees one installer per platform, and
+// live on the channel release instead (release.yml). Every installed version's updater runs
+// whatever the manifest names, so the NSIS installer stays the Windows update vehicle.
+export const isUpdaterOnly = (name) => /-setup\.exe$|\.app\.tar\.gz$/.test(name);
+
 // assets: { name -> sigContents|null }. Pure; unit-tested.
-export function buildManifest({ version, notes, pubDate, assets, base, profile = 'default' }) {
+// updaterBase: where the updater-only bundles are served (defaults to `base`).
+export function buildManifest({ version, notes, pubDate, assets, base, updaterBase = base, profile = 'default' }) {
 	const names = Object.keys(assets);
 	const platforms = {};
 	for (const { key, re, optional } of profile === 'opi5' ? OPI5_TARGETS : TARGETS) {
@@ -42,7 +50,7 @@ export function buildManifest({ version, notes, pubDate, assets, base, profile =
 		const sig = assets[bundle + '.sig'];
 		if (sig == null && optional) continue;
 		if (sig == null) throw new Error(`missing signature for ${bundle}`);
-		platforms[key] = { url: `${base}/${bundle}`, signature: sig };
+		platforms[key] = { url: `${isUpdaterOnly(bundle) ? updaterBase : base}/${bundle}`, signature: sig };
 	}
 	return { version, notes, pub_date: pubDate, platforms };
 }
@@ -65,6 +73,7 @@ function main() {
 		pubDate: new Date().toISOString(),
 		assets,
 		base,
+		updaterBase: process.env.UPDATER_BASE || base,
 		profile
 	});
 	writeFileSync(out, JSON.stringify(manifest, null, 2));
