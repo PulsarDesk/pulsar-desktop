@@ -116,14 +116,65 @@ pub(crate) async fn create_native_container(app: &AppHandle, id: u64) -> Option<
 	rx.await.ok().flatten()
 }
 
-/// Position/show the container over the session tab's content area (GDK logical px,
-/// same units as the webview's CSS px). A zero-area rect hides it (inactive tab).
-pub(crate) fn native_container_rect(app: &AppHandle, id: u64, x: i32, y: i32, w: i32, h: i32) {
+/// Map a rect in webview CSS pixels into parent `GdkWindow` logical pixels.
+///
+/// WebKitGTK scales CSS pixels by GTK's `text-scaling-factor` (e.g. GNOME's font scaling
+/// 0.95 turns a 1920×1080 window into a 2021×1137 CSS viewport), while `GdkWindow`
+/// `move_resize` operates in unscaled GDK logical pixels. Without this conversion,
+/// `text-scaling-factor < 1.0` overflows and crops the stream, and `> 1.0` leaves black
+/// bars. When the CSS viewport already matches the parent window (the common 1.0 case),
+/// this is a no-op.
+fn css_rect_to_gdk(
+	x: i32,
+	y: i32,
+	w: i32,
+	h: i32,
+	vw: Option<i32>,
+	vh: Option<i32>,
+	pw: i32,
+	ph: i32,
+) -> (i32, i32, i32, i32) {
+	let (Some(vw), Some(vh)) = (vw, vh) else {
+		return (x, y, w, h);
+	};
+	if vw <= 0 || vh <= 0 || pw <= 0 || ph <= 0 || (pw == vw && ph == vh) {
+		return (x, y, w, h);
+	}
+	let sx = pw as f64 / vw as f64;
+	let sy = ph as f64 / vh as f64;
+	let gx = ((x as f64 * sx).round() as i32).clamp(0, pw.saturating_sub(1));
+	let gy = ((y as f64 * sy).round() as i32).clamp(0, ph.saturating_sub(1));
+	// Round the far edges independently so adjacent split panes / fullscreen never drift by 1 px,
+	// and clamp to the parent bounds in case `Math.round(getBoundingClientRect())` exceeds
+	// `window.innerWidth`/`innerHeight` (which WebKitGTK truncates) by 1 CSS px.
+	let gw = (((x + w) as f64 * sx).round() as i32 - gx).clamp(1, (pw - gx).max(1));
+	let gh = (((y + h) as f64 * sy).round() as i32 - gy).clamp(1, (ph - gy).max(1));
+	(gx, gy, gw, gh)
+}
+
+/// Position/show the container over the session tab's content area, converting viewport
+/// CSS px to GDK logical px when `(vw, vh)` differs from the parent `GdkWindow` size.
+/// A zero-area rect hides it (inactive tab).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn native_container_rect(
+	app: &AppHandle,
+	id: u64,
+	x: i32,
+	y: i32,
+	w: i32,
+	h: i32,
+	vw: Option<i32>,
+	vh: Option<i32>,
+) {
 	let _ = app.run_on_main_thread(move || {
 		NATIVE_CONTAINERS.with(|m| {
 			if let Some(win) = m.borrow().get(&id) {
 				if w > 0 && h > 0 {
-					win.move_resize(x, y, w, h);
+					let (gx, gy, gw, gh) = win
+						.parent()
+						.map(|p| css_rect_to_gdk(x, y, w, h, vw, vh, p.width(), p.height()))
+						.unwrap_or((x, y, w, h));
+					win.move_resize(gx, gy, gw, gh);
 					if !win.is_visible() {
 						win.show();
 					}
@@ -678,5 +729,39 @@ pub(crate) fn apply_vidsink_rotation(app: &AppHandle, id: u64, host_deg: u32) {
 			p.ffplay = Some(c);
 			p.vidsink_rotate = target;
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::css_rect_to_gdk;
+
+	#[test]
+	fn css_rect_to_gdk_identity_when_unscaled() {
+		assert_eq!(css_rect_to_gdk(0, 44, 1920, 1036, Some(1920), Some(1080), 1920, 1080), (0, 44, 1920, 1036));
+		assert_eq!(css_rect_to_gdk(0, 0, 1920, 1080, None, None, 1920, 1080), (0, 0, 1920, 1080));
+	}
+
+	#[test]
+	fn css_rect_to_gdk_scales_down_when_text_scaling_below_one() {
+		// GNOME text-scaling-factor = 0.95 on a 1920x1080 monitor -> 2021x1136 CSS viewport,
+		// while `Math.round(getBoundingClientRect().height)` can be 1137 (1 px above innerHeight).
+		assert_eq!(css_rect_to_gdk(0, 0, 2021, 1137, Some(2021), Some(1137), 1920, 1080), (0, 0, 1920, 1080));
+		assert_eq!(css_rect_to_gdk(0, 0, 2021, 1137, Some(2021), Some(1136), 1920, 1080), (0, 0, 1920, 1080));
+	}
+
+	#[test]
+	fn css_rect_to_gdk_scales_up_when_text_scaling_above_one() {
+		// GNOME text-scaling-factor = 1.25 on a 1920x1080 monitor -> 1536x864 CSS viewport.
+		assert_eq!(css_rect_to_gdk(0, 0, 1536, 864, Some(1536), Some(864), 1920, 1080), (0, 0, 1920, 1080));
+	}
+
+	#[test]
+	fn css_rect_to_gdk_preserves_split_pane_edges() {
+		// 2x2 split panes on 1920x1080 with 0.95 text scaling (2021x1137 CSS viewport).
+		let left = css_rect_to_gdk(0, 0, 1010, 568, Some(2021), Some(1137), 1920, 1080);
+		let right = css_rect_to_gdk(1010, 0, 1011, 568, Some(2021), Some(1137), 1920, 1080);
+		assert_eq!(left.0 + left.2, right.0);
+		assert_eq!(right.0 + right.2, 1920);
 	}
 }
