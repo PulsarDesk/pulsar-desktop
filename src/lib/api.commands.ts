@@ -502,9 +502,18 @@ export const api = {
 	 * Pulsar's window has focus. Combos (Ctrl+Alt+Z etc.) are decided on the Rust side. */
 	kbdWebKey: (code: number, down: boolean) => invoke<void>('kbd_web_key', { code, down }),
 	/** Client (Linux native): position the in-app video container over the session tab's
-	 * content area (viewport CSS px). Zero area hides it (inactive tab / unmount). */
-	nativeViewRect: (id: number, x: number, y: number, w: number, h: number) =>
-		invoke<void>('native_view_rect', { id, x, y, w, h }),
+	 * content area (viewport CSS px, plus the webview's CSS viewport size so Linux can map
+	 * CSS px to GDK logical px when GTK text-scaling-factor != 1.0). Zero area hides it
+	 * (inactive tab / unmount). */
+	nativeViewRect: (
+		id: number,
+		x: number,
+		y: number,
+		w: number,
+		h: number,
+		vw?: number,
+		vh?: number
+	) => invoke<void>('native_view_rect', { id, x, y, w, h, vw, vh }),
 	/** Client → host: push clipboard text to the remote. */
 	sendClipboard: (id: number, text: string) => invoke<void>('send_clipboard', { id, text }),
 	/** Client → host: send a chat line. */

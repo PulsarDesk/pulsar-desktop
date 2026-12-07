@@ -457,7 +457,9 @@
 					Math.round(r.x),
 					Math.round(r.y),
 					Math.round(r.width),
-					Math.round(r.height)
+					Math.round(r.height),
+					Math.round(window.innerWidth),
+					Math.round(window.innerHeight)
 				)
 				.catch(() => {});
 		};

@@ -587,12 +587,14 @@ pub(crate) fn kbd_web_key(code: u32, down: bool) -> Result<(), String> {
 }
 
 /// Client (native): position the in-app native video over the session tab's content
-/// area. Linux: moves the pass-through GDK container (viewport CSS px == GDK logical
-/// px). Windows: streams `viewrect` (scaled to PHYSICAL px) to the renderer child over
-/// stdin — same effect, chrome/tabs stay visible. macOS: the same `viewrect` line in points
-/// (the renderer's panel follows it). Zero area hides it (the tab went inactive / the session
-/// screen unmounted).
+/// area. Linux: moves the pass-through GDK container, mapping viewport CSS px to GDK
+/// logical px via `(vw, vh)` when GTK's `text-scaling-factor` != 1.0 (WebKitGTK scales CSS
+/// px by it while `GdkWindow` stays in GDK logical px). Windows: streams `viewrect` (scaled
+/// to PHYSICAL px) to the renderer child over stdin — same effect, chrome/tabs stay visible.
+/// macOS: the same `viewrect` line in points (the renderer's panel follows it). Zero area
+/// hides it (the tab went inactive / the session screen unmounted).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn native_view_rect(
 	app: AppHandle,
 	state: State<'_, AppState>,
@@ -601,12 +603,16 @@ pub(crate) fn native_view_rect(
 	y: i32,
 	w: i32,
 	h: i32,
+	vw: Option<i32>,
+	vh: Option<i32>,
 ) -> Result<(), String> {
 	#[cfg(all(unix, not(target_os = "macos")))]
 	{
 		let _ = &state;
-		crate::render::native_container_rect(&app, id, x, y, w, h);
+		crate::render::native_container_rect(&app, id, x, y, w, h, vw, vh);
 	}
+	#[cfg(not(all(unix, not(target_os = "macos"))))]
+	let _ = (vw, vh);
 	#[cfg(windows)]
 	{
 		// CSS px → physical px (the Win32 child lives in physical client coords).
