@@ -25,8 +25,10 @@
 		nav: GamepadNav;
 		/** Pick a host by id → the shell opens the connecting/games screen (no popup for games). */
 		onPickHost: (id: string, name?: string) => void;
+		/** The couch opens its own connect page instead of the pop-up. */
+		onConnectNew?: () => void;
 	};
-	let { nav, onPickHost }: Props = $props();
+	let { nav, onPickHost, onConnectNew }: Props = $props();
 	const navItem = nav.item;
 
 	// Game-only recents (separate timeline from remote recents / Devices).
@@ -162,7 +164,7 @@
 				<h1>{t('gaming.devices')}</h1>
 			{/if}
 		</div>
-		<button class="btn btn-primary connect" data-navdefault use:navItem onclick={() => (modalOpen = true)}>
+		<button class="btn btn-primary connect" data-navdefault use:navItem onclick={() => (onConnectNew ? onConnectNew() : (modalOpen = true))}>
 			<Icon name="connect" size={20} />
 			{t('gaming.connectCta')}
 		</button>

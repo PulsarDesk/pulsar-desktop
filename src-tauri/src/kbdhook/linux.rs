@@ -313,6 +313,94 @@ pub fn captured_list() -> Vec<String> {
 	captured_devices().lock().unwrap().clone()
 }
 
+/// Device test generation (split set-up, `kbdhook::input_identify`): the reader runs while it is
+/// still the newest one.
+static IDENT_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Device test on / off: a NON-grabbing read of every keyboard / mouse (the capture's `wanted`
+/// rule) reporting which one sent input, by `dev_key_of` — the key `captured_list` publishes.
+/// Only observes. A device the capture holds grabbed (EVIOCGRAB, control engaged) delivers
+/// nothing to other readers, so it shows no activity meanwhile.
+pub fn identify(on: bool) {
+	let gen = IDENT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+	if on {
+		let _ = std::thread::Builder::new().name("input-identify".into()).spawn(move || identify_thread(gen));
+	}
+}
+
+fn identify_thread(gen: u64) {
+	let mut devs: Vec<(std::path::PathBuf, String, &'static str, evdev::Device)> = Vec::new();
+	// Nodes looked at already (open or not a keyboard / mouse): only new ones are opened.
+	let mut known: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+	let mut scanned: Option<std::time::Instant> = None;
+	while IDENT_GEN.load(Ordering::SeqCst) == gen {
+		if scanned.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(2)) {
+			scanned = Some(std::time::Instant::now());
+			let nodes: Vec<std::path::PathBuf> = std::fs::read_dir("/dev/input")
+				.map(|rd| {
+					rd.flatten()
+						.map(|e| e.path())
+						.filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("event")))
+						.collect()
+				})
+				.unwrap_or_default();
+			for path in nodes {
+				if !known.insert(path.clone()) {
+					continue;
+				}
+				let Ok(d) = evdev::Device::open(&path) else { continue };
+				if !wanted(&d, true) {
+					continue;
+				}
+				// SAFETY: fcntl on the fd this Device owns.
+				unsafe {
+					let fd = d.as_raw_fd();
+					let fl = libc::fcntl(fd, libc::F_GETFL);
+					libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+				}
+				devs.push((path, dev_key_of(&d), kind_of(&d), d));
+			}
+		}
+		devs.retain_mut(|(path, key, kind, d)| match d.fetch_events() {
+			Ok(evs) => {
+				let active = evs
+					.into_iter()
+					.any(|e| matches!(e.destructure(), EventSummary::Key(..) | EventSummary::RelativeAxis(..)));
+				if active {
+					super::identify_activity(key, kind);
+				}
+				true
+			}
+			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+			Err(_) => {
+				known.remove(path); // unplugged: a new node with this name is opened again
+				false
+			}
+		});
+		std::thread::sleep(std::time::Duration::from_millis(15));
+	}
+}
+
+/// What each captured device is ("keyboard" / "mouse"), by the same key as `captured_list`
+/// (the split set-up lists keyboards and mice apart).
+static CAPTURED_KINDS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, &'static str)>>> = std::sync::OnceLock::new();
+fn captured_kinds_slot() -> &'static std::sync::Mutex<Vec<(String, &'static str)>> {
+	CAPTURED_KINDS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+pub fn captured_kinds() -> Vec<(String, &'static str)> {
+	captured_kinds_slot().lock().unwrap().clone()
+}
+/// A grabbed device's kind: a mouse (relative X + a left button) or a keyboard.
+fn kind_of(dev: &evdev::Device) -> &'static str {
+	let mouse = dev.supported_relative_axes().is_some_and(|r| r.contains(RelativeAxisCode::REL_X))
+		&& dev.supported_keys().is_some_and(|k| k.contains(KeyCode::BTN_LEFT));
+	if mouse {
+		"mouse"
+	} else {
+		"keyboard"
+	}
+}
+
 // evdev keycodes for the leave combo + the modifiers it needs.
 const KEY_LEFTCTRL: u16 = 29;
 const KEY_RIGHTCTRL: u16 = 97;
@@ -652,6 +740,8 @@ pub fn enable(app: AppHandle, tx: Sender<InputEvent>, mouse: bool, id: u64, star
 					// Republish the captured device names for the per-pane assignment UI.
 					*captured_devices().lock().unwrap() =
 						grabbed.iter().map(dev_key_of).collect();
+					*captured_kinds_slot().lock().unwrap() =
+						grabbed.iter().map(|d| (dev_key_of(d), kind_of(d))).collect();
 					pfds = grabbed
 						.iter()
 						.map(|d| libc::pollfd {

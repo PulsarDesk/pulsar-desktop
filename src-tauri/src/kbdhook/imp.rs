@@ -69,6 +69,35 @@ struct Globals {
 	/// this window's client rect to send absolute `PointerMotion` — reading it in the hook
 	/// callback avoids a Tauri window lookup on the LowLevelHooksTimeout-bounded thread.
 	video_hwnd: isize,
+	/// Per-device routing (split screen, a keyboard / mouse locked to a pane): what is held
+	/// on each OWNER session, by play id — flushed to that session on every release edge so a
+	/// key never sticks on a pane. `held` / `held_buttons` above stay the default session's.
+	routed: std::collections::HashMap<u64, Routed>,
+}
+
+/// Keys / buttons held on one pane's session through per-device routing (see `Globals::routed`).
+struct Routed {
+	tx: Sender<InputEvent>,
+	held: std::collections::HashSet<u32>,
+	buttons: std::collections::HashSet<u8>,
+}
+
+impl Globals {
+	/// The key is held on the host — on the default session or on any routed pane.
+	fn is_held(&self, code: u32) -> bool {
+		self.held.contains(&code) || self.routed.values().any(|r| r.held.contains(&code))
+	}
+
+	/// The held-set entry of a routed pane, created on first use.
+	fn routed_for(&mut self, owner: u64, tx: &Sender<InputEvent>) -> &mut Routed {
+		let r = self.routed.entry(owner).or_insert_with(|| Routed {
+			tx: tx.clone(),
+			held: std::collections::HashSet::new(),
+			buttons: std::collections::HashSet::new(),
+		});
+		r.tx = tx.clone();
+		r
+	}
 }
 
 static GLOBALS: OnceLock<Mutex<Globals>> = OnceLock::new();
@@ -143,6 +172,7 @@ fn globals() -> &'static Mutex<Globals> {
 			combo_held: std::collections::HashSet::new(),
 			combo_active: std::collections::HashSet::new(),
 			video_hwnd: 0,
+			routed: std::collections::HashMap::new(),
 		})
 	})
 }
@@ -244,6 +274,15 @@ fn flush_held(g: &mut Globals) {
 		g.held.clear();
 		g.held_buttons.clear();
 	}
+	// Per-device routing: each pane gets the up-strokes of what was held on IT.
+	for (_, r) in g.routed.drain() {
+		for code in r.held {
+			fwd(&r.tx, InputEvent::Key { code, down: false });
+		}
+		for button in r.buttons {
+			fwd(&r.tx, InputEvent::PointerButton { button, down: false });
+		}
+	}
 	// Drop the LOCAL chord-modifier tracking too. The combos (Ctrl+Shift+M / Q / F11)
 	// and the Ctrl+Alt+Z / 3×RightCtrl release gate on these booleans, and unlike Linux
 	// (which re-queries the kernel via `chord_mods` at the trigger moment) Windows trusts
@@ -270,7 +309,7 @@ fn flush_held(g: &mut Globals) {
 /// `try_send` may drop them if the channel is full (256 slots); however, a combo fires
 /// exactly once, the held set is bounded by physically-reachable keys (≤10 in practice),
 /// and a full channel under extreme congestion is preferable to freezing the OS.
-fn flush_held_wh(g: &mut std::sync::MutexGuard<'_, Globals>) -> (Option<tokio::sync::mpsc::Sender<InputEvent>>, Vec<InputEvent>) {
+fn flush_held_wh(g: &mut std::sync::MutexGuard<'_, Globals>) -> (Option<FlushTx>, Vec<InputEvent>) {
 	let tx = g.tx.clone();
 	let mut events: Vec<InputEvent> = Vec::with_capacity(g.held.len() + g.held_buttons.len());
 	for code in g.held.drain() {
@@ -279,6 +318,20 @@ fn flush_held_wh(g: &mut std::sync::MutexGuard<'_, Globals>) -> (Option<tokio::s
 	for button in g.held_buttons.drain() {
 		events.push(InputEvent::PointerButton { button, down: false });
 	}
+	// Per-device routing: each pane's own up-strokes, to that pane.
+	let routed = g
+		.routed
+		.drain()
+		.map(|(_, r)| {
+			let evs = r
+				.held
+				.into_iter()
+				.map(|code| InputEvent::Key { code, down: false })
+				.chain(r.buttons.into_iter().map(|button| InputEvent::PointerButton { button, down: false }))
+				.collect();
+			(r.tx, evs)
+		})
+		.collect();
 	// Reset modifier tracking (same as flush_held — stale modifier booleans can mis-fire
 	// combos on a later bare keypress while merely app-focused).
 	g.ctrl_down = false;
@@ -286,7 +339,14 @@ fn flush_held_wh(g: &mut std::sync::MutexGuard<'_, Globals>) -> (Option<tokio::s
 	g.shift_down = false;
 	g.chord_kept = [None; 2];
 	g.rctrl_presses.clear();
-	(tx, events)
+	(Some(FlushTx { tx, routed }), events)
+}
+
+/// Where `flush_held_wh`'s up-strokes go: the default session (`tx`, gets the event list
+/// returned beside this) and each routed pane with its own list.
+struct FlushTx {
+	tx: Option<Sender<InputEvent>>,
+	routed: Vec<(Sender<InputEvent>, Vec<InputEvent>)>,
 }
 
 /// How long the modifiers of a combo that released control count as still held (`keep_chord`).
@@ -322,9 +382,15 @@ fn drop_kept_chord(g: &mut Globals) {
 
 /// Send the up-stroke events collected by `flush_held_wh` AFTER the globals lock has
 /// been dropped.  Uses `try_send` (non-blocking) — see `flush_held_wh` for rationale.
-fn send_flush_events(tx: Option<tokio::sync::mpsc::Sender<InputEvent>>, events: Vec<InputEvent>) {
-	if let Some(tx) = tx {
+fn send_flush_events(flush: Option<FlushTx>, events: Vec<InputEvent>) {
+	let Some(flush) = flush else { return };
+	if let Some(tx) = flush.tx {
 		for ev in events {
+			let _ = tx.try_send(ev);
+		}
+	}
+	for (tx, evs) in flush.routed {
+		for ev in evs {
 			let _ = tx.try_send(ev);
 		}
 	}
@@ -861,6 +927,10 @@ type ItSetFilter = unsafe extern "C" fn(*mut c_void, ItPredicate, u16);
 type ItWait = unsafe extern "C" fn(*mut c_void) -> i32;
 type ItReceive = unsafe extern "C" fn(*mut c_void, i32, *mut u8, u32) -> i32;
 type ItSend = unsafe extern "C" fn(*mut c_void, i32, *const u8, u32) -> i32;
+/// `interception_get_hardware_id(ctx, device, buffer, size_in_bytes)` → bytes written (a
+/// REG_MULTI_SZ of the device's hardware ids). Per-device routing maps a device index to its
+/// Raw Input key with it.
+type ItGetHwid = unsafe extern "C" fn(*mut c_void, i32, *mut c_void, u32) -> u32;
 
 /// Resolved Interception entry points + a live context. `_lib` keeps the DLL
 /// mapped (the fn pointers point into it). All calls happen on the capture
@@ -873,6 +943,7 @@ struct Interception {
 	send: ItSend,
 	is_kbd: ItPredicate,
 	is_mouse: ItPredicate,
+	get_hwid: Option<ItGetHwid>,
 	ctx: *mut c_void,
 }
 unsafe impl Send for Interception {}
@@ -929,6 +1000,7 @@ fn init_interception() -> Option<Interception> {
 		let send: ItSend = *lib.get(b"interception_send\0").ok()?;
 		let is_kbd: ItPredicate = *lib.get(b"interception_is_keyboard\0").ok()?;
 		let is_mouse: ItPredicate = *lib.get(b"interception_is_mouse\0").ok()?;
+		let get_hwid: Option<ItGetHwid> = lib.get(b"interception_get_hardware_id\0").ok().map(|f| *f);
 		let ctx = create();
 		if ctx.is_null() {
 			return None;
@@ -941,8 +1013,181 @@ fn init_interception() -> Option<Interception> {
 			send,
 			is_kbd,
 			is_mouse,
+			get_hwid,
 			ctx,
 		})
+	}
+}
+
+// ─────────────── Per-device routing (split screen, `set_kbm_lock`) ───────────────
+// While the screen is split and a keyboard / mouse is locked to a pane (`ROUTING`, refreshed
+// by `kbdhook::refresh_kbm_routing` every 100 ms), each event goes to its device's lock owner;
+// an unlocked device keeps the default (focused) session. Off, nothing below runs.
+//
+// - Interception: every stroke carries its device index; `interception_key` maps it to the Raw
+//   Input key through the driver's hardware ids.
+// - LL hooks: they carry no device. Raw Input (`RIDEV_INPUTSINK`, `raw_mouse_proc`) does, but
+//   Windows calls the LL hooks FIRST and a key a hook swallows never reaches Raw Input (mouse
+//   input still does — measured 2026-12-08). So while routing the keyboard hook (and the
+//   renderer's, via its `kbroute 1` line) lets ordinary keys through, `raw_input_routed`
+//   forwards them by device, and the focused renderer child drops the local key messages
+//   while engaged. Keys the OS acts on before any window (Win, Alt+Tab, Alt+Esc, Ctrl+Esc —
+//   `devkeys::routed_system_key`) are still swallowed by the hooks and go to the keyboard Raw
+//   Input saw last. The mouse hook swallows everything; Raw Input forwards each mouse as
+//   RELATIVE motion + buttons + wheel (one OS cursor, several panes).
+// Unknown devices (injected input, the webview key relay) go to the default session.
+static ROUTING: AtomicBool = AtomicBool::new(false);
+/// The app handle routing looks the lock owners' sessions up with (set by `enable`).
+static ROUTE_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
+/// The key of the keyboard Raw Input reported last (gets the hooks' swallowed system keys).
+static LAST_RAW_KBD: Mutex<Option<String>> = Mutex::new(None);
+/// Post to hook_thread: (un)register the Raw Input keyboard sink (wParam 1 / 0).
+const WM_KBD_RAW: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x33;
+/// hook_thread's Raw Input window (0 = none).
+static RAW_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Routing on / off (see above); returns `on`. An edge releases everything held: it was
+/// forwarded under the other rule and its up-stroke would now go elsewhere.
+pub(super) fn set_routing(on: bool) -> bool {
+	if ROUTING.swap(on, Ordering::SeqCst) != on {
+		tracing::info!(on, mechanism = MECHANISM.load(Ordering::SeqCst), "kbd: split per-device keyboard / mouse routing");
+		let (flush, evs) = flush_held_wh(&mut globals().lock().unwrap_or_else(|e| e.into_inner()));
+		send_flush_events(flush, evs);
+		let tid = HOOK_TID.load(Ordering::SeqCst);
+		if tid != 0 {
+			// SAFETY: a plain message to our own hook thread.
+			unsafe { PostThreadMessageW(tid, WM_KBD_RAW, on as usize, 0) };
+		}
+	}
+	on
+}
+
+/// The renderer's keyboard hook must let ordinary keys through (LL-hook routing only).
+pub(super) fn renderer_passes_keys() -> bool {
+	ROUTING.load(Ordering::SeqCst) && MECHANISM.load(Ordering::SeqCst) == 2
+}
+
+/// LL-hook routing is live for keys right now: the hooks let ordinary keys through and Raw
+/// Input forwards them, so the webview / renderer key relays must not send them again.
+fn raw_keys_live() -> bool {
+	renderer_passes_keys() && ENGAGED.load(Ordering::SeqCst)
+}
+
+/// The lock owner's session for a device key (`None` = default session).
+fn route_of(key: &str) -> Option<(u64, Sender<InputEvent>)> {
+	let app = ROUTE_APP.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+	super::owner_tx(&app, key)
+}
+
+/// The Raw Input key of an Interception device index (1..=20), cached per device-list build.
+fn interception_key(it: &Interception, device: i32) -> Option<String> {
+	static CACHE: Mutex<(u64, Vec<Option<String>>)> = Mutex::new((0, Vec::new()));
+	let t = super::win_devices::table(false);
+	let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+	if c.0 != t.gen || c.1.is_empty() {
+		*c = (t.gen, interception_keys(it, &t));
+	}
+	c.1.get(device as usize).cloned().flatten()
+}
+
+fn interception_keys(it: &Interception, t: &super::win_devices::Table) -> Vec<Option<String>> {
+	let mut out: Vec<Option<String>> = vec![None; 21];
+	let Some(get) = it.get_hwid else {
+		tracing::warn!("kbd: interception_get_hardware_id missing — per-device routing sends everything to the selected screen");
+		return out;
+	};
+	// Identical devices share their hardware ids: the n-th of them takes the n-th path.
+	let mut seen: Vec<(Vec<String>, usize)> = Vec::new();
+	for dev in 1..=20i32 {
+		let mut buf = [0u16; 512];
+		// SAFETY: the size is the buffer's, in bytes.
+		let n = unsafe { get(it.ctx, dev, buf.as_mut_ptr().cast(), (buf.len() * 2) as u32) } as usize;
+		if n == 0 {
+			continue;
+		}
+		let ids = super::devkeys::parse_multi_sz(&buf[..(n / 2).min(buf.len())]);
+		if ids.is_empty() {
+			continue;
+		}
+		let kind = if (it.is_kbd)(dev) != 0 { "keyboard" } else { "mouse" };
+		let nth = match seen.iter_mut().find(|(h, _)| *h == ids) {
+			Some((_, c)) => {
+				*c += 1;
+				*c - 1
+			}
+			None => {
+				seen.push((ids.clone(), 1));
+				0
+			}
+		};
+		out[dev as usize] = super::win_devices::key_of_hwids(t, &ids, kind, nth);
+	}
+	tracing::info!(devices = ?out.iter().enumerate().filter_map(|(i, k)| k.as_ref().map(|k| (i, k.clone()))).collect::<Vec<_>>(), "kbd: Interception devices → keys");
+	out
+}
+
+/// (Un)register the Raw Input keyboard sink on hook_thread's window — only while routing, so
+/// the process' keyboard Raw Input registration is left alone otherwise.
+unsafe fn register_raw_keyboard(on: bool) {
+	use windows_sys::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE};
+	let hwnd = RAW_HWND.load(Ordering::SeqCst);
+	// No window, or the device test holds the registration (it restores this one when done).
+	if hwnd == 0 || super::win_identify::owns_raw() {
+		return;
+	}
+	let rid = RAWINPUTDEVICE {
+		usUsagePage: 0x01,
+		usUsage: 0x06,
+		dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+		hwndTarget: if on { hwnd as _ } else { std::ptr::null_mut() },
+	};
+	if RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+		tracing::warn!(on, err = %std::io::Error::last_os_error(), "RegisterRawInputDevices(keyboard) failed — routed keys go to the selected screen");
+	}
+}
+
+/// One Raw Input event while LL-hook routing is on (hook_thread, outside any hook callback).
+unsafe fn raw_input_routed(raw: &windows_sys::Win32::UI::Input::RAWINPUT) {
+	use windows_sys::Win32::UI::Input::{RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
+	static PAUSE_TAIL: AtomicBool = AtomicBool::new(false);
+	let dev = raw.header.hDevice as isize;
+	if raw.header.dwType == RIM_TYPEKEYBOARD {
+		let kb = raw.data.keyboard;
+		// Injected keys (no device) pass the hooks as always; 0xFF = half of an escape sequence.
+		if dev == 0 || kb.VKey == 0xFF {
+			return;
+		}
+		let key = super::win_devices::key_of_handle(dev);
+		*LAST_RAW_KBD.lock().unwrap_or_else(|e| e.into_inner()) = key.clone();
+		// RI_KEY_BREAK 0x01, RI_KEY_E0 0x02, RI_KEY_E1 0x04 — Interception's bits.
+		let down = kb.Flags & 0x01 == 0;
+		let evdev = if kb.Flags & 0x04 != 0 {
+			// Pause = E1 1D then 45: the 1D carries the edge, the 45 that follows is dropped.
+			(kb.MakeCode == 0x1D).then(|| {
+				PAUSE_TAIL.store(true, Ordering::SeqCst);
+				119
+			})
+		} else if kb.MakeCode == 0x45 && PAUSE_TAIL.swap(false, Ordering::SeqCst) {
+			None
+		} else {
+			scancode_to_evdev(kb.MakeCode, kb.Flags & 0x02 != 0)
+		};
+		if let Some(ev) = evdev {
+			queue_key_src(ev, down, KeySrc::Dev(key));
+		}
+	} else if raw.header.dwType == RIM_TYPEMOUSE && MOUSE_CAPTURE.load(Ordering::SeqCst) {
+		let m = raw.data.mouse;
+		let flags = m.Anonymous.Anonymous.usButtonFlags;
+		let data = m.Anonymous.Anonymous.usButtonData as i16;
+		if dev == 0 {
+			// Injected (a touchpad's synthesized scroll): only its wheel, to the default session.
+			if flags & 0x0C00 != 0 {
+				handle_mouse(flags & 0x0C00, 0x01, data, 0, 0, None);
+			}
+			return;
+		}
+		let route = super::win_devices::key_of_handle(dev).and_then(|k| route_of(&k));
+		handle_mouse(flags, m.usFlags as u16, data, m.lLastX, m.lLastY, route);
 	}
 }
 
@@ -972,6 +1217,19 @@ fn capture_thread() {
 			continue;
 		}
 		let armed = ENABLED.load(Ordering::SeqCst);
+		// Device test (split set-up): a stroke the driver captured never reaches Raw Input.
+		if super::identify_on() {
+			if let Some(k) = interception_key(it, device) {
+				super::identify_activity(&k, if (it.is_kbd)(device) != 0 { "keyboard" } else { "mouse" });
+			}
+		}
+		// Split screen with a keyboard / mouse locked to a pane: the stroke goes to the pane
+		// its device is locked to. Off (the usual case) nothing is looked up.
+		let route = if armed && ROUTING.load(Ordering::SeqCst) {
+			interception_key(it, device).and_then(|k| route_of(&k))
+		} else {
+			None
+		};
 		let suppress = if !armed {
 			false // not controlling → pass everything straight through
 		} else if (it.is_kbd)(device) != 0 {
@@ -984,7 +1242,7 @@ fn capture_thread() {
 				// E1 sequence = Pause (E1 1D 45): the 1D stroke carries the edge as evdev
 				// KEY_PAUSE, the 45 stroke that follows is swallowed or passed with it.
 				if code == 0x1D {
-					let verdict = handle_key(119, state & 0x01 == 0);
+					let verdict = handle_key_routed(119, state & 0x01 == 0, route);
 					pause_tail = Some(verdict);
 					verdict
 				} else {
@@ -992,7 +1250,7 @@ fn capture_thread() {
 				}
 			} else {
 				match scancode_to_evdev(code, state & 0x02 != 0) {
-					Some(ev) => handle_key(ev, state & 0x01 == 0),
+					Some(ev) => handle_key_routed(ev, state & 0x01 == 0, route),
 					None => false,
 				}
 			}
@@ -1004,7 +1262,7 @@ fn capture_thread() {
 			let rolling = i16::from_le_bytes([stroke[4], stroke[5]]);
 			let x = i32::from_le_bytes([stroke[8], stroke[9], stroke[10], stroke[11]]);
 			let y = i32::from_le_bytes([stroke[12], stroke[13], stroke[14], stroke[15]]);
-			handle_mouse(mstate, mflags, rolling, x, y)
+			handle_mouse(mstate, mflags, rolling, x, y, route)
 		};
 		if !suppress {
 			unsafe { (it.send)(it.ctx, device, stroke.as_ptr(), 1) };
@@ -1012,12 +1270,22 @@ fn capture_thread() {
 	}
 }
 
+/// [`handle_key_routed`] with the default route (the tests' entry point).
+#[cfg(test)]
+fn handle_key(evdev: u32, down: bool) -> bool {
+	handle_key_routed(evdev, down, None)
+}
+
 /// Shared key handling for both capture paths: track modifiers, fire the leave
 /// combos (Ctrl+Shift+Q leave, Ctrl+Shift+F11 fullscreen — Parsec-style Ctrl+Shift+key;
 /// the chords don't collide with any Win11 shell shortcut), forward
 /// to the active session. Returns true if the key should be SUPPRESSED locally (it
 /// then only acts on the remote).
-fn handle_key(evdev: u32, down: bool) -> bool {
+///
+/// `route`: the split pane this key's keyboard is locked to (per-device routing) — that pane's
+/// play id + session sender; `None` = the default session, exactly as before. Combos act the
+/// same whichever keyboard pressed them; only the forwarding and held-key bookkeeping follow it.
+fn handle_key_routed(evdev: u32, down: bool, route: Option<(u64, Sender<InputEvent>)>) -> bool {
 	let mut g = globals().lock().unwrap();
 	match evdev {
 		// L/R Ctrl
@@ -1224,7 +1492,7 @@ fn handle_key(evdev: u32, down: bool) -> bool {
 	// g.held was populated by the forwarding path at the bottom for prior key-down events,
 	// so on the FIRST physical press g.held lacks 97; every autorepeat finds it present
 	// (it was inserted on the first press). This mirrors Linux linux.rs 'ev.value()==1'.
-	if down && evdev == 97 && !g.held.contains(&97) {
+	if down && evdev == 97 && !g.is_held(97) {
 		let now = std::time::Instant::now();
 		g.rctrl_presses
 			.retain(|t| now.duration_since(*t).as_millis() < 1000);
@@ -1284,6 +1552,18 @@ fn handle_key(evdev: u32, down: bool) -> bool {
 	// while blocking also prevents disable()/flush_held()/set_focused() from
 	// acquiring the lock (they need it for teardown/recovery).  Drop the guard
 	// first so the lock is always free before any potentially-blocking send.
+	if let Some((owner, tx)) = route {
+		// Per-device routing: the pane's own held set (flushed to that pane).
+		let r = g.routed_for(owner, &tx);
+		if down {
+			r.held.insert(evdev);
+		} else {
+			r.held.remove(&evdev);
+		}
+		drop(g);
+		fwd(&tx, InputEvent::Key { code: evdev, down });
+		return true;
+	}
 	if let Some(tx) = g.tx.clone() {
 		// Track held-on-host keys for the disengage flush (under the lock).
 		if down {
@@ -1316,7 +1596,11 @@ fn interception_wheel(state: u16, rolling: i16) -> Option<InputEvent> {
 /// Forward a captured mouse stroke (native-renderer mode) to the host as relative
 /// motion + buttons + wheel, and suppress it locally (cursor lock — the mouse only
 /// drives the remote). Returns true (suppress) whenever a session is active.
-fn handle_mouse(state: u16, flags: u16, rolling: i16, x: i32, y: i32) -> bool {
+///
+/// `route`: the split pane this mouse is locked to (per-device routing), `None` = the default
+/// session. Also fed by Raw Input on the LL-hook path while routing (`raw_input_routed`), whose
+/// `usButtonFlags` / `usButtonData` use the same bits as Interception's state / rolling.
+fn handle_mouse(state: u16, flags: u16, rolling: i16, x: i32, y: i32, route: Option<(u64, Sender<InputEvent>)>) -> bool {
 	// Same click-to-engage gate as handle_key: not engaged → local mouse untouched.
 	if !ENGAGED.load(Ordering::SeqCst) {
 		return false;
@@ -1364,7 +1648,12 @@ fn handle_mouse(state: u16, flags: u16, rolling: i16, x: i32, y: i32) -> bool {
 			}
 		}
 	}
-	let Some(tx) = &g.tx else { return false };
+	let tx = match (&route, &g.tx) {
+		(Some((_, rtx)), _) => rtx.clone(),
+		(None, Some(t)) => t.clone(),
+		(None, None) => return false,
+	};
+	let tx = &tx;
 	// Keep the cursor trapped to the streamed screen — the OS drops ClipCursor on focus
 	// flaps (e.g. the render-child activation), so re-assert it on each mouse event.
 	reassert_confine();
@@ -1415,6 +1704,10 @@ fn handle_mouse(state: u16, flags: u16, rolling: i16, x: i32, y: i32) -> bool {
 	// the `tx` borrow above so the disjoint `g.held_buttons` field can be mutated. A
 	// press-and-hold (drag) leaves the button in the set until its up-stroke arrives;
 	// if a disengage edge fires first, flush_held() releases it on the host.
+	let held_set = match &route {
+		Some((owner, rtx)) => &mut g.routed_for(*owner, rtx).buttons,
+		None => &mut g.held_buttons,
+	};
 	for (bit, button, down) in [
 		(0x001u16, 0u8, true),
 		(0x002, 0, false),
@@ -1430,9 +1723,9 @@ fn handle_mouse(state: u16, flags: u16, rolling: i16, x: i32, y: i32) -> bool {
 	] {
 		if state & bit != 0 {
 			if down {
-				g.held_buttons.insert(button);
+				held_set.insert(button);
 			} else {
-				g.held_buttons.remove(&button);
+				held_set.remove(&button);
 			}
 		}
 	}
@@ -1548,9 +1841,18 @@ unsafe fn raw_mouse_window(hmod: windows_sys::Win32::Foundation::HMODULE) {
 		tracing::warn!("raw mouse window failed — no relative mouse for pointer-locked games");
 		return;
 	}
+	RAW_HWND.store(hwnd as isize, Ordering::SeqCst);
+	// The device test holds the registration right now: it passes every event on to
+	// `raw_input` and hands the registration to this window when it ends.
+	if super::win_identify::owns_raw() {
+		return;
+	}
 	let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
 	if RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
 		tracing::warn!("RegisterRawInputDevices(mouse) failed — no relative mouse for pointer-locked games");
+	}
+	if ROUTING.load(Ordering::SeqCst) {
+		register_raw_keyboard(true);
 	}
 }
 
@@ -1560,41 +1862,72 @@ unsafe extern "system" fn raw_mouse_proc(
 	wp: WPARAM,
 	lp: LPARAM,
 ) -> LRESULT {
-	use windows_sys::Win32::UI::Input::{
-		GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
-	};
 	use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
-	if msg == WM_INPUT
-		&& POINTER_LOCK.load(Ordering::SeqCst)
-		&& ENGAGED.load(Ordering::SeqCst)
+	if msg == WM_INPUT {
+		if let Some(raw) = read_raw(lp) {
+			raw_input(&raw);
+		}
+	}
+	DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// The `RAWINPUT` of a WM_INPUT (keyboard / mouse; `None` = unreadable).
+pub(super) unsafe fn read_raw(lp: LPARAM) -> Option<windows_sys::Win32::UI::Input::RAWINPUT> {
+	use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT};
+	let mut raw: RAWINPUT = std::mem::zeroed();
+	let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+	let got = GetRawInputData(
+		lp as HRAWINPUT,
+		RID_INPUT,
+		&mut raw as *mut RAWINPUT as *mut core::ffi::c_void,
+		&mut size,
+		std::mem::size_of::<RAWINPUTHEADER>() as u32,
+	);
+	(got != u32::MAX).then_some(raw)
+}
+
+/// What the capture does with one Raw Input event: per-device routing (split screen), else the
+/// relative deltas of a host pointer lock. Called by hook_thread's window, and by the device
+/// test's window while it holds the process' Raw Input registration (`win_identify`).
+pub(super) unsafe fn raw_input(raw: &windows_sys::Win32::UI::Input::RAWINPUT) {
+	use windows_sys::Win32::UI::Input::RIM_TYPEMOUSE;
+	if !ENGAGED.load(Ordering::SeqCst) || MECHANISM.load(Ordering::SeqCst) == 1 {
+		return;
+	}
+	// Per-device routing (split screen): every keyboard / mouse event goes out from here.
+	if ROUTING.load(Ordering::SeqCst) {
+		raw_input_routed(raw);
+		return;
+	}
+	// MOUSE_MOVE_ABSOLUTE (0x01): a tablet / remote-desktop pointer — no deltas to give.
+	if POINTER_LOCK.load(Ordering::SeqCst)
 		&& MOUSE_CAPTURE.load(Ordering::SeqCst)
-		&& MECHANISM.load(Ordering::SeqCst) != 1
+		&& raw.header.dwType == RIM_TYPEMOUSE
+		&& raw.data.mouse.usFlags & 0x01 == 0
 	{
-		let mut raw: RAWINPUT = std::mem::zeroed();
-		let mut size = std::mem::size_of::<RAWINPUT>() as u32;
-		let got = GetRawInputData(
-			lp as HRAWINPUT,
-			RID_INPUT,
-			&mut raw as *mut RAWINPUT as *mut core::ffi::c_void,
-			&mut size,
-			std::mem::size_of::<RAWINPUTHEADER>() as u32,
-		);
-		// MOUSE_MOVE_ABSOLUTE (0x01): a tablet / remote-desktop pointer — no deltas to give.
-		if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE && raw.data.mouse.usFlags & 0x01 == 0 {
-			let (dx, dy) = (raw.data.mouse.lLastX, raw.data.mouse.lLastY);
-			if dx != 0 || dy != 0 {
-				// try_lock: never stall the hook thread (it also runs the LL hooks).
-				let tx = globals().try_lock().ok().and_then(|g| g.tx.clone());
-				if let Some(tx) = tx {
-					let (dx, dy) = super::scale_relative(dx as f64, dy as f64);
-					if dx != 0.0 || dy != 0.0 {
-						fwd(&tx, InputEvent::PointerRelative { dx, dy });
-					}
+		let (dx, dy) = (raw.data.mouse.lLastX, raw.data.mouse.lLastY);
+		if dx != 0 || dy != 0 {
+			// try_lock: never stall the hook thread (it also runs the LL hooks).
+			let tx = globals().try_lock().ok().and_then(|g| g.tx.clone());
+			if let Some(tx) = tx {
+				let (dx, dy) = super::scale_relative(dx as f64, dy as f64);
+				if dx != 0.0 || dy != 0.0 {
+					fwd(&tx, InputEvent::PointerRelative { dx, dy });
 				}
 			}
 		}
 	}
-	DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// hook_thread's Raw Input window (0 = no hook thread) — the device test restores the
+/// registrations to it.
+pub(super) fn raw_hook_hwnd() -> isize {
+	RAW_HWND.load(Ordering::SeqCst)
+}
+
+/// hook_thread's window wants the keyboard Raw Input too (LL-hook routing).
+pub(super) fn raw_hook_wants_keyboard() -> bool {
+	ROUTING.load(Ordering::SeqCst)
 }
 
 fn now_ms() -> u64 {
@@ -1641,6 +1974,11 @@ fn handle_mouse_wh(msg: u32, x: i32, y: i32, data: u32) -> bool {
 			request_hover();
 		}
 		return false; // disengaged → local mouse untouched (click-to-engage gate)
+	}
+	// Per-device routing: Raw Input forwards every mouse by device (`raw_input_routed`, it still
+	// gets what this hook swallows); the local cursor stays still.
+	if ROUTING.load(Ordering::SeqCst) {
+		return true;
 	}
 	// Pointer lock: the raw-input deltas drive the host; keep the local cursor still (a
 	// game's view would otherwise also follow the absolute position). Decided BEFORE the
@@ -1793,7 +2131,7 @@ fn handle_mouse_wh(msg: u32, x: i32, y: i32, data: u32) -> bool {
 			// remote app zooms instead of scrolling. A physically held (forwarded) Ctrl is
 			// already in `held`.
 			let ctrl_local = ctrl_down_locally();
-			let wrap_ctrl = ctrl_local && !g.held.contains(&29) && !g.held.contains(&97);
+			let wrap_ctrl = ctrl_local && !g.is_held(29) && !g.is_held(97);
 			drop(g);
 			// Host injects real pinch gestures: forward the pinch itself (begin / scale / end)
 			// instead of Ctrl + wheel. The end is detected by hook_thread's pinch timer.
@@ -1890,6 +2228,7 @@ pub fn enable(app: AppHandle, tx: Sender<InputEvent>, mouse: bool, id: u64, _sta
 		"kbd capture enable()"
 	);
 	LAST_PLAY.store(id, Ordering::SeqCst);
+	*ROUTE_APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
 	{
 		let mut g = globals().lock().unwrap();
 		g.tx = Some(tx);
@@ -2187,6 +2526,10 @@ fn hook_thread() {
 				handle_hover();
 				continue;
 			}
+			if msg.message == WM_KBD_RAW && msg.hwnd.is_null() {
+				register_raw_keyboard(msg.wParam != 0);
+				continue;
+			}
 			if msg.message == WM_TIMER && pinch_timer != 0 && msg.wParam == pinch_timer {
 				pinch_end(false);
 				continue;
@@ -2225,6 +2568,7 @@ fn hook_thread() {
 			}
 		}
 		let _ = HOOK_TID.compare_exchange(my_tid, 0, Ordering::SeqCst, Ordering::SeqCst);
+		RAW_HWND.store(0, Ordering::SeqCst);
 		if kbd_tid != 0 {
 			PostThreadMessageW(kbd_tid, WM_QUIT, 0, 0);
 		}
@@ -2400,6 +2744,10 @@ pub fn web_key(evdev: u32, down: bool) {
 		return;
 	}
 	WEB_KEYS.fetch_add(1, Ordering::Relaxed);
+	// Per-device routing: Raw Input already forwards this key, by its keyboard.
+	if raw_keys_live() {
+		return;
+	}
 	queue_key(evdev, down);
 }
 
@@ -2416,6 +2764,15 @@ pub fn render_key(vk: u16, down: bool, from_hook: bool) {
 		} else {
 			RENDER_KEYS.fetch_add(1, Ordering::Relaxed);
 		}
+		if raw_keys_live() {
+			// Per-device routing: the renderer's hook swallowed only an OS-handled key (no Raw
+			// Input for it) — it goes with the keyboard seen last; every other key reached Raw
+			// Input, which forwards it.
+			if from_hook {
+				queue_key_src(evdev, down, KeySrc::LastRaw);
+			}
+			return;
+		}
 		queue_key(evdev, down);
 	}
 }
@@ -2430,22 +2787,45 @@ static HOOK_SHIFT: AtomicBool = AtomicBool::new(false);
 /// Hand a key edge to the worker that runs `handle_key` (combos, forwarding, held-key
 /// bookkeeping, `app.emit`). Never blocks: unbounded queue, one long-lived thread.
 fn queue_key(evdev: u32, down: bool) {
+	queue_key_src(evdev, down, KeySrc::Default)
+}
+
+/// Which session a queued key goes to (per-device routing; resolved on the worker, never in a
+/// hook callback).
+enum KeySrc {
+	/// The default (focused) session — every key while routing is off.
+	Default,
+	/// This keyboard's lock owner (Raw Input named it; `None` = unknown device).
+	Dev(Option<String>),
+	/// A key the hooks swallowed while routing (no Raw Input for it): the keyboard seen last.
+	LastRaw,
+}
+
+fn queue_key_src(evdev: u32, down: bool, src: KeySrc) {
 	use std::sync::mpsc;
-	static Q: OnceLock<Mutex<mpsc::Sender<(u32, bool)>>> = OnceLock::new();
+	static Q: OnceLock<Mutex<mpsc::Sender<(u32, bool, KeySrc)>>> = OnceLock::new();
 	let q = Q.get_or_init(|| {
-		let (tx, rx) = mpsc::channel::<(u32, bool)>();
+		let (tx, rx) = mpsc::channel::<(u32, bool, KeySrc)>();
 		std::thread::Builder::new()
 			.name("kbdhook-keys".into())
 			.spawn(move || {
-				for (evdev, down) in rx {
-					let _ = handle_key(evdev, down);
+				for (evdev, down, src) in rx {
+					let route = match src {
+						KeySrc::Default => None,
+						KeySrc::Dev(key) => key.and_then(|k| route_of(&k)),
+						KeySrc::LastRaw => {
+							let key = LAST_RAW_KBD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+							key.and_then(|k| route_of(&k))
+						}
+					};
+					let _ = handle_key_routed(evdev, down, route);
 				}
 			})
 			.expect("spawn kbdhook key worker");
 		Mutex::new(tx)
 	});
 	// Uncontended (only the hook thread sends) — a lock-free fast path in practice.
-	let _ = q.lock().unwrap_or_else(|e| e.into_inner()).send((evdev, down));
+	let _ = q.lock().unwrap_or_else(|e| e.into_inner()).send((evdev, down, src));
 }
 
 /// The LL keyboard callback. It must return FAST and never block: once a callback overruns
@@ -2486,6 +2866,17 @@ unsafe extern "system" fn ll_keyboard_proc(ncode: i32, wparam: WPARAM, lparam: L
 		56 | 100 => HOOK_ALT.store(down, Ordering::Relaxed),
 		42 | 54 => HOOK_SHIFT.store(down, Ordering::Relaxed),
 		_ => {}
+	}
+	// Per-device routing (split screen): ordinary keys pass so Raw Input can name their keyboard
+	// (`raw_input_routed` forwards them; the focused renderer drops them locally while engaged).
+	// Only keys the OS acts on before any window are swallowed here — they go with the keyboard
+	// Raw Input saw last.
+	if raw_keys_live() {
+		if super::devkeys::routed_system_key(evdev, HOOK_ALT.load(Ordering::Relaxed), HOOK_CTRL.load(Ordering::Relaxed)) {
+			queue_key_src(evdev, down, KeySrc::LastRaw);
+			return 1;
+		}
+		return CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam);
 	}
 	// Same suppress rule handle_key applies: engaged → every key acts only on the remote;
 	// disengaged-but-app-focused → only the Ctrl+Shift+M/Q/F11 combo triggers are eaten

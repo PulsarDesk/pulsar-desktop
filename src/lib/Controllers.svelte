@@ -31,8 +31,15 @@
 	// GamepadNav action so the controls are pad-navigable when shown inside the gaming-mode
 	// controllers popup (no-op everywhere else, so the remote-mode Games tab is unaffected).
 	const noopAction: Action<HTMLElement> = () => {};
-	let { compact = false, navItem = noopAction }: { compact?: boolean; navItem?: Action<HTMLElement> } =
-		$props();
+	// Couch splits the panel in two: `general` = what is not about one pad (player order,
+	// DualSense passthrough); `pad` = one pad's own options (on/off, emulation, vibration,
+	// headset). Neither = everything, as the classic screens show it.
+	let {
+		compact = false,
+		navItem = noopAction,
+		general = false,
+		pad: only = ''
+	}: { compact?: boolean; navItem?: Action<HTMLElement>; general?: boolean; pad?: string } = $props();
 
 	let pads = $state<ControllerInfo[]>([]);
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -125,6 +132,7 @@
 	// Uses slotOf(p.uuid) to compute each pad's slot index.
 	const slotRows = $derived.by(() => {
 		return pads
+			.filter((p) => !only || p.uuid === only)
 			.map((p) => ({ slot: slotOf(p.uuid), pad: p }))
 			.sort((a, b) => a.slot - b.slot);
 	});
@@ -172,15 +180,17 @@
 
 <div class="ctrls" class:compact>
 	{#if !compact}
-		<div class="chead">
-			<Icon name="gaming" size={16} />
-			<b>{t('controllers.title')}</b>
-			<span class="count mono">{connected}/{pads.length}</span>
-		</div>
-		{#if pads.length === 0}
+		{#if !only}
+			<div class="chead">
+				<Icon name="gaming" size={16} />
+				<b>{general ? t('controllers.order') : t('controllers.title')}</b>
+				<span class="count mono">{connected}/{pads.length}</span>
+			</div>
+		{/if}
+		{#if slotRows.length === 0}
 			<p class="none">{t('controllers.none')}</p>
 		{:else}
-			<p class="hint">{t('controllers.reorderHint')}</p>
+			{#if !only}<p class="hint">{t('controllers.reorderHint')}</p>{/if}
 			<ul class="slot-list">
 				<!-- Keyed by the list position, not the uuid: two pads of one model (a host's virtual
 			     Xbox pads, two identical controllers) share a uuid, and a duplicate key threw —
@@ -190,23 +200,24 @@
 						<div class="pad-top">
 							<span class="slot-label mono">{t('controllers.slot')} {slot + 1}</span>
 							<span class="dot" class:on={pad.connected}></span>
-							<span class="name">{pad.name}</span>
-							<span class="kind mono">{pad.label}</span>
+							<span class="name">{pad.label || pad.name}</span>
+							{#if pad.name && pad.name !== pad.label}<span class="kind mono">{pad.name}</span>{/if}
 							{#if pad.battery != null}
 								<span class="batt mono" title={t('controllers.battery')}>{pad.battery}%</span>
 							{/if}
-							<button
+							{#if !general}<button
 								class="enable-btn"
 								class:off={!!ui.controllerDisabled[pad.uuid]}
 								use:navItem
 								aria-pressed={!ui.controllerDisabled[pad.uuid]}
 								onclick={() => setDisabled(pad.uuid, !ui.controllerDisabled[pad.uuid])}
-							>{ui.controllerDisabled[pad.uuid] ? t('controllers.disabled') : t('controllers.enabled')}</button>
-							<span class="reorder-btns">
+							>{ui.controllerDisabled[pad.uuid] ? t('controllers.disabled') : t('controllers.enabled')}</button>{/if}
+							{#if !only}<span class="reorder-btns">
 								<button class="mv-btn" use:navItem aria-label={t('controllers.aMoveUp')} onclick={() => moveUp(pad.uuid)}>▲</button>
 								<button class="mv-btn" use:navItem aria-label={t('controllers.aMoveDown')} onclick={() => moveDown(pad.uuid)}>▼</button>
-							</span>
+							</span>{/if}
 						</div>
+						{#if !general}
 						<!-- Emulation target: dark-mode seg buttons (mouse + controller). -->
 						<div class="seg-row">
 							<span class="seg-lab">{t('controllers.emulation')}</span>
@@ -263,12 +274,15 @@
 								>{t('controllers.headsetBoost')}</button>
 							</div>
 						{/if}
+						{/if}
 					</li>
 				{/each}
 			</ul>
 		{/if}
-		<Ds5Settings {navItem} />
-		<p class="both-modes">{t('controllers.bothModes')}</p>
+		{#if !only}
+			<Ds5Settings {navItem} />
+			<p class="both-modes">{t('controllers.bothModes')}</p>
+		{/if}
 	{:else}
 		{#if pads.length === 0}
 			<p class="none">{t('controllers.none')}</p>

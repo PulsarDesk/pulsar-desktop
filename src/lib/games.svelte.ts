@@ -52,6 +52,11 @@ interface Store {
 	/** True once the Steam default has been seeded, so deleting it sticks (we don't
 	 * keep re-adding it on every launch). */
 	seededSteam?: boolean;
+	/** Launcher games already offered by the library import (`steam:570`, …): each is added
+	 * once, so a game the user deleted stays deleted. */
+	libKeys?: string[];
+	/** When the library import last ran (ms), 0/absent = never. */
+	libImportedAt?: number;
 }
 
 const KEY = 'pulsar.games.v1';
@@ -211,6 +216,8 @@ export function _reset() {
 	gameStore.scan.autoScan = false;
 	gameStore.scan.intervalMin = 30;
 	gameStore.seededSteam = false;
+	gameStore.libKeys = [];
+	gameStore.libImportedAt = 0;
 	ensureDesktop(gameStore);
 	if (hasLS) localStorage.removeItem(KEY);
 }

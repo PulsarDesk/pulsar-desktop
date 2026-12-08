@@ -99,4 +99,41 @@
 	.mbody {
 		padding: 20px;
 	}
+
+	/* Couch interface (gaming mode's TV launcher): the same dialogs, in its dark console
+	   style — deeper scrim, larger type, no card border. */
+	:global(:root[data-couch]) .backdrop {
+		background: oklch(0.08 0.01 260 / 0.66);
+	}
+	:global(:root[data-couch]) .modal {
+		width: min(600px, 92%);
+		background: oklch(0.17 0.018 260);
+		border: 1px solid rgb(255 255 255 / 0.08);
+		border-radius: 18px;
+		box-shadow: 0 30px 80px -20px rgb(0 0 0 / 0.7);
+		color: #fff;
+	}
+	:global(:root[data-couch]) .modal.wide {
+		width: min(1040px, 94%);
+	}
+	:global(:root[data-couch]) .mhead {
+		padding: 26px 28px 8px;
+		border-bottom: none;
+	}
+	:global(:root[data-couch]) .mhead h3 {
+		font-size: 24px;
+		font-family: var(--font-display);
+	}
+	:global(:root[data-couch]) .x {
+		width: 38px;
+		height: 38px;
+		border: none;
+		border-radius: 19px;
+		background: rgb(255 255 255 / 0.08);
+		color: rgb(255 255 255 / 0.75);
+	}
+	:global(:root[data-couch]) .mbody {
+		padding: 16px 28px 28px;
+		font-size: 15px;
+	}
 </style>

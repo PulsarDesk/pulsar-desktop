@@ -188,4 +188,32 @@
 		padding: 13px;
 		font-size: 16px;
 	}
+	/* Couch interface: the console look (no blur, no accent glow, white primary). */
+	:global(:root[data-couch]) .backdrop {
+		background: oklch(0.08 0.01 260 / 0.66);
+		backdrop-filter: none;
+	}
+	:global(:root[data-couch]) .modal {
+		background: oklch(0.17 0.018 260);
+		border: 1px solid rgb(255 255 255 / 0.08);
+		border-radius: 18px;
+		box-shadow: 0 30px 80px -20px rgb(0 0 0 / 0.7);
+		color: #fff;
+	}
+	:global(:root[data-couch]) .close {
+		border: none;
+		border-radius: 50%;
+		background: rgb(255 255 255 / 0.08);
+		color: rgb(255 255 255 / 0.75);
+	}
+	:global(:root[data-couch]) .idfield {
+		border-color: rgb(255 255 255 / 0.14);
+		background: rgb(255 255 255 / 0.06);
+	}
+	:global(:root[data-couch]) .go {
+		border-color: #fff;
+		background: #fff;
+		color: #111;
+		box-shadow: none;
+	}
 </style>

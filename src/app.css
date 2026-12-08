@@ -83,7 +83,8 @@
 	--accent-ring: oklch(0.62 0.15 215 / 0.35);
 	--shadow-accent: 0 8px 30px -8px oklch(0.62 0.15 215 / 0.45);
 }
-:root[data-gaming][data-theme='dark'] {
+:root[data-gaming][data-theme='dark'],
+:root[data-gaming][data-couch] {
 	--accent-soft: oklch(0.32 0.07 215);
 	--accent-soft-2: oklch(0.4 0.1 215);
 	--mark: oklch(0.78 0.13 215);
@@ -105,6 +106,31 @@
 		0 0 0 2px var(--bg),
 		0 0 0 5px var(--accent) !important;
 	border-color: var(--accent) !important;
+}
+/* Couch interface: a white ring (its tiles, pills and buttons are white-accented). */
+:root[data-couch] [data-navfocus] {
+	box-shadow:
+		0 0 0 2px oklch(0.14 0.015 260),
+		0 0 0 5px #fff !important;
+	border-color: #fff !important;
+}
+/* A field inside a search box (Settings' search): the ring goes on the whole box, the bare
+   input inside it shows none. */
+:root .search > input[data-navfocus] {
+	box-shadow: none !important;
+	border-color: transparent !important;
+}
+.search:has(> input[data-navfocus]) {
+	box-shadow:
+		0 0 0 2px var(--bg),
+		0 0 0 5px var(--accent);
+	border-color: var(--accent);
+}
+:root[data-couch] .search:has(> input[data-navfocus]) {
+	box-shadow:
+		0 0 0 2px oklch(0.14 0.015 260),
+		0 0 0 5px #fff;
+	border-color: #fff;
 }
 /* A disabled control can hold the nav focus too (e.g. Connect before an ID is typed): keep
    its ring at full strength even though the control itself is faded. */
@@ -159,7 +185,9 @@
 	cursor: default;
 }
 
-:root[data-theme='dark'] {
+/* Couch mode (gaming mode's TV interface) is always dark, whatever the app theme. */
+:root[data-theme='dark'],
+:root[data-couch] {
 	/* Make WebKitGTK/Chromium render native controls (the <select> dropdown popup,
 	   scrollbars, etc.) with the dark UA scheme so the <option> list matches the app. */
 	color-scheme: dark;
@@ -194,6 +222,15 @@
 
 * {
 	box-sizing: border-box;
+}
+/* Form controls take the app font. WebKit (WebKitGTK on Linux / the Pi, WKWebView on macOS)
+   gives buttons and inputs the system control font otherwise, so a button without its own
+   font-family showed a different face than on Windows (WebView2). */
+button,
+input,
+select,
+textarea {
+	font-family: inherit;
 }
 html,
 body {

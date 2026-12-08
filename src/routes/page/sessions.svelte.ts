@@ -3,9 +3,10 @@
 // the connect/disconnect lifecycle. Kept out of the route component so the shell
 // markup stays small; behavior is identical to the inline version it replaced.
 
-import { savedStreamPicks } from '#lib/streamPicks.js';
+import { gameStreamKey, savedStreamPicks } from '#lib/streamPicks.js';
 import { api, isTauri, onHostDisplays, onHostDisplayStreamed, onPeerAvatar, onPeerName, onPlayEnded, onPlayError, onPlayStats, onPlayOptimizing, onPlayReady, onSystemSleep, onSystemWake, setFullscreen } from '#lib/api.js';
 import { recordConnection, setPeerIdentity } from '#lib/peers.svelte.js';
+import { recordGamePlay, addPlayTime } from '#lib/couchStore.svelte.js';
 import { PORTAL_PICK } from '#lib/api.types.js';
 import { ui, saveUi } from '#lib/settings.svelte.js';
 import { t } from '#lib/i18n.svelte.js';
@@ -574,6 +575,9 @@ export class SessionManager {
 	}
 
 	#pendingIdentity = new Map<string, { name?: string; avatar?: string }>();
+	/** Game-mode sessions in progress (tab → host, game, start): their length is added to the
+	 * couch play time when the tab goes away. */
+	#playStarts = new Map<number, { target: string; gameId: string; at: number }>();
 
 	#identity(peer: string, patch: { name?: string; avatar?: string }) {
 		if (!isTauri) return;
@@ -681,7 +685,7 @@ export class SessionManager {
 				ui.touchpadAsMouse,
 				opts.displayIdx,
 				opts.windowHwnd,
-				savedStreamPicks(),
+				savedStreamPicks(useMode === 'game' ? gameStreamKey(target.id, gameId ?? '') : undefined),
 				ui.audioQuality
 			);
 			let timer: ReturnType<typeof setTimeout> | undefined;
@@ -759,6 +763,11 @@ export class SessionManager {
 				useMode === 'game' ? 'console' : 'pc',
 				useMode === 'game' ? 'game' : 'remote'
 			);
+			// Couch mode's "continue playing": which game ran on which host ('' = whole screen).
+			if (useMode === 'game' && !opts.windowHwnd) {
+				recordGamePlay(target.id, gameId ?? '', target.name);
+				this.#playStarts.set(tabId, { target: target.id, gameId: gameId ?? '', at: Date.now() });
+			}
 		} catch (e) {
 			this.connectErr = friendlyConnectError(e instanceof Error ? e.message : String(e));
 			this.removeTab(tabId);
@@ -795,6 +804,12 @@ export class SessionManager {
 	};
 
 	removeTab = (tabId: number) => {
+		// Couch's play time: a game session that ends adds its length to the game's total.
+		const play = this.#playStarts.get(tabId);
+		if (play) {
+			this.#playStarts.delete(tabId);
+			addPlayTime(play.target, play.gameId, Date.now() - play.at);
+		}
 		this.sessions = this.sessions.filter((s) => s.tabId !== tabId);
 		if (this.activeTab === tabId)
 			this.activeTab = this.sessions.length ? this.sessions[this.sessions.length - 1].tabId : 'home';

@@ -161,8 +161,16 @@ pub fn set_focused(_focused: bool) {}
 
 #[cfg(any(windows, test))]
 mod confine;
+// Per-device keyboard / mouse keys + the routing rule (split screen, `set_kbm_lock`); each OS
+// uses a part of it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod devkeys;
 #[cfg(windows)]
 mod imp;
+#[cfg(windows)]
+mod win_devices;
+#[cfg(windows)]
+mod win_identify;
 #[cfg(windows)]
 mod win_gesture;
 #[cfg(windows)]
@@ -333,16 +341,217 @@ pub fn is_engaged() -> bool {
 #[cfg(not(target_os = "linux"))]
 pub fn set_render_focused(_focused: bool) {}
 
-/// The kb/mouse device names the local capture is currently holding — for the split per-pane
-/// assignment UI (each is lockable to a pane via `set_kbm_lock`). Linux-only (the per-device evdev
-/// grab knows each device); empty on Windows/macOS, where capture isn't per-device yet.
+/// The keyboards / mice that can be assigned to one split pane (`set_kbm_lock`), by stable key.
+/// Linux: the devices the evdev grab holds. Windows: every physical keyboard / mouse Raw Input
+/// lists (`win_devices`). macOS: the IOHIDManager list (`pulsar_macinput::hid`), empty until
+/// Input Monitoring is granted. Empty = the UI shows "follows the selected screen".
 #[cfg(target_os = "linux")]
 pub fn captured_input_devices() -> Vec<String> {
 	linux::captured_list()
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn captured_input_devices() -> Vec<String> {
+	win_devices::devices().into_iter().map(|(k, _)| k).collect()
+}
+#[cfg(target_os = "macos")]
+pub fn captured_input_devices() -> Vec<String> {
+	mac::devices().into_iter().map(|(k, _)| k).collect()
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn captured_input_devices() -> Vec<String> {
 	Vec::new()
+}
+/// Each listed device's kind ("keyboard" / "mouse"), by the same key.
+#[cfg(target_os = "linux")]
+pub fn captured_input_kinds() -> Vec<(String, &'static str)> {
+	linux::captured_kinds()
+}
+#[cfg(windows)]
+pub fn captured_input_kinds() -> Vec<(String, &'static str)> {
+	win_devices::devices()
+}
+#[cfg(target_os = "macos")]
+pub fn captured_input_kinds() -> Vec<(String, &'static str)> {
+	mac::devices()
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn captured_input_kinds() -> Vec<(String, &'static str)> {
+	Vec::new()
+}
+
+// ─────────────── Input identify (split set-up: "press a key / move this mouse") ───────────────
+// While on (`input_identify(true)`, re-called by the UI every few seconds; off by itself 20 s
+// after the last call), every keyboard / mouse that sends input is reported as the Tauri event
+// `input-activity` `{ key, kind }` — `key` exactly as `captured_input_devices` lists it, `kind`
+// "keyboard" | "mouse" — at most ~8 per second per device. It only observes: nothing is
+// swallowed or redirected, and the capture / routing keeps working meanwhile.
+// Windows: Raw Input (`win_identify.rs`) + the Interception capture thread. Linux: a
+// non-grabbing evdev read (`linux.rs identify_thread`). macOS: the IOHIDManager values
+// (`pulsar_macinput::hid::set_activity`).
+
+struct Identify {
+	until: std::time::Instant,
+	app: AppHandle,
+	last: std::collections::HashMap<String, std::time::Instant>,
+}
+static IDENTIFY: std::sync::Mutex<Option<Identify>> = std::sync::Mutex::new(None);
+/// Cheap "identify is on" for the input paths (the deadline lives in `IDENTIFY`).
+static IDENTIFY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const IDENTIFY_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+const IDENTIFY_EVERY: std::time::Duration = std::time::Duration::from_millis(125);
+
+#[derive(serde::Serialize, Clone)]
+struct InputActivity {
+	key: String,
+	kind: &'static str,
+}
+
+/// `input_identify(on)`: start / keep alive (`true`) or stop (`false`) the device test.
+pub fn input_identify(app: &AppHandle, on: bool) {
+	use std::sync::atomic::Ordering::SeqCst;
+	let started = {
+		let mut g = IDENTIFY.lock().unwrap_or_else(|e| e.into_inner());
+		if on {
+			let until = std::time::Instant::now() + IDENTIFY_TTL;
+			match g.as_mut() {
+				Some(i) => {
+					i.until = until;
+					false
+				}
+				None => {
+					*g = Some(Identify { until, app: app.clone(), last: Default::default() });
+					true
+				}
+			}
+		} else if g.take().is_none() {
+			return;
+		} else {
+			false
+		}
+	};
+	IDENTIFY_ON.store(on, SeqCst);
+	if !on {
+		tracing::info!("input identify off");
+		os_identify(false);
+		return;
+	}
+	if started {
+		tracing::info!("input identify on");
+		os_identify(true);
+		// Safety net: off by itself when the UI stops re-calling (popup closed without an off).
+		std::thread::Builder::new()
+			.name("input-identify-ttl".into())
+			.spawn(|| loop {
+				std::thread::sleep(std::time::Duration::from_secs(1));
+				let mut g = IDENTIFY.lock().unwrap_or_else(|e| e.into_inner());
+				match g.as_ref() {
+					None => return,
+					Some(i) if i.until <= std::time::Instant::now() => {
+						*g = None;
+						drop(g);
+						IDENTIFY_ON.store(false, SeqCst);
+						tracing::info!("input identify off (no re-call for 20 s)");
+						os_identify(false);
+						return;
+					}
+					Some(_) => {}
+				}
+			})
+			.ok();
+	}
+}
+
+/// The device test is on (cheap; for the input paths).
+#[allow(dead_code)] // not every OS asks
+pub(crate) fn identify_on() -> bool {
+	IDENTIFY_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A device sent input: report it if the test is on (throttled per key).
+#[allow(dead_code)] // not every OS reports
+pub(crate) fn identify_activity(key: &str, kind: &'static str) {
+	use tauri::Emitter;
+	if !identify_on() {
+		return;
+	}
+	let app = {
+		let mut g = IDENTIFY.lock().unwrap_or_else(|e| e.into_inner());
+		let Some(i) = g.as_mut() else { return };
+		let now = std::time::Instant::now();
+		if i.last.get(key).is_some_and(|t| now.duration_since(*t) < IDENTIFY_EVERY) {
+			return;
+		}
+		i.last.insert(key.to_string(), now);
+		i.app.clone()
+	};
+	let _ = app.emit("input-activity", InputActivity { key: key.to_string(), kind });
+}
+
+#[cfg(windows)]
+fn os_identify(on: bool) {
+	if on {
+		win_identify::start();
+	} else {
+		win_identify::stop();
+	}
+}
+#[cfg(target_os = "linux")]
+fn os_identify(on: bool) {
+	linux::identify(on);
+}
+#[cfg(target_os = "macos")]
+fn os_identify(on: bool) {
+	mac::identify(on);
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn os_identify(_on: bool) {}
+
+/// Re-read whether per-device keyboard / mouse routing is on (split screen AND a device locked
+/// to a pane — `devkeys::routing_active`) and hand it to the Windows / macOS capture; returns
+/// it. Called by the engage sync loop every 100 ms (`session_cmds::spawn_engage_sync`). Linux
+/// reads the lock map per device batch itself (`linux.rs kbm_route`) and reports false here.
+pub fn refresh_kbm_routing(app: &AppHandle) -> bool {
+	use tauri::Manager;
+	let state = app.state::<crate::state::AppState>();
+	let on = devkeys::routing_active(
+		state.split_pane_count.load(std::sync::atomic::Ordering::SeqCst),
+		crate::controllers::kbm_any_lock(),
+	);
+	#[cfg(windows)]
+	return imp::set_routing(on);
+	#[cfg(target_os = "macos")]
+	return mac::set_routing(app, on);
+	#[cfg(not(any(windows, target_os = "macos")))]
+	{
+		let _ = on;
+		false
+	}
+}
+
+/// The renderer's `kbroute <0|1>` stdin line (Windows, LL-hook capture): while per-device
+/// routing is on its keyboard hook lets ordinary keys through so Raw Input can tell which
+/// keyboard sent them (see imp.rs "Per-device routing"). `None` = nothing to send.
+#[cfg(windows)]
+pub fn render_route_line() -> Option<String> {
+	Some(format!("kbroute {}", imp::renderer_passes_keys() as u8))
+}
+#[cfg(not(windows))]
+pub fn render_route_line() -> Option<String> {
+	None
+}
+
+/// The input sender for a device of the split screen: its lock owner's session while routing
+/// applies (`devkeys::route_owner`), `None` = the default (focused) session.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn owner_tx(app: &AppHandle, dev_key: &str) -> Option<(u64, tokio::sync::mpsc::Sender<InputEvent>)> {
+	use tauri::Manager;
+	let state = app.state::<crate::state::AppState>();
+	let owner = devkeys::route_owner(
+		state.split_pane_count.load(std::sync::atomic::Ordering::SeqCst),
+		crate::controllers::kbm_lock_owner(dev_key),
+	)?;
+	let tx = state.plays.lock().unwrap_or_else(|e| e.into_inner()).get(&owner).map(|p| p.input_tx.clone())?;
+	Some((owner, tx))
 }
 
 // macOS: the CGEventTap capture (kbdhook/mac.rs). A click on the video engages from the tap

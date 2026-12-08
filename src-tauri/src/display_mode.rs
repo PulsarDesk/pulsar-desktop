@@ -553,7 +553,7 @@ pub fn restore_window(prev: WindowPrev) {
 // Linux (X11 xrandr / Wayland compositor tools) — see display_mode/linux.rs
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{recover_stale, revert, set_best_mode, PrevMode};
 

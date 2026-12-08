@@ -27,6 +27,7 @@
 // ITS buttons, then on to the next card; left inside the buttons walks back to the card.
 // B/Esc on a button returns to its card. A on a card clicks it (connects), as everywhere.
 
+import { noteInput } from './inputSource.svelte.js';
 import type { NavInput } from '#lib/api.js';
 
 /** Standard-mapping button indices (Gamepad API "standard" layout). X = West (□ / X). */
@@ -54,6 +55,9 @@ type Opts = {
 	/** Called on LB(-1) / RB(+1) — section/tab jump (e.g. cycle the bottom dock). */
 	onBumper?: (dir: -1 | 1) => void;
 };
+
+/** A navigation sound cue (the couch interface plays them; see `setCue`). */
+export type NavCue = 'move' | 'select' | 'back' | 'page';
 
 export class GamepadNav {
 	#items = new Set<HTMLElement>();
@@ -92,6 +96,7 @@ export class GamepadNav {
 	#pending = -1;
 	#pop: HTMLDivElement | null = null;
 	#now = () => (typeof performance !== 'undefined' ? performance.now() : 0);
+	#cue: ((c: NavCue) => void) | null = null;
 
 	constructor(opts: Opts = {}) {
 		this.#opts = opts;
@@ -102,6 +107,12 @@ export class GamepadNav {
 	 * singleton (so the gaming shell can wire its own view-specific handlers into it). */
 	setOpts(opts: Opts) {
 		this.#opts = opts;
+	}
+
+	/** Sound hook: called when pad / keyboard input moves the focus, activates, goes back or
+	 * jumps a section. Separate from `setOpts` (which views replace); null = silent. */
+	setCue(fn: ((c: NavCue) => void) | null) {
+		this.#cue = fn;
 	}
 
 	/** Svelte action: `use:nav.item`. Registers the node as focusable; unregisters on
@@ -234,6 +245,39 @@ export class GamepadNav {
 		else this.focusFirst();
 	}
 
+	/** An explicit route for `dir`: `data-nav<dir>` on the item routes it there always; on an
+	 * ancestor, only when nothing inside that ancestor lies that way (Settings' category list:
+	 * Up from its top entry → the shell's current tab, Right → the settings card). The value is
+	 * selectors tried in order, `|`-separated; one naming a container picks its first visible
+	 * item (topmost, then leftmost). Null = no route / no target (normal spatial move). */
+	#route(from: Cand, dir: Dir, cands: Cand[]): HTMLElement | null {
+		const attr = 'data-nav' + dir;
+		for (let a: HTMLElement | null = from.el; a; a = a.parentElement) {
+			const sel = a.getAttribute(attr);
+			if (sel == null) continue;
+			if (a !== from.el) {
+				const inside = cands.filter((c) => c.el !== from.el && a!.contains(c.el));
+				const near =
+					dir === 'up' || dir === 'down' ? this.#pickVertical(inside, from, dir) : this.#pickSideways(inside, from, dir);
+				if (near) return null;
+			}
+			for (const one of sel.split('|')) {
+				const t = one.trim() ? document.querySelector<HTMLElement>(one.trim()) : null;
+				if (!t) continue;
+				if (this.#items.has(t) && this.#focusable(t) && t !== from.el) return t;
+				const inner = cands
+					.filter((c) => c.el !== from.el && t.contains(c.el))
+					.sort((x, y) => x.top - y.top || x.left - y.left);
+				const box = inner.length ? scrollBox(inner[0].el) : null;
+				const br = box?.getBoundingClientRect();
+				const seen = br ? inner.find((c) => c.top >= br.top - 1 && c.bottom <= br.bottom + 1) : undefined;
+				if (seen ?? inner[0]) return (seen ?? inner[0]).el;
+			}
+			return null;
+		}
+		return null;
+	}
+
 	#setCurrent(el: HTMLElement) {
 		if (this.#current && this.#current !== el) this.#current.removeAttribute('data-navfocus');
 		this.#current = el;
@@ -255,25 +299,55 @@ export class GamepadNav {
 		// at the right of a taller row, so scrolling to the toggle alone left the row's label
 		// half off-screen. The margin keeps a little gap from the scroller's edge.
 		const row = el.closest<HTMLElement>('[data-navrow], .srow') ?? el;
-		row.style.scrollMargin = '12px';
-		row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+		const box = scrollBox(row);
+		if (!box) {
+			row.style.scrollMargin = '12px';
+			row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+			return;
+		}
+		// In a scrolling list (Settings' card), glide (console-style) and keep the row away from
+		// the edges — a comfort band of ~a fifth of the box — so what comes next stays in sight,
+		// instead of jumping to put the row flush against the edge.
+		hScrollIntoView(row);
+		const br = box.getBoundingClientRect();
+		const r = row.getBoundingClientRect();
+		const band = Math.min(br.height * 0.2, 150);
+		let delta = 0;
+		if (r.height > br.height - 2 * band || r.top < br.top + band) delta = r.top - (br.top + band);
+		else if (r.bottom > br.bottom - band) delta = r.bottom - (br.bottom - band);
+		let top = box.scrollTop + delta;
 		// The first / last item of a scrolling list scrolls it all the way: non-focusable
 		// content after the last control (notes, a version line) or before the first one
 		// otherwise stays hidden — the list looked like it "never reached the bottom".
-		const box = scrollBox(row);
-		if (box) {
-			const r = row.getBoundingClientRect();
-			let above = false;
-			let below = false;
-			for (const it of this.#items) {
-				if (it === el || !it.isConnected || !box.contains(it) || row.contains(it)) continue;
-				const ir = it.getBoundingClientRect();
-				if (ir.width <= 0 || ir.height <= 0) continue;
-				if (ir.top >= r.bottom - 1) below = true;
-				if (ir.bottom <= r.top + 1) above = true;
-			}
-			if (!below) box.scrollTop = box.scrollHeight;
-			else if (!above) box.scrollTop = 0;
+		let above = false;
+		let below = false;
+		for (const it of this.#items) {
+			if (it === el || !it.isConnected || !box.contains(it) || row.contains(it)) continue;
+			const ir = it.getBoundingClientRect();
+			if (ir.width <= 0 || ir.height <= 0) continue;
+			if (ir.top >= r.bottom - 1) below = true;
+			if (ir.bottom <= r.top + 1) above = true;
+		}
+		if (!below) top = box.scrollHeight;
+		else if (!above) top = 0;
+		top = Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight));
+		if (Math.abs(top - box.scrollTop) < 1) return;
+		const reduce = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+		box.scrollTo({ top, behavior: reduce ? 'auto' : 'smooth' });
+	}
+
+	/** Tab order: the in-scope items sorted by document position, wrapping at the ends. */
+	#tab(step: 1 | -1) {
+		if (this.#wake()) return;
+		const list = this.#candidates().sort((a, b) =>
+			a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1
+		);
+		if (!list.length) return;
+		const i = this.#current ? list.indexOf(this.#current) : -1;
+		const next = list[(i + step + list.length) % list.length];
+		if (next && next !== this.#current) {
+			this.#setCurrent(next);
+			this.#cue?.('move');
 		}
 	}
 
@@ -305,6 +379,13 @@ export class GamepadNav {
 	 * opi5/WebKitGTK (software paint, no batching) that pegged the main thread; one rect each
 	 * roughly thirds the layout work. */
 	move(dir: Dir) {
+		const before = this.#current;
+		const pending = this.#pending;
+		this.#moveInner(dir);
+		if (this.#current !== before || this.#pending !== pending) this.#cue?.('move');
+	}
+
+	#moveInner(dir: Dir) {
 		if (this.#wake()) return; // first nav input only REVEALS the ring at the default action
 		// An OPENED <select> (A/Enter on it) takes the d-pad: step its value (prev/next
 		// non-disabled option, native `change` so Svelte's onchange runs). A closed one is
@@ -372,6 +453,22 @@ export class GamepadNav {
 					this.#setCurrent(inBox);
 					return;
 				}
+			}
+		}
+		// An explicit route (`data-navup` / `-down` / `-left` / `-right`, see `#route`).
+		const routed = this.#route(from, dir, cands);
+		if (routed) {
+			this.#setCurrent(routed);
+			return;
+		}
+		// A `[data-navside]` block (the connect page's keypad beside its ID box) is entered only
+		// sideways: up / down from outside it skips it, so Up from the ID box goes to the tabs
+		// above, not to the keypad's top keys that happen to sit higher.
+		if (dir === 'up' || dir === 'down') {
+			const side = from.el.closest('[data-navside]');
+			for (let i = cands.length - 1; i >= 0; i--) {
+				const blk = cands[i].el.closest('[data-navside]');
+				if (blk && blk !== side) cands.splice(i, 1);
 			}
 		}
 		if (dir === 'left' || dir === 'right') {
@@ -481,8 +578,10 @@ export class GamepadNav {
 				this.#applyPending();
 				this.#stopEditing();
 			} else this.#startEditing(el as HTMLSelectElement);
+			this.#cue?.('select');
 			return;
 		}
+		this.#cue?.('select');
 		el.click();
 	}
 
@@ -576,6 +675,7 @@ export class GamepadNav {
 	}
 
 	#back() {
+		this.#cue?.('back');
 		if (this.#editing) {
 			this.#stopEditing();
 			return;
@@ -597,9 +697,17 @@ export class GamepadNav {
 		// the value while the user only meant to pass over it. Arrows go through move(), which
 		// edits a select only after A/Enter opened it.
 		const typing = !!tgt && (tgt.isContentEditable || /^(input|textarea)$/i.test(tgt.tagName));
+		noteInput('kbd');
 		if (e.key === 'Escape') {
 			e.preventDefault();
 			this.#back();
+			return;
+		}
+		// Tab / Shift+Tab: the next / previous item in page order, through the nav (its own
+		// ring + cue) — never the browser's focus jump, which drew a second, native ring.
+		if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+			e.preventDefault();
+			this.#tab(e.shiftKey ? -1 : 1);
 			return;
 		}
 		// A single-line <input> has no use for Up/Down (the caret only moves left/right), so
@@ -609,6 +717,19 @@ export class GamepadNav {
 			this.move(e.key === 'ArrowUp' ? 'up' : 'down');
 			return;
 		}
+		// Left / right move the caret; at its end (or in an empty field) they leave the field
+		// like any other item: right from the connect page's ID box goes to its keypad.
+		if (typing && tgt?.tagName === 'INPUT' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+			const inp = tgt as HTMLInputElement;
+			const start = inp.selectionStart ?? 0;
+			const end = inp.selectionEnd ?? inp.value.length;
+			const atEdge = e.key === 'ArrowRight' ? start === end && end >= inp.value.length : start === end && start === 0;
+			if (atEdge) {
+				e.preventDefault();
+				this.move(e.key === 'ArrowRight' ? 'right' : 'left');
+				return;
+			}
+		}
 		if (typing) return; // let fields own arrows/Enter (caret/submit)
 		switch (e.key) {
 			case 'ArrowUp': e.preventDefault(); this.move('up'); break;
@@ -617,6 +738,31 @@ export class GamepadNav {
 			case 'ArrowRight': e.preventDefault(); this.move('right'); break;
 			case 'Enter':
 			case ' ': e.preventDefault(); this.activate(); break;
+			// Backspace on an on-screen keypad (not in the field) = its delete key, like X / Square.
+			case 'Backspace':
+			case 'Delete':
+				e.preventDefault();
+				this.#clickMarked('[data-navdelete]');
+				break;
+			// The keyboard's bumpers (LB / RB): Q / E, or Page Up / Page Down.
+			case 'q':
+			case 'Q':
+			case 'PageUp':
+				if (this.#opts.onBumper && !e.ctrlKey && !e.altKey && !e.metaKey) {
+					e.preventDefault();
+					this.#cue?.('page');
+					this.#opts.onBumper(-1);
+				}
+				break;
+			case 'e':
+			case 'E':
+			case 'PageDown':
+				if (this.#opts.onBumper && !e.ctrlKey && !e.altKey && !e.metaKey) {
+					e.preventDefault();
+					this.#cue?.('page');
+					this.#opts.onBumper(1);
+				}
+				break;
 		}
 	}
 
@@ -702,6 +848,7 @@ export class GamepadNav {
 			return;
 		}
 		const dir: Dir | null = inp.up ? 'up' : inp.down ? 'down' : inp.left ? 'left' : inp.right ? 'right' : null;
+		if (Object.values(inp).some(Boolean)) noteInput('pad');
 		if (dir) {
 			if (dir !== this.#dirHeld) {
 				this.move(dir);
@@ -721,8 +868,14 @@ export class GamepadNav {
 		if (edge('b')) this.#back();
 		// West / Square = delete: click the scope's delete key (numpad backspace) if any.
 		if (edge('x')) this.#clickMarked('[data-navdelete]');
-		if (edge('lb')) this.#opts.onBumper?.(-1);
-		if (edge('rb')) this.#opts.onBumper?.(1);
+		if (edge('lb') && this.#opts.onBumper) {
+			this.#cue?.('page');
+			this.#opts.onBumper(-1);
+		}
+		if (edge('rb') && this.#opts.onBumper) {
+			this.#cue?.('page');
+			this.#opts.onBumper(1);
+		}
 		this.#prevInp = inp;
 	}
 }
@@ -826,6 +979,20 @@ function innerGroup(el: HTMLElement): HTMLElement | null {
 }
 
 /** Nearest ancestor of `el` that scrolls vertically (overflow-y auto/scroll), or null. */
+/** Scroll `el` into view sideways only, in its nearest horizontally scrolling ancestor. */
+function hScrollIntoView(el: HTMLElement) {
+	for (let p = el.parentElement; p; p = p.parentElement) {
+		const ox = getComputedStyle(p).overflowX;
+		if ((ox === 'auto' || ox === 'scroll') && p.scrollWidth > p.clientWidth) {
+			const pr = p.getBoundingClientRect();
+			const r = el.getBoundingClientRect();
+			if (r.left < pr.left) p.scrollLeft += r.left - pr.left - 12;
+			else if (r.right > pr.right) p.scrollLeft += r.right - pr.right + 12;
+			return;
+		}
+	}
+}
+
 function scrollBox(el: HTMLElement): HTMLElement | null {
 	for (let p = el.parentElement; p; p = p.parentElement) {
 		const oy = getComputedStyle(p).overflowY;
@@ -833,3 +1000,7 @@ function scrollBox(el: HTMLElement): HTMLElement | null {
 	}
 	return null;
 }
+
+// Dev: a hot update of this module would make a SECOND `gamingNav` while the shell's
+// listeners keep driving the old one (old code until a restart). Reload the page instead.
+if (import.meta.hot) import.meta.hot.accept(() => location.reload());

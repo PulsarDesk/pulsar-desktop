@@ -21,21 +21,29 @@ export function resToWh(v: string): [number, number] {
 	}
 }
 
+/** The per-game picks' key: the host (spaces dropped) and the game id ('' = whole screen). */
+export const gameStreamKey = (host: string, gameId: string) => `${host.replace(/\s/g, '')}:${gameId}`;
+
 /** The saved picks as connect arguments; 0 = automatic for each. `autoAdjust` = "Otomatik
- *  ayar" (false: the picks stay fixed for the whole session). */
-export function savedStreamPicks(): {
+ *  ayar" (false: the picks stay fixed for the whole session). `game` = a `gameStreamKey`: that
+ *  game's own picks win over the global ones, field by field. */
+export function savedStreamPicks(game?: string): {
 	width: number;
 	height: number;
 	fps: number;
 	bitrateKbps: number;
 	autoAdjust: boolean;
 } {
-	const [width, height] = resToWh(ui.streamRes ?? 'auto');
+	const own = game ? ui.gameStream?.[game] : undefined;
+	const res = own && own.res && own.res !== 'default' ? own.res : (ui.streamRes ?? 'auto');
+	const fps = own && own.fps > 0 ? own.fps : ui.streamFps;
+	const mbit = own && own.bitrate > 0 ? own.bitrate : ui.bitrate;
+	const [width, height] = resToWh(res);
 	return {
 		width,
 		height,
-		fps: ui.streamFps > 0 ? ui.streamFps : 0,
-		bitrateKbps: ui.bitrate > 0 ? ui.bitrate * 1000 : 0,
+		fps: fps > 0 ? fps : 0,
+		bitrateKbps: mbit > 0 ? mbit * 1000 : 0,
 		autoAdjust: ui.autoAdjust !== false
 	};
 }

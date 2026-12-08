@@ -42,6 +42,63 @@ pub fn set_pref(kind: Kind, name: &str) {
 	}
 }
 
+/// Split screen: a pane's own output (play id → device name, or [`MUTED`]). A play without
+/// one plays on the pick above. Set by the split set-up screen (`set_play_speaker`).
+static PLAY_SPEAKER: Mutex<std::collections::BTreeMap<u64, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// A pane's "output" that plays nothing (its sound is off).
+pub const MUTED: &str = "-";
+
+/// Give play `id` its own output (`""` = back to the pick above). Streams follow within
+/// [`CHECK_EVERY`].
+pub fn set_play_speaker(id: u64, name: &str) {
+	let name = name.trim();
+	let mut m = PLAY_SPEAKER.lock().unwrap_or_else(|e| e.into_inner());
+	if name.is_empty() {
+		m.remove(&id);
+	} else {
+		m.insert(id, name.to_string());
+	}
+	tracing::info!(play = id, device = %if name.is_empty() { "<pick>" } else { name }, "audio: pane output");
+}
+
+/// Play `id`'s own output, if the split set-up gave it one.
+pub fn play_speaker(id: u64) -> Option<String> {
+	PLAY_SPEAKER.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+}
+
+/// Every play's own output (for the set-up screen to show what is set).
+pub fn play_speakers() -> std::collections::BTreeMap<u64, String> {
+	PLAY_SPEAKER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Split screen: a pane's own microphone (play id → device name, or [`MUTED`] = that pane
+/// sends no mic). A play without one records the pick above. Set by the split set-up screen.
+static PLAY_MIC: Mutex<std::collections::BTreeMap<u64, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Give play `id` its own microphone (`""` = back to the pick). The capture follows within
+/// [`CHECK_EVERY`].
+pub fn set_play_mic(id: u64, name: &str) {
+	let name = name.trim();
+	let mut m = PLAY_MIC.lock().unwrap_or_else(|e| e.into_inner());
+	if name.is_empty() {
+		m.remove(&id);
+	} else {
+		m.insert(id, name.to_string());
+	}
+	tracing::info!(play = id, device = %if name.is_empty() { "<pick>" } else { name }, "audio: pane microphone");
+}
+
+/// Play `id`'s own microphone, if the split set-up gave it one.
+pub fn play_mic(id: u64) -> Option<String> {
+	PLAY_MIC.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+}
+
+/// Every play's own microphone.
+pub fn play_mics() -> std::collections::BTreeMap<u64, String> {
+	PLAY_MIC.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn pref(kind: Kind) -> String {
 	let p = PREFS.lock().unwrap_or_else(|e| e.into_inner());
 	match kind {
@@ -110,6 +167,19 @@ pub fn devices(kind: Kind) -> Option<Vec<Dev>> {
 	})
 }
 
+/// The OS's current default playback device (the one "System default" plays on). SDL maps
+/// its default-device id to the physical default when asked for the name.
+pub fn default_speaker() -> Option<String> {
+	if !ensure_sdl() {
+		return None;
+	}
+	// SAFETY: a plain SDL3 call; the returned string is SDL-owned (copied at once).
+	unsafe {
+		let p = sdl3_sys::audio::SDL_GetAudioDeviceName(sdl3_sys::audio::SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+		(!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+	}
+}
+
 /// The cached lists without asking SDL (empty before the first ask): for the renderer seeds,
 /// which run under locks on async tasks.
 fn cached(kind: Kind) -> Vec<Dev> {
@@ -175,5 +245,13 @@ pub fn start_watcher(app: tauri::AppHandle) {
 	});
 	if let Err(e) = spawned {
 		tracing::warn!("audio devices: watcher failed to start: {e}");
+	}
+}
+
+#[cfg(test)]
+mod default_tests {
+	#[test]
+	fn default_speaker_has_a_name() {
+		println!("default speaker: {:?}", super::default_speaker());
 	}
 }

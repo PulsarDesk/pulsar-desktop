@@ -10,6 +10,7 @@
 	import { checkNow } from '#lib/updater.js';
 	import { SHORTCUT_KEYS, pushShortcuts } from '#lib/windowShortcuts.js';
 	import pkg from '../../../../package.json';
+	import { couchStartSound } from '#lib/screens/Couch/feedback.js';
 
 	// Start with the computer (+ in the background): read from the OS (it is the source of
 	// truth — an installer or another Pulsar may have changed it), written on toggle.
@@ -353,6 +354,48 @@
 </div>
 <div class="subgroup">{t('settings.subPad')}</div>
 <div class="subdesc">{t('settings.subPadDesc')}</div>
+<div class="srow">
+	<div class="st"><b>{t('settings.couchUi')}</b><span>{t('settings.couchUiDesc')}</span></div>
+	<button class="toggle" aria-label={t('settings.couchUi')} class:on={ui.couchUi} aria-pressed={ui.couchUi} onclick={() => { ui.couchUi = !ui.couchUi; saveUi(); }}><span class="knob"></span></button>
+</div>
+<div class="srow" class:dim={!ui.couchUi}>
+	<div class="st"><b>{t('settings.couchSounds')}</b><span>{t('settings.couchSoundsDesc')}</span></div>
+	<button class="toggle" aria-label={t('settings.couchSounds')} class:on={ui.couchSounds} aria-pressed={ui.couchSounds} onclick={() => { ui.couchSounds = !ui.couchSounds; saveUi(); }}><span class="knob"></span></button>
+</div>
+<div class="srow" class:dim={!ui.couchUi}>
+	<div class="st"><b>{t('settings.couchStartSound')}</b><span>{t('settings.couchStartSoundDesc')}</span></div>
+	<button class="toggle" aria-label={t('settings.couchStartSound')} class:on={ui.couchStartSound} aria-pressed={ui.couchStartSound} onclick={() => { ui.couchStartSound = !ui.couchStartSound; saveUi(); if (ui.couchStartSound) couchStartSound(); }}><span class="knob"></span></button>
+</div>
+<div class="srow">
+	<div class="st"><b>{t('settings.replay')}</b><span>{t('settings.replayDesc')}</span></div>
+	<button class="toggle" aria-label={t('settings.replay')} class:on={ui.replay} aria-pressed={ui.replay} onclick={() => { ui.replay = !ui.replay; saveUi(); api.replaySet(ui.replay).catch(() => {}); }}><span class="knob"></span></button>
+</div>
+<div class="srow" class:dim={!ui.couchUi || (!ui.couchSounds && !ui.couchStartSound)}>
+	<div class="st"><b>{t('settings.couchSoundVolume')}</b><span>{t('settings.couchSoundVolumeDesc')}</span></div>
+	<select
+		class="select"
+		aria-label={t('settings.couchSoundVolume')}
+		value={String(ui.couchSoundVolume)}
+		onchange={(e) => { ui.couchSoundVolume = Number(e.currentTarget.value); saveUi(); if (isTauri) api.uiSound('select', ui.couchSoundVolume).catch(() => {}); }}
+	>
+		{#each [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] as v (v)}
+			<option value={String(v)}>{(v / 100).toLocaleString(i18n.lang, { style: 'percent' })}</option>
+		{/each}
+	</select>
+</div>
+<div class="srow" class:dim={!ui.couchUi}>
+	<div class="st"><b>{t('settings.couchRumble')}</b><span>{t('settings.couchRumbleDesc')}</span></div>
+	<select
+		class="select"
+		aria-label={t('settings.couchRumble')}
+		value={ui.couchRumble}
+		onchange={(e) => { ui.couchRumble = e.currentTarget.value as typeof ui.couchRumble; saveUi(); const r = { off: 0, weak: 1, medium: 2, strong: 3 }[ui.couchRumble]; if (r && isTauri) api.navRumble(r, true).catch(() => {}); }}
+	>
+		{#each ['off', 'weak', 'medium', 'strong'] as m (m)}
+			<option value={m}>{t('settings.couchRumble.' + m)}</option>
+		{/each}
+	</select>
+</div>
 <div class="srow">
 	<div class="st"><b>{t('settings.padWake')}</b><span>{t('settings.padWakeDesc')}</span></div>
 	<button class="toggle" aria-label={t('settings.padWake')} class:on={ui.padWake} aria-pressed={ui.padWake} onclick={() => { ui.padWake = !ui.padWake; saveUi(); api.setPadWake(ui.padWake).catch(() => {}); }}><span class="knob"></span></button>

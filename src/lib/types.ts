@@ -113,6 +113,8 @@ export interface ControllerInfo {
 	connected: boolean;
 	/** Battery charge 0..100, or null for a wired pad / unknown. */
 	battery?: number | null;
+	/** Wireless and can be turned off from Pulsar (couch "Turn off"). */
+	can_power_off?: boolean;
 }
 
 export interface SessionStats {

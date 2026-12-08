@@ -151,3 +151,32 @@ describe('GamepadNav card groups', () => {
 		expect(onBack).toHaveBeenCalledOnce();
 	});
 });
+
+describe('GamepadNav Tab', () => {
+	afterEach(() => (document.body.innerHTML = ''));
+
+	it('Tab / Shift+Tab walk the items in page order through the nav, never the browser', () => {
+		Element.prototype.scrollIntoView ??= () => {};
+		const nav = new GamepadNav();
+		const root = document.createElement('div');
+		document.body.appendChild(root);
+		const [a, b, c] = ['a', 'b', 'c'].map((l, i) => box(btn(l, root), i * 100, 0, 90, 40));
+		for (const el of [a, b, c]) nav.item(el);
+		a.setAttribute('data-navdefault', '');
+		const tab = (shift = false) => {
+			const e = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: shift, cancelable: true });
+			nav.onKeydown(e);
+			return e.defaultPrevented;
+		};
+		expect(tab()).toBe(true); // wakes the ring on the default
+		expect(focused()).toBe('a');
+		tab();
+		expect(focused()).toBe('b');
+		tab();
+		tab(); // wraps
+		expect(focused()).toBe('a');
+		tab(true);
+		expect(focused()).toBe('c');
+		nav.stop();
+	});
+});

@@ -91,6 +91,10 @@ export type Encoder =
 	| 'rkmpp'
 	| 'software';
 
+/** One game's own stream picks: `res` 'default' / a preset / "WxH", `fps` and `bitrate`
+ *  (Mbit) 0 = the global pick. */
+export type GameStream = { res: string; fps: number; bitrate: number };
+
 export interface UiSettings {
 	quality: string;
 	/** Legacy, unused (never applied to a stream); kept so old stores still parse. */
@@ -113,6 +117,9 @@ export interface UiSettings {
 	streamRes: string;
 	/** Stream frame rate picked in the session menu (0 = automatic), applied on connect. */
 	streamFps: number;
+	/** Per-game stream picks (couch game page), keyed by `gameStreamKey(host, gameId)`; a
+	 *  field at 'default' / 0 falls back to the global pick above. */
+	gameStream: Record<string, GameStream>;
 	codec: VideoCodec;
 	/** Host-side hardware encoder. */
 	encoder: Encoder;
@@ -280,6 +287,21 @@ export interface UiSettings {
 	 * F11 toggle writes this; restored at startup only when appMode==='game'). Scoped
 	 * to game mode so a fullscreen remote session never reopens fullscreen. Default false. */
 	gamingFullscreen: boolean;
+	/** Gaming mode opens the couch interface (full-screen launcher for the TV and the
+	 * controller: tabs on top, game art, button hints). Off = the classic gaming shell
+	 * (device home + bottom dock). Default ON. */
+	couchUi: boolean;
+	/** Couch interface: navigation sounds (move / select / back / tab). Default ON. */
+	couchSounds: boolean;
+	/** Couch interface: the splash's start sound. Default ON. */
+	couchStartSound: boolean;
+	/** Instant replay: keep the last ~30 s of a streamed game so the couch menu can save it as a
+	 *  clip (costs a keyframe every ~10 s on the stream). Off by default. */
+	replay: boolean;
+	/** Couch interface sounds' volume, 0-100. */
+	couchSoundVolume: number;
+	/** Couch interface: a short vibration on the pad being used while navigating. */
+	couchRumble: 'off' | 'weak' | 'medium' | 'strong';
 	/** DualSense passthrough settings. */
 	ds5: Ds5Settings;
 }
@@ -328,6 +350,7 @@ const DEFAULTS: UiSettings = {
 	streamRes: 'auto',
 	autoResWindow: true,
 	streamFps: 0,
+	gameStream: {},
 	codec: 'auto',
 	encoder: 'auto',
 	audioQuality: 'auto',
@@ -389,6 +412,12 @@ const DEFAULTS: UiSettings = {
 	autoUpdate: false,
 	checkUpdates: true,
 	gamingFullscreen: false,
+	couchUi: true,
+	couchSounds: true,
+	couchStartSound: true,
+	replay: false,
+	couchSoundVolume: 70,
+	couchRumble: 'weak',
 	ds5: DS5_DEFAULTS
 };
 

@@ -42,6 +42,15 @@ impl PcmOut {
 		want.and_then(Self::open_on).or_else(|| Self::open_on(0))
 	}
 
+	/// Open on the output named `name` (exact SDL name). `None` when it is not present.
+	pub fn open_named(name: &str) -> Option<PcmOut> {
+		if !devs::ensure_sdl() {
+			return None;
+		}
+		let id = devs::devices(Kind::Speaker).and_then(|l| devs::resolve(name, &l))?;
+		Self::open_on(id)
+	}
+
 	fn open_on(dev: u32) -> Option<PcmOut> {
 		use sdl3_sys::audio::*;
 		let spec = SDL_AudioSpec { format: SDL_AUDIO_S16LE, channels: 1, freq: 48_000 };
@@ -66,6 +75,12 @@ impl PcmOut {
 		// SAFETY: `stream` is live and owned by self.
 		let q = unsafe { sdl3_sys::audio::SDL_GetAudioStreamQueued(self.stream) };
 		q.max(0) as usize / BYTES_PER_MS
+	}
+
+	/// Drop everything queued and not yet played (a new UI sound cuts the previous one).
+	pub fn clear(&mut self) {
+		// SAFETY: `stream` is live and owned by self.
+		unsafe { sdl3_sys::audio::SDL_ClearAudioStream(self.stream) };
 	}
 
 	/// Queue `pcm` (s16le mono). A live stream (`live`) drops its backlog first when it grew

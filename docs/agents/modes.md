@@ -25,6 +25,236 @@ resolution / fps with the link (the picks are a preferred maximum); off = the pi
 like Moonlight (an automatic bitrate = the rate measured to work), loss recovery keeps working.
 See `client-video.md` "Bad-link stability".
 
+## Couch interface (gaming mode's TV launcher, 2026-12-06, untested in the real app)
+
+Gaming mode renders `routes/page/CouchShell.svelte` while Settings → Genel → Oyun kolu →
+"Koltuk arayüzü" (`ui.couchUi`, default ON) is on; off = the classic `GamingShell` (device
+home + bottom dock). Idea from ZerkSense5's Couch Mode (MIT), written from scratch.
+
+- Tabs on top (LB/RB = `gamingNav` bumpers): Home · Library · Devices
+  (`Couch/CouchDevices.svelte`) · Settings. A device's games = `GamesScreen` over the tabs (B returns). Button
+  hints at the bottom (✕○L1R1 for a DualShock/DualSense, else A B LB RB), clock, pad count +
+  battery, split button. Always dark: the shell sets `data-couch` on `:root`, which reuses
+  the dark palette in `app.css`.
+- Home: the last game played (hero + its art filling the screen behind), "Continue playing",
+  Favorites, the devices found on this network (LAN discovery), then "Games": every device's
+  stored games in ONE row (`Couch/allGames.ts`), each tile naming its device. Its first game is
+  the default pad focus and the hero shows it; the hero has no Connect button (the network
+  row ends with a "Connect to a device" tile).
+- Library: THIS computer's own games (`gameStore`, what it publishes as a host, minus
+  Desktop). A starts the game here with `launch_local_game` (`process::launch_local_game`:
+  no session hook, not in the Job Object, so it outlives Pulsar). Devices tab: the saved
+  devices only (`savedPeers`) + "Connect to a device".
+- Library import (`src-tauri/src/library_scan.rs` `scan_libraries`, `lib/libraryImport.svelte.ts`):
+  once per app run when game mode opens, and on "Scan for games" in the Library, the games
+  Steam (every `libraryfolders.vdf` library; Win/mac/Linux incl. Flatpak), Epic (launcher
+  `Manifests/*.item`; Win/mac) and GOG (`GOG.com\Games` registry; Windows) installed join
+  `gameStore` — on Linux Epic/GOG come from Heroic / legendary. Each starts through its
+  launcher URI (`steam://rungameid/…`, `com.epicgames.launcher://…`, `heroic://launch…`) as a
+  program (explorer.exe / open / xdg-open) or, for GOG on Windows, its own exe. Steam art =
+  the public `library_hero.jpg` URL. No duplicates: keys (`steam:570`) are remembered in
+  `gameStore.libKeys` (a deleted game is not re-added) and a game whose title or launch is
+  already listed is skipped. Progress: `library-scan` events → a bottom-right card shown only
+  after 600 ms. Also (Windows): Xbox / Microsoft Store = every package (HKCU AppModel
+  `Repository\Packages` → `PackageRootFolder`) with a `MicrosoftGame.config`, started as
+  `shell:AppsFolder\<family>!<app id>`; Ubisoft (`uplay://launch/<id>/0`); EA app / Battle.net
+  via their uninstall entries' exe; Riot (`RiotClientServices --launch-product`). Linux: Lutris
+  (`lutris -lo -j`). Not covered: GOG on macOS, Amazon, itch.io, stand-alone launchers.
+  Art (`library_scan::art`, an `art` pass after the scan, system `curl`, 8 at a time, a
+  failure just leaves it empty): Xbox = Store product API by the config's `<StoreId>` (widest
+  hero image); GOG = `api.gog.com/products/<id>?expand=images` background; Epic = the
+  launcher's offline `catcache.bin` (Linux: Heroic/legendary metadata `keyImages`). Only
+  https URLs (the list goes to clients in one datagram). Re-scans fill art into already
+  imported games that have none; a user-set image is never replaced.
+- Top bar: battery + clock are one pill; A opens the quick settings (`CouchQuick`). Display
+  rows (`qs_display.rs`) besides brightness / mode / HDR: **VRR**, shown only when the
+  display can do it (Windows: EDID FreeSync / HDMI VRR / DisplayID Adaptive-Sync / EDID 1.4
+  continuous range; the switch is the global Graphics setting `VRROptimizeEnable` in HKCU
+  `DirectX\UserGpuPreferences`; KDE: `vrrpolicy` never/automatic), and **Scale** (Windows:
+  undocumented DisplayConfig DPI get/set -3/-4 on the path's source, 100 %+ only, since Windows
+  has no scale below 100 %; KDE: 50-300 %; GNOME: the current mode's supported scales).
+  macOS / X11 / wlroots: neither row.
+- Home hero follows the focused tile: a game (recents / favorites / games), a network device
+  (its name, games count, "Games" button, its picture as backdrop) or the Connect tile.
+  "Recently played" is its own row of normal tiles, above Favorites.
+- Controllers panel: each pad card = model (`src-tauri/src/pad_model.rs`: "DualSense Edge
+  (PS5)", "Xbox Elite Series 2", … from the USB vid/pid in the SDL GUID; else the family,
+  else the OS name), battery, its own settings button (`Controllers pad=<uuid>`: on/off,
+  emulation, vibration, DualSense headset) and Turn off. The button below opens the general
+  settings (`Controllers general`: player order + DualSense passthrough).
+- A game's page is full-screen: tab bar and hint bar hidden (`immersive` in `CouchShell`). A
+  device's games (`GamesScreen`) keep both; its selected art goes to the shell's full-screen
+  backdrop (`onBackdrop`), like Home, instead of its own backdrop cropped between them.
+- Q / E / PageUp / PageDown (keyboard bumpers) play the `page` cue like LB/RB.
+- Fast by design: a view in the running webview, and `lib/couchStore.svelte.ts` keeps each
+  host's last game list + its large art (`game-art`) in IndexedDB and the played games
+  (`recordGamePlay`, called from `sessions.svelte.ts` on every game-mode connect) in
+  localStorage — all loaded at app start. A host is asked (`list_remote_games`) only when its
+  page is opened or its row refreshed; the stored list shows meanwhile. No background fetch
+  of every host: that would raise password / Allow-Deny prompts on hosts.
+- Backdrop: art narrower than 480 px (console icons) is never stretched; no blur filter
+  (software-painted webviews); every animation is finite.
+- Kiosk look: in fullscreen `+page.svelte` hides the title bar (`Chrome`) and tab strip while
+  couch is on screen. The quick menu (`couchMenu` in couchStore; the ≡ button or the
+  Guide / PS button, which outside couch still toggles the mode) holds the window actions:
+  running sessions (resume), controllers, split, settings, leave fullscreen, leave gaming
+  mode (locked while a session runs), minimize, close. Open sessions also show as pills in
+  couch's top bar. Couch popups are `Couch/CouchSheet.svelte` (right-side panel, pad hints);
+  every other `Modal` (and `ConnectModal`, `SplitPicker`, `Numpad`) gets a darker couch style
+  under `:root[data-couch]`, and the pad focus ring turns white there (`app.css`). The
+  Settings tab and the device page (`GamesScreen`) are the
+  classic screens restyled by `.settings-wrap` / `.cstage` overrides in `CouchShell` (one code
+  path; the classic gaming shell and split panes keep their own look).
+- Controller panel: `Couch/CouchPads.svelte` (connected pads: player, name, battery) and one
+  "Controller settings" button that turns the panel into the full `Controllers` options
+  (order, on/off, emulation, vibration, DualSense) in couch style; B goes back to the list.
+- Sounds (Settings → "Interface sounds", `ui.couchSounds`, default on): `gamingNav.setCue`
+  reports move / select / back / page; couch sends them to `ui_sound` (`src-tauri/src/ui_sound.rs`,
+  synthesized tones through SDL3 `pcm_out`: no webview autoplay rule, same on every OS; the
+  device opens on the first cue and closes after 20 s idle). The idea comes from ZerkSense5's
+  `HubSounds`; the tones are our own.
+- This device's battery next to the clock: `system_battery` (`sys_battery.rs`: Windows
+  `GetSystemPowerStatus`, Linux `/sys/class/power_supply`, macOS `pmset -g batt`), polled every
+  60 s; hidden on a machine without one.
+- A game tile opens the game's page (`CouchGamePage`): last played, play time, Play, star,
+  the device's games, remove from "Continue playing". Play time = the game-mode session's
+  length, added when its tab goes away (`sessions.svelte.ts` `#playStarts` →
+  `couchStore.addPlayTime`). Stars live in `couchStore` (`pulsar.couch.fav.v1`) and show as a
+  "Favorites" row on Home.
+- Library search: the search pill opens `CouchKeyboard` (pad on-screen keyboard, X / Square
+  deletes) in a `CouchSheet`; results match every word of this computer's game
+  titles, case and accents ignored. B clears the search.
+- Quick menu → Power: sleep / restart / shut down THIS machine, armed by the first press and
+  run by a second one within 4 s. `system_power` (`sys_power.rs`): Windows `SetSuspendState` /
+  `shutdown.exe`, Linux `systemctl suspend|reboot|poweroff` (logind, no root on a local seat),
+  macOS `pmset sleepnow` / System Events (may ask once for the Automation permission).
+- Split screen with couch on: an empty game pane is `CouchPane` (pane number, "Continue
+  playing" = one press into this pane, devices → games / screens / windows from memory while
+  `listRemoteSources` refreshes); `PaneGameConnect` stays for couch off. The device list is
+  shared with the shell (`Couch/devices.ts`). `+page.svelte` owns `:root[data-couch]` (set
+  while couch is on, not only on the couch home) so split bar, pane frame and modals keep the
+  couch look.
+- Couch button hints follow the input in use (`lib/inputSource.svelte.ts`, set by
+  `GamepadNav`): keyboard → Enter / Esc / Q / E (Q / E and Page Up / Down are the keyboard's
+  LB / RB), a pad → Xbox letters or PlayStation symbols. No pad connected = keyboard.
+- Couch top bar: a sound button → output sheet (`ui.speakerDevice`, '' = system default;
+  Pulsar's own output pick, NOT the OS default device), then two nav-focusable indicators
+  (`Couch/CouchLink.svelte`, a panel on hover / pad focus; shared polling in
+  `linkStats.svelte.ts`):
+  - network: kind + details from `network_detail` (`net_detail.rs`: adapter, USB, link speed;
+    Wi-Fi generation 4-7 / 6E, band, channel, signal, rate — Windows WLAN API, Linux `iw`,
+    macOS `system_profiler`), a ROUTER round-trip graph (`gateway_ping`: Windows
+    `IcmpSendEcho`, else `ping -c 1`) with now / avg / jitter / loss, and ALL Pulsar traffic;
+  - relay: dot + last round trip; panel = relay address, heartbeat RTT graph, now / avg /
+    jitter / answers, and only the RELAYED traffic.
+  Both panels: download | upload side by side (rate now, total since start).
+  Data comes from `relay_link` (`relay_stats.rs`) ← pulsar-core `Node::relay_stats` (heartbeat →
+  `HeartbeatAck` timing; a measuring heartbeat a second while a panel is open, `probe_relay`)
+  and `connection::traffic()` (byte counters on the node sockets: all / to-from the relay).
+- `CouchSplash.svelte`: the couch's start animation each time couch comes on (after the boot
+  splash at launch), with the synthesized start sound (`ui_sound` `startup`); any key / click /
+  pad button skips it.
+- Couch feedback (`Couch/feedback.ts`, set as the cue of every couch `GamepadNav`): interface
+  sounds (`ui.couchSounds`), start sound (`ui.couchStartSound`), their volume
+  (`ui.couchSoundVolume`), and a short vibration on the pad last used (`ui.couchRumble` →
+  `nav_rumble` → `SdlPads::nav_pulse`, still scaled by that pad's own vibration level; only
+  when the last input was a pad). All in Settings → General → Controller. Mouse / touch clicks
+  on couch screens (`data-couchui`) sound too (`installClickCues`; `data-cue="back"` = the back
+  sound), and a sheet closed by its scrim plays the back sound.
+- Pad routes (`gamepadNav` `#route`): `data-navup` / `-down` / `-left` / `-right` = selectors
+  (`|` fallbacks) on an item (always) or an ancestor (only when nothing inside it lies that way).
+  Settings: rail Up → the couch's current tab, rail Right / search Down → the card, card Up →
+  search, card Left → the open category. Scrolling lists glide and keep the focused row out of
+  the outer fifth of the box.
+- Sound sheet: "System default" shows the OS default device's name (`default_speaker`, SDL's
+  default-playback id resolved to the physical device).
+- Split set-up boxes: "Choose host" head, then "Assign devices" rows — controller, keyboard,
+  mouse (per device via `list_input_devices` / `input_device_kinds` on all three OSes; an empty
+  list — macOS without Input Monitoring — shows "follows the selected screen"), microphone (`set_play_mic` + `mic_start` / `mic_stop`: one screen per mic,
+  `mic_capture` records the play's own pick), sound (`set_play_speaker`).
+- Couch menu (2026-12-08, all untested on real hardware):
+  - **Quick settings** (`Couch/CouchQuick.svelte`; `qs_display.rs`, `qs_system.rs`): brightness
+    (Windows WMI / DDC-CI, Linux backlight / ddcutil, macOS only with the `brightness` CLI),
+    resolution + refresh (a change reverts after 15 s unless "Keep" — a mode the TV can't show
+    must not strand a pad-only user), HDR (Windows; KDE), Wi-Fi switch / join (password on the
+    on-screen keyboard with Shift + symbols; Windows WLAN API, Linux nmcli, macOS networksetup),
+    power mode (Windows 11 power-mode overlay / plans, powerprofilesctl, macOS read-only).
+  - **Bluetooth** (`Couch/CouchBluetooth.svelte`, `bt_pair.rs`): scan, pair (no PIN dialog),
+    forget, radio on. Windows WinRT, Linux bluetoothctl, macOS only with `blueutil` (else it
+    opens the system settings).
+  - **Screenshot / last 30 s** while a session runs (`replay.rs`): the client taps the video RTP
+    in `play/hold.rs`, depacketizes (H.264 / HEVC / AV1), keeps a ring from a keyframe and
+    remuxes with the bundled ffmpeg into `Videos/Pulsar` (MP4, video only) / decodes the last
+    frame to `Pictures/Pulsar` (PNG, HDR tone-mapped). "Instant replay" (Settings → General,
+    off by default) keeps 30 s and asks the host for a keyframe after 10 s without one.
+- Couch game page: **Stream settings** = that game's own resolution / fps / bitrate
+  (`ui.gameStream`, `gameStreamKey(host, gameId)`, used by `savedStreamPicks` on connect) and
+  **Wake** for an offline host that sent wake details.
+- Wake-on-LAN for PC hosts (`wol.rs`): an approved session gets `DataMsg::WakeInfo { mac,
+  credential: 0, port: 9 }` (the host's default-route MAC); the client keeps it in
+  `wake_store.rs` and sends the magic packet (broadcast + last LAN IP + its /24 broadcast)
+  before connecting, like a PS5's DDP wake. Needs Wake on Magic Packet in firmware/driver.
+- A search box's input (Settings) puts the nav ring on the whole `.search` box (`app.css`).
+- Couch split, choosing a host: an empty screen shows only "Screen N is empty" + **Choose host**
+  (`CouchPane` `onChoose`), never its own device list. That button and the set-up box's
+  "Choose host" open the couch home in pick mode (`CouchShell` `pickFor`): Home / Library /
+  Devices only, no menu / split / settings, a "Choose a host for screen N" bar with Cancel,
+  Back at the top cancels. The pick connects into that screen and returns to the set-up.
+- Couch split set-up (`Couch/SplitSetup.svelte`, PS5-style): one box per screen in the
+  layout's shape: its host ("Choose host"), an "Assign devices" button, and under it ONLY the
+  devices that screen has (no shared "not assigned" area). The button opens that screen's
+  picker: per kind every device, A = give / take away (a number badge = on that screen now,
+  A moves it here), "Sound off", Done / Back. Each device has a "Test": a pad vibrates (`test_controller_rumble`), an
+  output plays a chime (`test_speaker`, `device_test.rs`), a microphone opens a level meter
+  (`mic_meter` → `mic-level`), a keyboard / mouse opens a "press a key / move it" probe that
+  lights up on THAT device's input and names any other device that sent some
+  (`input_identify` → `input-activity`; the probe eats keys except Escape). Picks are per screen
+  (`splitPicks.svelte.ts` `paneDevs`), work before the screen has a host, and apply when its
+  session goes live (`applyPane`, from the page); a live screen's backend routing (a pad joined
+  by A) wins on read-back. In the picker LB / RB move the focused device to the previous / next
+  screen; a device on no screen follows the selected screen. Controllers → `set_controller_lock`, keyboards / mice → `set_kbm_lock` (per device
+  everywhere, see "Per-device keyboard / mouse" below), sound → the new
+  `set_play_speaker` (a play's own output or `-` = off; `audio_devices::PLAY_SPEAKER`, read by
+  `native_audio::want_output(play_id)` and `emit`). Opens after a layout is picked and from the
+  split bar / chrome controllers button; replaces `InputAssign` while couch is on.
+- **Per-device keyboard / mouse** (split only; 2026-12-08, Windows / macOS untested on hardware):
+  `set_kbm_lock(key, play)` locks a device key to a pane; while the screen is split
+  (`split_pane_count > 1`) a locked device's input goes to its owner's `input_tx`, an unlocked
+  one to the focused session as before; with no lock nothing changes. Keys are readable names
+  (`kbdhook/devkeys.rs`: one key per physical device and kind, duplicates " (2)", a name both
+  kinds share gets " (keyboard)" / " (mouse)"). Locks drop with the session
+  (`clear_session_locks`); every release edge flushes held keys / buttons per pane.
+  - Linux: evdev grab, key = kernel device name (`linux.rs kbm_route`).
+  - Windows (`kbdhook/win_devices.rs`, `imp.rs` "Per-device routing"): list from Raw Input
+    (`GetRawInputDeviceList`), named by HID product string / devnode, grouped by container id
+    (a laptop's own devices = "Built-in keyboard" / "Built-in touchpad / mouse"), Remote
+    Desktop / software devices left out, re-listed on plug / unplug. `refresh_kbm_routing`
+    (engage sync loop, 100 ms) turns routing on. Interception: device index → key through
+    `interception_get_hardware_id`. LL hooks: Windows calls them BEFORE Raw Input and a key a
+    hook swallows never reaches Raw Input (mouse input does), so while routing the app's and
+    the renderer's keyboard hooks (`kbroute 1` stdin line) let ordinary keys through, Raw Input
+    forwards them by device and the engaged renderer drops them locally; Win / Alt+Tab /
+    Alt+Esc / Alt+F4 / Alt+Space / Ctrl+Esc stay swallowed and go with the keyboard Raw Input
+    saw last. The mouse hook swallows everything and Raw Input sends each mouse as RELATIVE
+    motion + buttons + wheel (also the unlocked ones while routing). Combos (Ctrl+Shift+M/Q/F11,
+    Ctrl+Alt+Z, 3×RightCtrl) work from any keyboard.
+  - macOS (`pulsar-macinput/src/hid.rs`, `kbdhook/mac.rs`): IOHIDManager lists keyboards /
+    mice (needs Input Monitoring; asked when the list is first read) and, while routing and
+    engaged, forwards each device's HID values (relative raw counts for mice) to its owner;
+    the event tap keeps swallowing locally and firing the combos, its own forwarding is
+    dropped. Gaps: the free cursor's local pointer still moves in remote mode; keys the tap
+    leaves local (Fn, volume) still reach the host as HID values.
+- Connect by ID on the couch is a page (`Couch/CouchConnect.svelte`: title + ID box left,
+  keypad right), not `ConnectModal` — from Home, the Devices tab (`CouchDevices onConnectNew`)
+  and inside a split `CouchPane`. Classic game mode keeps the pop-up.
+- Turn off controller: couch pad panel (per pad) and quick menu (all). `pad_power.rs`: a
+  Bluetooth pad with a known address (SDL serial = MAC on DS4 / DualSense) → Windows
+  `IOCTL_BTH_DISCONNECT_DEVICE`, Linux `bluetoothctl disconnect`, macOS IOBluetooth
+  `closeConnection`; a Windows XInput pad on a wireless adapter → `XInputPowerOffController`
+  (xinput1_4 ordinal 103). Wired pads: no action (`can_power_off` false). Android can't.
+- WebKit (WebKitGTK on Linux / the Pi, WKWebView on macOS): `app.css` makes buttons and inputs
+  inherit the app font; without it WebKit drew them in the system control font.
+
 ## CLI / headless start (kiosk / appliance — esp. Orange Pi)
 
 `pulsar --connect <id|ip> [--connect-pw <pw>] [--mode game] [--app <name>] [--nofullscreen] [--kiosk]`

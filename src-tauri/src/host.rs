@@ -1270,6 +1270,10 @@ pub(crate) async fn bring_online(
 						.insert(sid, (peer.clone(), out_tx.clone()));
 					// Voice calls: say we take them (repeated until the client answers).
 					crate::call::session_up(&app_h, crate::call::CallKey::Host(sid));
+					// Wake-on-LAN: this (approved, so trusted) client may wake this PC later.
+					if let Some(w) = crate::wol::host_wake_info() {
+						let _ = out_tx.try_send(w);
+					}
 					None
 				};
 

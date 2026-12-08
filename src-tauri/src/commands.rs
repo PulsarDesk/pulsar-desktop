@@ -374,6 +374,13 @@ pub(crate) async fn publish_games(
 	Ok(())
 }
 
+/// Couch library: start one of this machine's published games here, by id.
+#[tauri::command]
+pub(crate) async fn launch_local_game(state: State<'_, AppState>, id: String) -> Result<(), String> {
+	let g = state.games.lock().unwrap().iter().find(|g| g.id == id).cloned().ok_or("unknown game")?;
+	crate::process::launch_local_game(&g)
+}
+
 /// Timeout applied to every `client_authenticate` call that is NOT inside
 /// `start_remote_play` (which has its own inline constant for the same reason).
 /// Must be less than the JS-side CONNECT_TIMEOUT (45 s) so the Rust future
@@ -721,11 +728,12 @@ pub(crate) async fn controllers() -> Result<Vec<ControllerInfo>, String> {
 					.into_iter()
 					.enumerate()
 					.map(|(i, p)| ControllerInfo {
+						can_power_off: crate::pad_power::can_power_off(&p),
 						index: i as u32,
+						label: crate::pad_model::label(&p.uuid, p.kind, &p.name),
 						uuid: p.uuid,
 						name: p.name,
 						kind: format!("{:?}", p.kind),
-						label: p.kind.label().to_string(),
 						connected: true,
 						battery: p.battery,
 					})
@@ -1227,6 +1235,21 @@ pub(crate) fn default_ui_hwaccel() -> bool {
 	}
 }
 
+/// Couch navigation haptics: a short tick on the pad last used. `strength` 1-3 (weak /
+/// medium / strong); `long` = a select / back (a little longer than a move).
+#[tauri::command]
+pub(crate) fn nav_rumble(strength: u8, long: bool) {
+	let s = match strength {
+		0 => return,
+		1 => 110,
+		2 => 180,
+		_ => 255,
+	};
+	if let Some(mgr) = crate::controllers::manager() {
+		mgr.nav_pulse(s, if long { 45 } else { 25 });
+	}
+}
+
 /// Fire a one-shot rumble PULSE on a single pad (by uuid) so the user can FEEL its configured
 /// vibration strength while picking it. The SDL manager scales by the pad's level (an "off" pad
 /// stays silent) and the pulse self-stops after ~0.5 s. No-op if SDL has no such open pad.
@@ -1238,3 +1261,59 @@ pub(crate) async fn test_controller_rumble(uuid: String) -> Result<(), String> {
 	Ok(())
 }
 
+
+/// The OS's regional time format, for the couch clock: `locale` = the user's REGION locale
+/// (BCP 47, not the UI language: an English UI in Turkey still shows Turkish time), `h24` =
+/// the 24-hour choice when the OS states one (`None` = the locale's own default).
+#[derive(serde::Serialize, Default)]
+pub(crate) struct TimeFormat {
+	locale: Option<String>,
+	h24: Option<bool>,
+}
+
+#[tauri::command]
+pub(crate) fn time_format() -> TimeFormat {
+	time_format_os()
+}
+
+#[cfg(windows)]
+fn time_format_os() -> TimeFormat {
+	use windows_sys::Win32::Globalization::{GetLocaleInfoEx, GetUserDefaultLocaleName, LOCALE_STIMEFORMAT};
+	let mut buf = [0u16; 128];
+	// SAFETY: both calls write at most `buf.len()` UTF-16 units and return the count used.
+	let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+	let locale = (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]));
+	let n = unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_STIMEFORMAT, buf.as_mut_ptr(), buf.len() as i32) };
+	// "HH:mm:ss" = 24 h, "h:mm:ss tt" = 12 h (H = 0-23, h = 1-12).
+	let h24 = (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]).contains('H'));
+	TimeFormat { locale, h24 }
+}
+
+#[cfg(target_os = "macos")]
+fn time_format_os() -> TimeFormat {
+	let read = |key: &str| {
+		let o = std::process::Command::new("defaults").args(["read", "-g", key]).output().ok()?;
+		o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+	};
+	// "en_US@rg=trzzzz" → "en-US" (the region override is not a BCP 47 tag).
+	let locale = read("AppleLocale").map(|l| l.split('@').next().unwrap_or("").replace('_', "-")).filter(|l| !l.is_empty());
+	// System Settings → General → Date & Time → "24-hour time" writes one of these.
+	let h24 = if read("AppleICUForce24HourTime").as_deref() == Some("1") {
+		Some(true)
+	} else if read("AppleICUForce12HourTime").as_deref() == Some("1") {
+		Some(false)
+	} else {
+		None
+	};
+	TimeFormat { locale, h24 }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn time_format_os() -> TimeFormat {
+	// LC_ALL > LC_TIME > LANG, e.g. "tr_TR.UTF-8" → "tr-TR"; "C" / "POSIX" = none.
+	let raw = ["LC_ALL", "LC_TIME", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+	let locale = raw
+		.map(|v| v.split(['.', '@']).next().unwrap_or("").replace('_', "-"))
+		.filter(|l| !l.is_empty() && l != "C" && l != "POSIX");
+	TimeFormat { locale, h24: None }
+}

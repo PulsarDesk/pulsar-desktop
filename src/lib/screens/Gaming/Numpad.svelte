@@ -80,4 +80,9 @@
 	.key:active {
 		transform: translateY(1px);
 	}
+	:global(:root[data-couch]) .key {
+		border-color: rgb(255 255 255 / 0.08);
+		background: rgb(255 255 255 / 0.07);
+		color: #fff;
+	}
 </style>

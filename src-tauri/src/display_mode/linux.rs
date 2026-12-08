@@ -33,7 +33,7 @@ use std::sync::Mutex;
 use pulsar_capture::display_mode::{self as fit, xrandr, Cand};
 use serde::{Deserialize, Serialize};
 
-mod gnome;
+pub(crate) mod gnome;
 
 /// The monitor's mode before we changed it — what [`revert`] re-applies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,7 +60,7 @@ impl PrevMode {
 	}
 }
 
-fn run(prog: &str, args: &[String]) -> Result<String, String> {
+pub(crate) fn run(prog: &str, args: &[String]) -> Result<String, String> {
 	let out = Command::new(prog).args(args).output().map_err(|e| format!("{prog}: {e}"))?;
 	if out.status.success() {
 		Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -162,7 +162,7 @@ fn x11_switch(display_idx: u32, target_w: u32, target_h: u32) -> Result<Option<(
 
 /// One output as a Wayland tool reports it, reduced to what the fit needs.
 #[derive(Debug, PartialEq)]
-pub(super) struct WlOutput {
+pub(crate) struct WlOutput {
 	pub name: String,
 	pub enabled: bool,
 	pub pos: (i32, i32),
@@ -176,7 +176,7 @@ fn quarter_turn_wlr(transform: &str) -> bool {
 }
 
 /// `wlr-randr --json` → outputs.
-pub(super) fn parse_wlr(json: &str) -> Vec<WlOutput> {
+pub(crate) fn parse_wlr(json: &str) -> Vec<WlOutput> {
 	let Ok(serde_json::Value::Array(outs)) = serde_json::from_str::<serde_json::Value>(json) else {
 		return Vec::new();
 	};
@@ -210,7 +210,7 @@ pub(super) fn parse_wlr(json: &str) -> Vec<WlOutput> {
 }
 
 /// `kscreen-doctor -j` → outputs (`rotation`: 1 none, 2 left, 4 inverted, 8 right).
-pub(super) fn parse_kde(json: &str) -> Vec<WlOutput> {
+pub(crate) fn parse_kde(json: &str) -> Vec<WlOutput> {
 	let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
 		return Vec::new();
 	};
@@ -282,7 +282,7 @@ pub(super) fn wl_plan(
 		.map(|i| (out, out.modes[cur].1.clone(), out.modes[i].1.clone(), (cands[i].w, cands[i].h))))
 }
 
-fn has_tool(name: &str) -> bool {
+pub(crate) fn has_tool(name: &str) -> bool {
 	std::env::var_os("PATH")
 		.map(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 		.unwrap_or(false)

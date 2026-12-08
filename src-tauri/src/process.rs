@@ -1667,6 +1667,49 @@ fn spawn_program_pid(path: &str, args: &str) -> Option<u32> {
 	Some(pid)
 }
 
+/// Couch library: start one of this machine's own games to play it HERE (no session). Unlike
+/// [`launch_host_game`] the game is not put in the Job Object (it must outlive Pulsar) and no
+/// session start hook runs. Errors when the entry launches nothing (the "Desktop" entry).
+pub fn launch_local_game(g: &HostGame) -> Result<(), String> {
+	let mut c = match g.kind.as_str() {
+		"program" if !g.path.trim().is_empty() => {
+			let mut c = std::process::Command::new(g.path.trim());
+			for a in g.args.split_whitespace() {
+				c.arg(a);
+			}
+			// Games often load their data relative to their own folder.
+			if let Some(dir) = std::path::Path::new(g.path.trim()).parent().filter(|d| d.is_dir()) {
+				c.current_dir(dir);
+			}
+			c
+		}
+		"command" if !g.command.trim().is_empty() => {
+			#[cfg(windows)]
+			let c = {
+				let mut c = std::process::Command::new("cmd");
+				c.args(["/C", g.command.trim()]);
+				c
+			};
+			#[cfg(not(windows))]
+			let c = {
+				let mut c = std::process::Command::new("sh");
+				c.args(["-c", g.command.trim()]);
+				c
+			};
+			c
+		}
+		_ => return Err("nothing to launch".into()),
+	};
+	no_window(&mut c);
+	pulsar_prio::unboost_command(&mut c);
+	c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+	let child = c.spawn().map_err(|e| e.to_string())?;
+	tracing::info!(id = %g.id, pid = child.id(), "couch: launched a local game");
+	// Detached: the handle is dropped, the game keeps running.
+	drop(child);
+	Ok(())
+}
+
 /// Like [`spawn_shell`] but returns the shell process's PID (the launched command runs as a
 /// descendant). Used for the `command` game kind, where the user's command may be a script /
 /// pipeline that needs a shell. The game's window is found via the descendant-PID walk.

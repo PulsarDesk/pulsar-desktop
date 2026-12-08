@@ -1,6 +1,17 @@
 // Shared types for the SvelteKit ↔ Rust core (pulsar-core) bridge. Pure type
 // definitions, re-exported by `api.ts` so importers are unaffected.
 
+/** A game a launcher installed (`scan_libraries`); `key` = `steam:570`, `xbox:<family>`, `gog:…`. */
+export interface FoundGame {
+	key: string;
+	store: 'steam' | 'epic' | 'gog' | 'xbox' | 'ubisoft' | 'ea' | 'battlenet' | 'riot' | 'lutris';
+	title: string;
+	type: 'program';
+	path: string;
+	args: string;
+	image: string;
+}
+
 export interface ScannedApp {
 	name: string;
 	path: string;

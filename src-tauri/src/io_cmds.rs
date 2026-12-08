@@ -176,7 +176,7 @@ pub(crate) fn set_client_mic(app: &tauri::AppHandle, state: &AppState, id: u64, 
 		}
 		// The capture thread picks the device (session menu → Microphone device), falls back to
 		// the system default and retries on its own (`mic_capture`).
-		let mic = crate::mic_capture::start(tx, ffmpeg_bin(app))
+		let mic = crate::mic_capture::start(tx, ffmpeg_bin(app), Some(id))
 			.map_err(|_| crate::i18n::t("err.micRecorder").to_string())?;
 		*slot = Some(mic);
 	} else {
@@ -469,11 +469,27 @@ pub(crate) async fn set_kbm_lock(
 	Ok(())
 }
 
+/// SPLIT SET-UP device test: while on, every keyboard / mouse that sends input is reported as
+/// `input-activity` `{ key, kind }` (keys as `list_input_devices`). Re-call `true` every few
+/// seconds while the test is shown; it goes off by itself 20 s after the last call.
+#[tauri::command]
+pub(crate) fn input_identify(app: tauri::AppHandle, on: bool) {
+	crate::kbdhook::input_identify(&app, on);
+}
+
 /// SPLIT MODE: the keyboards/mice the local capture is holding, by stable key, for the per-pane
-/// assignment UI (each is lockable via `set_kbm_lock`). Linux-only content; empty elsewhere.
+/// assignment UI (each is lockable via `set_kbm_lock`). All three OSes (macOS: empty until Input
+/// Monitoring is granted) — see `kbdhook::captured_input_devices`.
 #[tauri::command]
 pub(crate) async fn list_input_devices() -> Result<Vec<String>, String> {
 	Ok(crate::kbdhook::captured_input_devices())
+}
+
+/// SPLIT MODE: each captured keyboard / mouse's kind, by its `list_input_devices` key
+/// ("keyboard" / "mouse").
+#[tauri::command]
+pub(crate) async fn input_device_kinds() -> std::collections::BTreeMap<String, String> {
+	crate::kbdhook::captured_input_kinds().into_iter().map(|(k, v)| (k, v.to_string())).collect()
 }
 
 /// SPLIT MODE: the frontend reports the number of panes currently shown (1..=4) here. Stored into

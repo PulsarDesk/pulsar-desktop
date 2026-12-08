@@ -22,6 +22,7 @@ mod device_creds;
 mod avatar;
 mod caps;
 mod caps_guard;
+mod bt_pair;
 #[cfg(windows)]
 mod firewall;
 mod firewall_mac;
@@ -69,7 +70,18 @@ mod mic_capture;
 mod pcm_out;
 mod master_volume;
 mod wake_store;
+mod wol;
+mod device_test;
+mod library_scan;
+mod pad_model;
 mod ringtone;
+mod sys_battery;
+mod relay_stats;
+mod net_detail;
+mod qs_system;
+mod sys_power;
+mod pad_power;
+mod ui_sound;
 mod call;
 // Audio → App sounds, client side: the host's app list to the renderer, its mutes back.
 mod audio_apps;
@@ -90,6 +102,8 @@ mod mobile_link;
 mod pinch;
 mod pip;
 mod play;
+// Client-side instant replay (last 30 s) + screenshots of a streamed session.
+mod replay;
 mod pad_notice;
 mod input_notice;
 mod play_notice;
@@ -100,6 +114,7 @@ mod timer_res;
 // Display / system kept awake while a session streams (host) or is in use (client).
 mod keep_awake;
 mod process;
+mod qs_display;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod render;
 #[cfg(any(unix, target_os = "windows"))]
@@ -156,7 +171,7 @@ use io_cmds::{
 	input_pinch, input_pointer, input_scroll, input_touch, kbd_capture_start, kbd_capture_stop, kbd_engage,
 	kbd_os_capture, kbd_request_permission, kbd_web_key, list_input_devices, mic_start,
 	mic_stop, native_view_rect, read_clipboard_text, send_chat, send_clipboard, send_file,
-	send_file_path, set_active_session, set_controller_lock, set_kbm_lock, set_pane_count,
+	send_file_path, set_active_session, set_controller_lock, set_kbm_lock, input_identify, set_pane_count,
 	set_window_fullscreen, write_clipboard_text,
 };
 use play::{start_remote_play, stop_stream};
@@ -839,6 +854,33 @@ pub fn run() {
 			set_ds5_headset_volume,
 			set_disabled_controllers,
 			test_controller_rumble,
+			commands::nav_rumble,
+			commands::time_format,
+			commands::launch_local_game,
+			library_scan::scan_libraries,
+			device_test::test_speaker,
+			device_test::mic_meter,
+			replay::replay_set,
+			replay::replay_status,
+			replay::replay_save,
+			replay::screenshot_save,
+			qs_system::qs_wifi_list,
+			qs_system::qs_wifi_connect,
+			qs_system::qs_wifi_disconnect,
+			qs_system::qs_power_state,
+			qs_system::qs_set_power,
+			qs_display::qs_display_state,
+			qs_display::qs_set_brightness,
+			qs_display::qs_set_mode,
+			qs_display::qs_set_hdr,
+			qs_display::qs_set_scale,
+			qs_display::qs_set_vrr,
+			bt_pair::bt_status,
+			bt_pair::bt_scan,
+			bt_pair::bt_pair,
+			bt_pair::bt_forget,
+			bt_pair::bt_power,
+			bt_pair::bt_open_settings,
 			force_ac,
 			default_ui_hwaccel,
 			webview_sw_painted,
@@ -918,6 +960,13 @@ pub fn run() {
 			set_ds4_headset,
 			crate::session_cmds::set_echo_cancel,
 			crate::session_cmds::set_audio_devices,
+			crate::session_cmds::list_speakers,
+			crate::session_cmds::list_mics,
+			crate::session_cmds::set_play_mic,
+			crate::session_cmds::play_mics,
+			crate::session_cmds::default_speaker,
+			crate::session_cmds::set_play_speaker,
+			crate::session_cmds::play_speakers,
 			set_host_cursor,
 			reverse_play,
 			set_window_fullscreen,
@@ -983,6 +1032,14 @@ pub fn run() {
 			call::set_ringtone,
 			call::ringtone_preview,
 			call::pick_ringtone,
+			ui_sound::ui_sound,
+			sys_battery::system_battery,
+			mobile_link::network_link,
+			relay_stats::relay_link,
+			net_detail::network_detail,
+			net_detail::gateway_ping,
+			sys_power::system_power,
+			pad_power::controller_power_off,
 			set_view_only,
 			input_pointer,
 			input_button,
@@ -999,11 +1056,15 @@ pub fn run() {
 			set_pane_count,
 			set_controller_lock,
 			set_kbm_lock,
+			input_identify,
 			list_input_devices,
+			io_cmds::input_device_kinds,
 			send_clipboard,
 			clipboard_sync::set_clipboard_sync,
 			master_volume::set_master_volume,
 			wake_store::set_wake_hosts,
+			wake_store::wake_host,
+			wake_store::wakeable_hosts,
 			twofa::totp_begin,
 			twofa::totp_verify,
 			pairing::list_paired_devices,

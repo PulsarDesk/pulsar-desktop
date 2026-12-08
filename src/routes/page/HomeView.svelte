@@ -8,6 +8,7 @@
 	import Games from '#lib/screens/Games.svelte';
 	import Sidebar from './Sidebar.svelte';
 	import GamingShell from './GamingShell.svelte';
+	import CouchShell from './CouchShell.svelte';
 	import type { Game } from '#lib/games.svelte.js';
 	import type { Target } from './sessions.svelte';
 
@@ -53,6 +54,15 @@
 		splitMode?: 'off' | 'h2' | 'v2' | 'grid4';
 		/** Open the split-layout chooser (gaming mode dock button). */
 		onSplit?: () => void;
+		/** Couch interface: leave gaming mode + whether that is locked (a session runs). */
+		onToggleMode?: () => void;
+		modeLocked?: boolean;
+		/** Couch interface: open session tabs (its top bar / quick menu resume them). */
+		running?: { tabId: number; name: string }[];
+		/** Split set-up's "Choose host" for that screen (couch only); see CouchShell. */
+		pickFor?: number | null;
+		onPickCancel?: () => void;
+		onResume?: (tabId: number) => void;
 	};
 	let {
 		nav,
@@ -83,11 +93,38 @@
 		onClearConnectErr,
 		onAuthDone = () => {},
 		splitMode = 'off',
-		onSplit
+		onSplit,
+		onToggleMode,
+		modeLocked = false,
+		running = [],
+		onResume,
+		pickFor = null,
+		onPickCancel
 	}: Props = $props();
 </script>
 
-{#if mode === 'game'}
+{#if mode === 'game' && ui.couchUi}
+	<!-- Gaming mode, couch interface (the default): the TV launcher. -->
+	<CouchShell
+		{active}
+		{online}
+		{connecting}
+		{connError}
+		{onGoOnline}
+		{onConnect}
+		{onAuthDone}
+		{splitMode}
+		{onSplit}
+		{fullscreen}
+		{onToggleFullscreen}
+		{onToggleMode}
+		{modeLocked}
+		{running}
+		{onResume}
+		{pickFor}
+		{onPickCancel}
+	/>
+{:else if mode === 'game'}
 	<!-- Gaming mode: a controller-first pure-client shell (bottom dock, centered ID +
 	     numpad, game recents). No host UI — devices/connections are hidden because this
 	     device refuses inbound while gaming. -->

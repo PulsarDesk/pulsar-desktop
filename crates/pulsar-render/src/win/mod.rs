@@ -477,6 +477,9 @@ fn stdin_control() {
 			if !on {
 				pointer::release();
 			}
+		} else if let Some(rest) = l.strip_prefix("kbroute ") {
+			// Split screen per-device keyboard routing (see KB_ROUTE).
+			KB_ROUTE.store(rest.trim() == "1", Ordering::Relaxed);
 		} else if let Some(rest) = l.strip_prefix("pentouch ") {
 			// Which of pen / touch the host injects (app side: FEAT_PEN / FEAT_TOUCH).
 			pointer::configure(rest);
@@ -844,6 +847,18 @@ fn paint_side_cursor(ctx: &egui::Context, draw: Option<(egui::Pos2, egui::Textur
 // Gate: `SHORTCUT_CAPTURE` (engaged + focused, set by the event loop); otherwise every key
 // passes straight through. The callback only queues; a writer thread prints `hkey` lines.
 static SHORTCUT_CAPTURE: AtomicBool = AtomicBool::new(false);
+/// `kbroute 1` (the app, Windows LL-hook capture): split screen with a keyboard locked to a
+/// pane. The app tells keyboards apart through Raw Input, which never sees a key a hook
+/// swallowed — so the hook lets ordinary keys through (the window drops them while engaged,
+/// see the key handler) and swallows only the keys the OS acts on before any window
+/// (`os_handled_key`).
+static KB_ROUTE: AtomicBool = AtomicBool::new(false);
+
+/// Win, Alt+Tab / Esc / F4 / Space, Ctrl+Esc: handled by the OS before any window gets them.
+/// Same rule as the app's `kbdhook::devkeys::routed_system_key` (VKs here, evdev there).
+fn os_handled_key(vk: u32, alt: bool, ctrl: bool) -> bool {
+	matches!(vk, 0x5B | 0x5C) || (alt && matches!(vk, 0x09 | 0x1B | 0x73 | 0x20)) || (ctrl && vk == 0x1B)
+}
 /// `--hold-reveal`: stay hidden past the first frame until the app's `reveal` line (it waits
 /// for the adaptive bitrate to settle, behind its "preparing" screen). `REVEAL` = that line.
 static HOLD_REVEAL: AtomicBool = AtomicBool::new(false);
@@ -869,6 +884,12 @@ unsafe extern "system" fn shortcut_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
 		let local_key = (0xA6..=0xB7).contains(&kb.vkCode);
 		if kb.flags.0 & LLKHF_INJECTED.0 != 0 && matches!(kb.vkCode, 0x11 | 0xA2 | 0xA3) {
 			SKIP_CTRL_MSGS.fetch_add(1, Ordering::Relaxed);
+		}
+		// Per-device routing: an ordinary key goes on to Raw Input (and this window).
+		// LLKHF_ALTDOWN = 0x20.
+		let ctrl = windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x11) as u16 & 0x8000 != 0;
+		if KB_ROUTE.load(Ordering::Relaxed) && !os_handled_key(kb.vkCode, kb.flags.0 & 0x20 != 0, ctrl) {
+			return CallNextHookEx(None, code, wp, lp);
 		}
 		if kb.flags.0 & LLKHF_INJECTED.0 == 0 && !local_key {
 			let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);

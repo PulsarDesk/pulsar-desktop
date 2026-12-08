@@ -157,12 +157,17 @@ struct Route {
 	max_target_ms: f32,
 }
 
-/// Where the local output should play: a DS4's headset jack, else the menu's pick when it is
+/// Where play `id`'s local output should play: the split pane's own output when it has one
+/// (and it is connected), else a DS4's headset jack, else the menu's pick when it is
 /// connected, else the system default (`None`). Also returns the playback devices present
 /// (`None` = SDL can't list them: no device checks then).
-fn want_output() -> (Option<u32>, Option<Vec<devs::Dev>>) {
+fn want_output(id: u64) -> (Option<u32>, Option<Vec<devs::Dev>>) {
 	let list = devs::devices(Kind::Speaker);
-	let w = crate::ds4_headset::target()
+	let own = devs::play_speaker(id)
+		.filter(|n| n != devs::MUTED)
+		.and_then(|n| list.as_deref().and_then(|l| devs::resolve(&n, l)));
+	let w = own
+		.or_else(crate::ds4_headset::target)
 		.or_else(|| list.as_deref().and_then(|l| devs::resolve(&devs::pref(Kind::Speaker), l)));
 	(w, list)
 }
@@ -213,7 +218,7 @@ impl Route {
 		if !self.retry.due(now) {
 			return;
 		}
-		let (want, _) = want_output();
+		let (want, _) = want_output(self.play_id);
 		let quiet = self.stalls > 1;
 		let mut opened = want.and_then(|id| SdlOut::open(id, quiet, self.max_target_ms).map(|s| (s, Opened::Device(id))));
 		if opened.is_none() {
@@ -249,7 +254,7 @@ impl Route {
 		}
 		self.next_check = now + devs::CHECK_EVERY;
 		let Some(s) = out.as_ref() else { return };
-		let (want, list) = want_output();
+		let (want, list) = want_output(self.play_id);
 		let moved = list.as_deref().is_some_and(|l| devs::needs_reopen(self.on, want, l));
 		let stalled = s.stalled(now);
 		if !moved && !stalled {
@@ -273,6 +278,15 @@ impl Route {
 	/// Deliver one decoded packet. Opens the SDL device only for local playback.
 	fn emit(&mut self, out: &mut Option<SdlOut>, pcm: &mut [f32]) {
 		if pcm.is_empty() {
+			return;
+		}
+		// Split screen: this pane's sound is off — close the output (the next packet after it
+		// is turned back on reopens it, fading in).
+		if devs::play_speaker(self.play_id).as_deref() == Some(devs::MUTED) {
+			if out.take().is_some() {
+				tracing::info!(play = self.play_id, "audio: pane sound off");
+			}
+			self.fade_in = true;
 			return;
 		}
 		match crate::ds5::headset::tap(self.play_id) {

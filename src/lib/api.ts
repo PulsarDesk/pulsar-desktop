@@ -9,6 +9,7 @@
 
 export type {
 	ScannedApp,
+	FoundGame,
 	GameInfo,
 	LanDevice,
 	PlayInfo,
@@ -26,9 +27,10 @@ export type {
 
 export { isTauri } from './api.invoke';
 
-export type { NavInput, GameArt } from './api.events';
+export type { NavInput, GameArt, InputActivity } from './api.events';
 
 export { api } from './api.commands';
+export type { QsMode, QsDisplay, QsWifiNet, QsWifiList, QsPower, BtStatus, BtDevice } from './api.commands';
 
 export {
 	onLocalCaps,
@@ -79,6 +81,9 @@ export {
 	onConnPhase,
 	onConnProbe,
 	onPlayRtt,
+	onMicLevel,
+	onLibraryScan,
+	type LibraryScanProgress,
 	onPlayNotice,
 	onPlayStats,
 	onPlayVStats,
@@ -97,6 +102,7 @@ export {
 	onPlayError,
 	onTabMergeInto,
 	onInputWindow,
+	onInputActivity,
 	onPadJoined,
 	onGameArt,
 	onGameHostIdentity,

@@ -37,6 +37,39 @@ const DEFAULT_CONFIG: Config = {
 
 let mockConfig: Config = { ...DEFAULT_CONFIG };
 
+/** Browser mock keyboards / mice (`list_input_devices` / `input_device_kinds`). Empty like a
+ * machine without per-device input — the device test then reports nothing. */
+const MOCK_KBM: { key: string; kind: 'keyboard' | 'mouse' }[] = [];
+/** `onInputActivity` subscribers in the browser mock. */
+export const mockInputActivity = new Set<(a: { key: string; kind: 'keyboard' | 'mouse' }) => void>();
+let mockIdentifyOff: (() => void) | null = null;
+/** Mock `input_identify`: while on, a keydown is the first mock keyboard, a mousemove the first
+ * mock mouse (throttled ~8/s per device, off by itself 20 s after the last `true`). */
+function mockIdentify(on: boolean) {
+	mockIdentifyOff?.();
+	mockIdentifyOff = null;
+	if (!on || typeof window === 'undefined') return;
+	const last = new Map<string, number>();
+	const emit = (kind: 'keyboard' | 'mouse') => {
+		const dev = MOCK_KBM.find((d) => d.kind === kind);
+		if (!dev) return;
+		const now = Date.now();
+		if (now - (last.get(dev.key) ?? 0) < 125) return;
+		last.set(dev.key, now);
+		mockInputActivity.forEach((cb) => cb({ key: dev.key, kind }));
+	};
+	const onKey = () => emit('keyboard');
+	const onMove = () => emit('mouse');
+	window.addEventListener('keydown', onKey);
+	window.addEventListener('mousemove', onMove);
+	const ttl = setTimeout(() => mockIdentify(false), 20_000);
+	mockIdentifyOff = () => {
+		clearTimeout(ttl);
+		window.removeEventListener('keydown', onKey);
+		window.removeEventListener('mousemove', onMove);
+	};
+}
+
 // Browser-mock credential + pairing stores (the real ones live in Rust files).
 const mockCreds = new Map<string, { pw: string; paired: boolean }>();
 /** Browser mock of the machine-wide "Shared Pulsar for all users" setting. */
@@ -82,9 +115,17 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 		case 'controllers':
 			return Promise.resolve([] as unknown as T);
 		case 'list_input_devices':
-			return Promise.resolve([] as unknown as T);
+			return Promise.resolve(MOCK_KBM.map((d) => d.key) as unknown as T);
+		case 'input_identify':
+			mockIdentify(Boolean(args?.on));
+			return Promise.resolve(undefined as unknown as T);
 		case 'set_kbm_lock':
 			return Promise.resolve(undefined as unknown as T);
+		case 'scan_libraries':
+			return Promise.resolve([
+				{ key: 'steam:1245620', store: 'steam', title: 'ELDEN RING', type: 'program', path: 'explorer.exe', args: 'steam://rungameid/1245620', image: '' },
+				{ key: 'epic:Min', store: 'epic', title: 'Hades', type: 'program', path: 'explorer.exe', args: 'com.epicgames.launcher://apps/Min?action=launch', image: '' }
+			] as unknown as T);
 		case 'local_ip':
 			return Promise.resolve('192.168.1.42' as unknown as T);
 		case 'node_port':
@@ -97,6 +138,23 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 			return Promise.resolve('Deniz Yılmaz' as unknown as T);
 		case 'controller_locks':
 			return Promise.resolve({} as unknown as T);
+		case 'list_speakers':
+			return Promise.resolve(['Speakers (Realtek)', 'Headphones (Arctis 7)'] as unknown as T);
+		case 'list_mics':
+			return Promise.resolve(['Microphone (Realtek)', 'Headset Microphone (Arctis 7)'] as unknown as T);
+		case 'input_device_kinds':
+			return Promise.resolve(Object.fromEntries(MOCK_KBM.map((d) => [d.key, d.kind])) as unknown as T);
+		case 'play_mics':
+			return Promise.resolve({} as unknown as T);
+		case 'set_play_mic':
+		case 'launch_local_game':
+		case 'test_speaker':
+		case 'mic_meter':
+			return Promise.resolve(undefined as unknown as T);
+		case 'play_speakers':
+			return Promise.resolve({} as unknown as T);
+		case 'set_play_speaker':
+			return Promise.resolve(undefined as unknown as T);
 		case 'device_host_name':
 			return Promise.resolve('DESKTOP-MOCK' as unknown as T);
 		case 'steam_path':
@@ -358,8 +416,108 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 		case 'call_action':
 		case 'set_ringtone':
 		case 'ringtone_preview':
+		case 'ui_sound':
+		case 'system_power':
+		case 'controller_power_off':
 		case 'set_language':
 			return Promise.resolve(undefined as unknown as T);
+		case 'relay_link': {
+			// Browser preview: a healthy relay ~28 ms with some jitter, a session's worth of data.
+			const rtt = Array.from({ length: 40 }, (_, i) => 24 + 6 * Math.sin(i / 3) + (i % 7 === 0 ? 18 : 0));
+			return Promise.resolve({ online: true, rtt_ms: rtt, sent: 42, acked: 41, last_ack_ms: 800, rx: 1_845_000_000 + Math.round(performance.now() * 900), tx: 96_400_000 + Math.round(performance.now() * 40), relay_rx: 212_000_000, relay_tx: 18_300_000 } as unknown as T);
+		}
+		case 'default_speaker':
+			return Promise.resolve('Speakers (Realtek)' as unknown as T);
+		case 'network_detail':
+			return Promise.resolve({
+				kind: 'wifi',
+				adapter: 'Qualcomm FastConnect C7700 Wi-Fi 7 Network Adapter',
+				usb: false,
+				link_mbps: 2401,
+				gateway: '192.168.68.1',
+				wifi: { ssid: 'Home Wi-Fi', gen: 6, band: '6', channel: 69, signal: 92, rx_mbps: 2401, tx_mbps: 2401 }
+			} as unknown as T);
+		case 'qs_display_state':
+			return Promise.resolve({
+				brightness: 70,
+				name: 'Built-in display',
+				hdr: false,
+				scale: 150,
+				scales: [100, 125, 150, 175, 200],
+				vrr: true,
+				current: { width: 2880, height: 1800, hz: 120 },
+				modes: [
+					{ width: 1920, height: 1200, hz: 60 },
+					{ width: 1920, height: 1200, hz: 120 },
+					{ width: 2560, height: 1600, hz: 60 },
+					{ width: 2560, height: 1600, hz: 120 },
+					{ width: 2880, height: 1800, hz: 60 },
+					{ width: 2880, height: 1800, hz: 120 }
+				]
+			} as unknown as T);
+		case 'qs_wifi_list':
+			return Promise.resolve({
+				available: true,
+				networks: [
+					{ ssid: 'Home Wi-Fi', signal: 92, secure: true, saved: true, connected: true, band: '6' },
+					{ ssid: 'Home Wi-Fi 2.4', signal: 71, secure: true, saved: true, connected: false, band: '2.4' },
+					{ ssid: 'Neighbour', signal: 38, secure: true, saved: false, connected: false, band: '5' },
+					{ ssid: 'Cafe', signal: 22, secure: false, saved: false, connected: false, band: '2.4' }
+				]
+			} as unknown as T);
+		case 'qs_power_state':
+			return Promise.resolve({
+				active: 'balanced',
+				profiles: [
+					{ id: 'saver', kind: 'saver', name: 'Best power efficiency' },
+					{ id: 'balanced', kind: 'balanced', name: 'Balanced' },
+					{ id: 'performance', kind: 'performance', name: 'Best performance' }
+				]
+			} as unknown as T);
+		case 'bt_status':
+			return Promise.resolve({ available: true, powered: true, supported: true } as unknown as T);
+		case 'bt_scan':
+			return new Promise((r) =>
+				setTimeout(
+					() =>
+						r([
+							{ id: 'a', name: 'DualSense Wireless Controller', kind: 'pad', paired: true, connected: true, rssi: -50 },
+							{ id: 'b', name: 'Xbox Wireless Controller', kind: 'pad', paired: false, connected: false, rssi: -61 },
+							{ id: 'c', name: 'Arctis 7+', kind: 'audio', paired: false, connected: false, rssi: -70 }
+						] as unknown as T),
+					1500
+				)
+			);
+		case 'qs_set_brightness':
+		case 'qs_set_mode':
+		case 'qs_set_hdr':
+		case 'qs_set_scale':
+		case 'qs_set_vrr':
+		case 'qs_wifi_connect':
+		case 'qs_wifi_disconnect':
+		case 'qs_set_power':
+		case 'bt_pair':
+		case 'bt_forget':
+		case 'bt_power':
+		case 'bt_open_settings':
+		case 'replay_set':
+			return Promise.resolve(undefined as unknown as T);
+		case 'replay_save':
+		case 'screenshot_save':
+			return Promise.resolve('C:/Users/me/Videos/Pulsar/clip.mp4' as unknown as T);
+		case 'wakeable_hosts':
+			return Promise.resolve([] as unknown as T);
+		case 'wake_host':
+			return Promise.resolve(true as unknown as T);
+		case 'time_format':
+			return Promise.resolve({ locale: null, h24: null } as unknown as T);
+		case 'gateway_ping':
+			return Promise.resolve((4 + Math.random() * 5 + (Math.random() < 0.08 ? 14 : 0)) as unknown as T);
+		case 'network_link':
+			return Promise.resolve('wifi' as unknown as T);
+		case 'system_battery':
+			// Browser preview: a laptop at 76 % on battery (shows the couch top-bar meter).
+			return Promise.resolve({ percent: 76, charging: false } as unknown as T);
 		case 'kbd_os_capture':
 			// Browser preview: no OS-level capture, the canvas path drives control.
 			return Promise.resolve(false as unknown as T);

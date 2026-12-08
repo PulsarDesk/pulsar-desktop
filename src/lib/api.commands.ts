@@ -2,8 +2,45 @@
 // core. Re-exported by `api.ts`.
 
 import type { AutoConnectTarget, CliConnect, CallSide, CallState, Config, ConnInfo, ControllerInfo, PulsarToast } from './types';
+
+/** `network_detail` (see `src-tauri/src/net_detail.rs`). */
+export type QsMode = { width: number; height: number; hz: number };
+export type QsDisplay = {
+	brightness: number | null;
+	modes: QsMode[];
+	current: QsMode | null;
+	hdr: boolean | null;
+	name: string;
+	/** Display scaling % (null = not adjustable here) and the offered steps. */
+	scale?: number | null;
+	scales?: number[];
+	/** Variable refresh rate; null = the display can't / no switch on this OS. */
+	vrr?: boolean | null;
+};
+export type QsWifiNet = { ssid: string; signal: number; secure: boolean; saved: boolean; connected: boolean; band: string | null };
+export type QsWifiList = { available: boolean; networks: QsWifiNet[] };
+export type QsPower = { profiles: { id: string; kind: string; name: string }[]; active: string | null };
+export type BtStatus = { available: boolean; powered: boolean; supported: boolean };
+export type BtDevice = { id: string; name: string; kind: string; paired: boolean; connected: boolean; rssi: number | null };
+
+export type NetDetail = {
+	kind: 'wired' | 'wifi' | 'mobile' | 'unknown';
+	adapter: string;
+	usb: boolean;
+	link_mbps: number | null;
+	gateway: string | null;
+	wifi: {
+		ssid: string | null;
+		gen: number | null;
+		band: string | null;
+		channel: number | null;
+		signal: number | null;
+		rx_mbps: number | null;
+		tx_mbps: number | null;
+	} | null;
+};
 import type { FsEntry, LocalCaps } from './api.types';
-import type { GameInfo, LanDevice, PenSample, PlayInfo, RemoteSources, ScannedApp, TouchSample, WindowInfo } from './api.types';
+import type { FoundGame, GameInfo, LanDevice, PenSample, PlayInfo, RemoteSources, ScannedApp, TouchSample, WindowInfo } from './api.types';
 import { invoke } from './api.invoke';
 import { withLanNames } from './lanName';
 import type { ClientAwake, Ds5Settings } from './settings.svelte';
@@ -44,6 +81,8 @@ export const api = {
 	 * without a name gets a localized generic label (never a blank row or saved name). */
 	lanDevices: () => invoke<LanDevice[]>('lan_devices').then(withLanNames),
 	controllers: () => invoke<ControllerInfo[]>('controllers'),
+	/** Turn off a wireless pad (`uuid`), or every one (no uuid). Resolves to how many. */
+	controllerPowerOff: (uuid?: string) => invoke<number>('controller_power_off', { uuid: uuid ?? null }),
 	/** Persist the controller slot permutation. order[n] = gilrs uuid hex of the pad
 	 * assigned to player-slot n. Written by the controller reorder UI; the play reader
 	 * reads it each tick so changes apply live without reconnect. */
@@ -76,6 +115,10 @@ export const api = {
 	 * user can FEEL the vibration setting. No-op if the level is 'off' or the pad is gone. */
 	testControllerRumble: (uuid: string) =>
 		invoke<void>('test_controller_rumble', { uuid }),
+	/** Split set-up "Test": a short chime on one output device (by its SDL name). */
+	testSpeaker: (name: string) => invoke<void>('test_speaker', { name }),
+	/** Split set-up "Test": start / stop one microphone's level meter (event `mic-level`). */
+	micMeter: (name: string, on: boolean) => invoke<void>('mic_meter', { name, on }),
 	/** Whether GPU compositing is forced on (opi5). The shell runs the present-keepalive only
 	 * when true. */
 	forceAc: () => invoke<boolean>('force_ac'),
@@ -211,6 +254,57 @@ export const api = {
 		invoke<void>('ringtone_preview', { tone, path, stop }),
 	/** Settings: pick a custom ringtone file (null = cancelled). */
 	pickRingtone: () => invoke<string | null>('pick_ringtone'),
+	/** Couch interface: play a navigation sound (native, so pad presses need no webview gesture). */
+	uiSound: (cue: 'move' | 'select' | 'back' | 'page' | 'startup', volume?: number) =>
+		invoke<void>('ui_sound', { cue, volume: volume == null ? null : Math.round(volume) }),
+	/** Couch: a short vibration on the pad last used (`strength` 1-3; `long` = select/back). */
+	navRumble: (strength: number, long: boolean) => invoke<void>('nav_rumble', { strength, long }),
+	/** Wake a sleeping host (Wake-on-LAN for a PC, Remote Play wake for a PS5) that sent its wake
+	 *  details before; false = it never did. */
+	wakeHost: (peer: string) => invoke<boolean>('wake_host', { peer }),
+	/** The hosts `wakeHost` can wake (as the connect target was typed). */
+	wakeableHosts: () => invoke<string[]>('wakeable_hosts'),
+	// ---- couch quick settings (this machine) -------------------------------------------------
+	qsDisplayState: () => invoke<QsDisplay>('qs_display_state'),
+	qsSetBrightness: (pct: number) => invoke<void>('qs_set_brightness', { pct }),
+	qsSetMode: (width: number, height: number, hz: number) => invoke<void>('qs_set_mode', { width, height, hz }),
+	qsSetHdr: (on: boolean) => invoke<void>('qs_set_hdr', { on }),
+	qsSetScale: (pct: number) => invoke<void>('qs_set_scale', { pct }),
+	qsSetVrr: (on: boolean) => invoke<void>('qs_set_vrr', { on }),
+	qsWifiList: () => invoke<QsWifiList>('qs_wifi_list'),
+	qsWifiConnect: (ssid: string, password: string | null) => invoke<void>('qs_wifi_connect', { ssid, password }),
+	qsWifiDisconnect: () => invoke<void>('qs_wifi_disconnect'),
+	qsPowerState: () => invoke<QsPower>('qs_power_state'),
+	qsSetPower: (id: string) => invoke<void>('qs_set_power', { id }),
+	// ---- Bluetooth pairing (couch) --------------------------------------------------------------
+	btStatus: () => invoke<BtStatus>('bt_status'),
+	btScan: (secs: number) => invoke<BtDevice[]>('bt_scan', { secs }),
+	btPair: (id: string) => invoke<void>('bt_pair', { id }),
+	btForget: (id: string) => invoke<void>('bt_forget', { id }),
+	btPower: (on: boolean) => invoke<void>('bt_power', { on }),
+	btOpenSettings: () => invoke<void>('bt_open_settings'),
+	// ---- instant replay / screenshot (this client) --------------------------------------------
+	replaySet: (enabled: boolean) => invoke<void>('replay_set', { enabled }),
+	replaySave: () => invoke<string>('replay_save'),
+	screenshotSave: () => invoke<string>('screenshot_save'),
+	/** The OS's regional time format (region locale + 24-hour choice) for the couch clock. */
+	timeFormat: () => invoke<{ locale: string | null; h24: boolean | null }>('time_format'),
+	/** This device's own battery (laptop / handheld); null without one. */
+	/** How this computer is online (default route): the couch's network indicator. */
+	/** The relay link (heartbeat round trips) + data used; `probe` measures once more now. */
+	relayLink: (probe: boolean) =>
+		invoke<{ online: boolean; rtt_ms: number[]; sent: number; acked: number; last_ack_ms: number | null; rx: number; tx: number; relay_rx: number; relay_tx: number }>(
+			'relay_link',
+			{ probe }
+		),
+	networkLink: () => invoke<'wired' | 'wifi' | 'mobile' | 'unknown'>('network_link'),
+	/** The default route's adapter, link speed, Wi-Fi details and gateway (couch network panel). */
+	networkDetail: () => invoke<NetDetail | null>('network_detail'),
+	/** One echo to the router, ms (`null` = no answer in 1 s). */
+	gatewayPing: () => invoke<number | null>('gateway_ping'),
+	systemBattery: () => invoke<{ percent: number; charging: boolean } | null>('system_battery'),
+	/** Couch quick menu: sleep / restart / shut down THIS machine. */
+	systemPower: (action: 'sleep' | 'restart' | 'shutdown') => invoke<void>('system_power', { action }),
 	/** Host: revoke/restore a connected SESSION's CONTROL ("Sadece izleme") — its
 	 * input is dropped while set; the stream keeps running. Keyed by session id. */
 	setViewOnly: (sid: number, on: boolean) => invoke<void>('set_view_only', { sid, on }),
@@ -228,6 +322,10 @@ export const api = {
 	/** Open (creating it) the folder the co-op component's files go into. */
 	openCoopDir: () => invoke<void>('open_coop_dir'),
 	/** Ask the host at `target` to launch one of its games. */
+	/** Couch library: start one of THIS computer's games here (no stream), by its id. */
+	launchLocalGame: (id: string) => invoke<void>('launch_local_game', { id }),
+	/** Couch library import: games installed by Steam / Epic / GOG (Heroic on Linux). */
+	scanLibraries: () => invoke<FoundGame[]>('scan_libraries'),
 	launchRemoteGame: (target: string, gameId: string) =>
 		invoke<void>('launch_remote_game', { target, gameId }),
 	/** List the host's capture-able windows (Phase 2b co-op "Pencere" picker), routed
@@ -418,6 +516,14 @@ export const api = {
 	 * ('' = system default). Process-wide; running sessions move within half a second. */
 	setAudioDevices: (mic: string, speaker: string) =>
 		invoke<void>('set_audio_devices', { mic, speaker }),
+	/** The playback devices present (names), for the split set-up's per-screen output. */
+	listSpeakers: () => invoke<string[]>('list_speakers'),
+	/** Split: play `id` plays on `device` ('' = the usual output, '-' = its sound off). */
+	/** The OS's current default output's name (what "System default" plays on). */
+	defaultSpeaker: () => invoke<string | null>('default_speaker'),
+	setPlaySpeaker: (id: number, device: string) => invoke<void>('set_play_speaker', { id, device }),
+	/** Split: every play's own output (play id → device name or '-'). */
+	playSpeakers: () => invoke<Record<string, string>>('play_speakers'),
 	/** Change the session's audio quality live (a re-stream): auto/standard/high/raw. */
 	setPlayAudioQuality: (id: number, quality: string) =>
 		invoke<void>('set_play_audio_quality', { id, quality }),
@@ -442,9 +548,21 @@ export const api = {
 	 * setControllerLock. */
 	setKbmLock: (devKey: string, playId: number, locked: boolean) =>
 		invoke<void>('set_kbm_lock', { devKey, playId, locked }),
-	/** Split: the keyboards/mice the local capture is holding (stable keys), for per-pane
-	 * assignment. Linux-only content; empty elsewhere. */
+	/** Split: the keyboards/mice that can be assigned per pane (stable keys). Empty = none
+	 * known (macOS without Input Monitoring): they follow the selected screen. */
 	listInputDevices: () => invoke<string[]>('list_input_devices'),
+	/** Each `listInputDevices` key's kind ("keyboard" / "mouse"). */
+	inputDeviceKinds: () => invoke<Record<string, string>>('input_device_kinds'),
+	/** Split set-up device test: while on, every keyboard / mouse that sends input is reported
+	 * by `onInputActivity` (its `listInputDevices` key). Re-call `true` every few seconds while
+	 * the test is shown — it turns itself off 20 s after the last call; `false` stops it. */
+	inputIdentify: (on: boolean) => invoke<void>('input_identify', { on }),
+	/** The microphones (names), for the split set-up's per-screen microphone. */
+	listMics: () => invoke<string[]>('list_mics'),
+	/** Split: play `id` records `device` ('' = the usual mic, '-' = none). */
+	setPlayMic: (id: number, device: string) => invoke<void>('set_play_mic', { id, device }),
+	/** Split: every play's own microphone (play id → device name or '-'). */
+	playMics: () => invoke<Record<string, string>>('play_mics'),
 	/** Gaming split "press to join": the panes' play ids in pane order (-1 = empty pane);
 	 * [] turns it off. Unassigned pads then drive nothing until A locks them to a pane. */
 	setSplitJoin: (playIds: number[]) => invoke<void>('set_split_join', { playIds }),

@@ -29,7 +29,7 @@ use super::WlOutput;
 
 /// One mode of a monitor, as `GetCurrentState` lists it.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct GMode {
+pub(crate) struct GMode {
 	pub id: String,
 	pub w: u32,
 	pub h: u32,
@@ -41,14 +41,14 @@ pub(super) struct GMode {
 
 /// One physical monitor (`connector` = `DP-1`, `eDP-1`, …).
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct GMonitor {
+pub(crate) struct GMonitor {
 	pub connector: String,
 	pub modes: Vec<GMode>,
 }
 
 /// One logical monitor of the layout.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct GLogical {
+pub(crate) struct GLogical {
 	pub x: i32,
 	pub y: i32,
 	pub scale: f64,
@@ -59,7 +59,7 @@ pub(super) struct GLogical {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct GState {
+pub(crate) struct GState {
 	pub serial: u32,
 	pub monitors: Vec<GMonitor>,
 	pub logical: Vec<GLogical>,
@@ -71,7 +71,7 @@ pub(super) type GApplyLogical = (i32, i32, f64, u32, bool, Vec<(String, String)>
 
 /// The monitors in the [`WlOutput`] shape the shared Wayland planner takes. "Enabled" = part of
 /// the logical layout; a mirrored logical monitor counts its monitors as disabled (refused).
-pub(super) fn outputs(st: &GState) -> Vec<WlOutput> {
+pub(crate) fn outputs(st: &GState) -> Vec<WlOutput> {
 	st.monitors
 		.iter()
 		.map(|m| {
@@ -103,7 +103,7 @@ pub(super) fn outputs(st: &GState) -> Vec<WlOutput> {
 }
 
 /// The current scale of `connector`'s logical monitor.
-pub(super) fn scale_of(st: &GState, connector: &str) -> Option<f64> {
+pub(crate) fn scale_of(st: &GState, connector: &str) -> Option<f64> {
 	st.logical.iter().find(|l| l.connectors.iter().any(|c| c == connector)).map(|l| l.scale)
 }
 
@@ -224,7 +224,7 @@ fn apply_config(conn: &zbus::blocking::Connection, serial: u32, cfg: Vec<GApplyL
 }
 
 /// Read the layout (for planning).
-pub(super) fn state() -> Result<GState, String> {
+pub(crate) fn state() -> Result<GState, String> {
 	off_thread(|| {
 		let conn = zbus::blocking::Connection::session().map_err(|e| format!("session bus: {e}"))?;
 		read_state(&conn)
@@ -233,7 +233,7 @@ pub(super) fn state() -> Result<GState, String> {
 
 /// Put `connector` into `mode_id` (at `scale`, see [`config`]) against a freshly read layout
 /// (its serial must be current, or Mutter refuses the call).
-pub(super) fn set_mode(connector: &str, mode_id: &str, scale: f64) -> Result<(), String> {
+pub(crate) fn set_mode(connector: &str, mode_id: &str, scale: f64) -> Result<(), String> {
 	let (connector, mode_id) = (connector.to_string(), mode_id.to_string());
 	off_thread(move || {
 		let conn = zbus::blocking::Connection::session().map_err(|e| format!("session bus: {e}"))?;

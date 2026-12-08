@@ -29,6 +29,8 @@
 pub mod geom;
 /// Trackpad Dock swipes (Spaces / Mission Control) → the host, swallowed while engaged.
 pub mod gesture;
+/// Per-device keyboards / mice (IOHIDManager) for the split screen's per-pane assignment.
+pub mod hid;
 pub mod keymap;
 
 mod engine;

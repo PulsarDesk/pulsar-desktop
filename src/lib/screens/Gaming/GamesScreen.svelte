@@ -41,6 +41,9 @@
 		/** Sources another pane already streams: hwnd / monitor idx → 1-based pane number. */
 		usedWindows?: Record<number, number>;
 		usedDisplays?: Record<number, number>;
+		/** Couch: the shell draws the selected tile's art full-screen (behind its tab bar and
+		 *  hints) instead of this screen's own backdrop. */
+		onBackdrop?: (img: string) => void;
 	};
 	let {
 		nav,
@@ -58,7 +61,8 @@
 		displays,
 		onPlayDisplay,
 		usedWindows = {},
-		usedDisplays = {}
+		usedDisplays = {},
+		onBackdrop
 	}: Props = $props();
 	// Header identity: name + icon of the host, like its home card. Name: the picked card, else
 	// the stored peer (game/remote recents, devices, pushed identity) — never just the bare id.
@@ -220,6 +224,8 @@
 		if (small[key] !== s) small[key] = s;
 	}
 	const isSmall = (tile: Tile) => small[tile.key] ?? tile.img.endsWith('.svg');
+	const bgImg = $derived(!loading && !err && sel?.img && small[sel.key] === false ? sel.img : '');
+	$effect(() => onBackdrop?.(bgImg));
 
 	// Once the list has loaded, select the first tile so controller nav starts ON a game — not
 	// parked on the Back button (which registers first) or the bottom dock.
@@ -253,10 +259,10 @@
 </script>
 
 <div class="gscreen" bind:this={root}>
-	{#if !loading && !err && sel?.img && small[sel.key] === false}
+	{#if bgImg && !onBackdrop}
 		<!-- Backdrop: the selected tile's art, faded into the page. No blur filter on purpose
 		     (software-painted webviews such as the Orange Pi's would repaint it expensively). -->
-		<img class="backdrop" src={sel.img} alt="" aria-hidden="true" />
+		<img class="backdrop" src={bgImg} alt="" aria-hidden="true" />
 	{/if}
 
 	<div class="ghead">

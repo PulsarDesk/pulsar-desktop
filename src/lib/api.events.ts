@@ -1,7 +1,7 @@
 // Tauri event subscriptions: side-channel messages, session activity, auth
 // prompts, and the client-side play telemetry stream. Re-exported by `api.ts`.
 
-import { isTauri } from './api.invoke';
+import { isTauri, mockInputActivity } from './api.invoke';
 import type { AuthPrompt, DataText, FileBegin, FileRecv, FsEntries, HostDisplay, LocalCaps, SessionEvent } from './api.types';
 import type { CallState, PulsarToast } from './types';
 
@@ -89,6 +89,16 @@ export const onPlayError = (cb: (e: [number, string]) => void) => listenTo<[numb
 /** A tab dragged from another window is over this window's tab area (true) / left it. */
 export const onTabDropHover = (cb: (e: [string, boolean]) => void) => listenTo<[string, boolean]>('tab-drop-hover', cb);
 export const onInputWindow = (cb: (label: string) => void) => listenTo<string>('input-window', cb);
+/** A keyboard / mouse sent input while `inputIdentify(true)` is on (split set-up device test).
+ * `key` = its `listInputDevices` key. At most ~8 per second per device. */
+export type InputActivity = { key: string; kind: 'keyboard' | 'mouse' };
+export const onInputActivity = (cb: (a: InputActivity) => void): Promise<() => void> => {
+	if (!isTauri) {
+		mockInputActivity.add(cb);
+		return Promise.resolve(() => mockInputActivity.delete(cb));
+	}
+	return listenTo<InputActivity>('input-activity', cb);
+};
 /** A controller was just connected (always-on watcher). Carries its name + battery (0..100
  * or null). The shell shows a toast when idle (not in a session). */
 export const onControllerConnected = (cb: (e: { name: string; battery: number | null }) => void) =>
@@ -266,6 +276,12 @@ export const onConnProbe = (cb: (e: { target: string; kbps: number; at_least: bo
 	listenTo<{ target: string; kbps: number; at_least: boolean }>('conn-probe', cb);
 /** Client: round-trip time (ms) for a play session, from keepalive ping/pong, and how much
  * the recent round trips vary (`jitter`, ms). */
+/** A microphone's live level while its meter runs (`api.micMeter`): 0..1, -1 = it failed to open. */
+/** Library import progress (`scan_libraries`): phase 'steam' | 'epic' | 'gog' | 'xbox' | 'other' | 'done'. */
+export type LibraryScanProgress = { phase: string; done: number; total: number };
+export const onLibraryScan = (cb: (e: LibraryScanProgress) => void) => listenTo<LibraryScanProgress>('library-scan', cb);
+export const onMicLevel = (cb: (e: { name: string; level: number }) => void) =>
+	listenTo<{ name: string; level: number }>('mic-level', cb);
 export const onPlayRtt = (cb: (e: { id: number; rtt: number; jitter?: number }) => void) =>
 	listenTo<{ id: number; rtt: number; jitter?: number }>('play-rtt', cb);
 /** Client: a short stream notice for a session WITHOUT the native renderer (which shows it as

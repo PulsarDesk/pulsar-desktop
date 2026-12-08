@@ -33,3 +33,19 @@ describe('saved stream picks', () => {
 		expect(savedStreamPicks().autoAdjust).toBe(false);
 	});
 });
+
+describe('per-game stream picks', () => {
+	it('a game’s own picks win field by field; Default falls back to the global pick', async () => {
+		const { ui } = await import('#lib/settings.svelte.js');
+		const { gameStreamKey } = await import('./streamPicks.js');
+		ui.streamRes = '1080p';
+		ui.streamFps = 60;
+		ui.bitrate = 20;
+		const key = gameStreamKey('123 456 789', 'steam:570');
+		expect(key).toBe('123456789:steam:570');
+		ui.gameStream = { [key]: { res: '4K', fps: 0, bitrate: 80 } };
+		expect(savedStreamPicks(key)).toMatchObject({ width: 3840, height: 2160, fps: 60, bitrateKbps: 80000 });
+		expect(savedStreamPicks()).toMatchObject({ width: 1920, height: 1080, fps: 60, bitrateKbps: 20000 });
+		ui.gameStream = {};
+	});
+});

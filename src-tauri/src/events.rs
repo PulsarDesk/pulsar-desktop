@@ -46,6 +46,8 @@ pub(crate) struct ControllerInfo {
 	pub(crate) connected: bool,
 	/// Battery charge 0..100, or `None` for a wired pad / unknown.
 	pub(crate) battery: Option<u8>,
+	/// Wireless and can be turned off from here (`pad_power::controller_power_off`).
+	pub(crate) can_power_off: bool,
 }
 
 /// An event about a client session, emitted to the host UI as `session`.

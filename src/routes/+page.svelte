@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { installClickCues } from '#lib/screens/Couch/feedback.js';
+	import { onMount, untrack } from 'svelte';
 	import PulsarMark from '#lib/PulsarMark.svelte';
 	import { silentUpdateCheck, checkForUpdateUi, startPeriodicUpdateCheck } from '#lib/updater.js';
 	import { update as updateStore } from '#lib/update.svelte.js';
@@ -34,6 +35,7 @@
 	} from '#lib/relayAuth.svelte.js';
 	import { gameStore } from '#lib/games.svelte.js';
 	import { ui, configTick, saveUi } from '#lib/settings.svelte.js';
+	import { couchMenu } from '#lib/couchStore.svelte.js';
 	import { modalCount } from '#lib/overlayModals.svelte.js';
 	import { reverseConnectBack } from '#lib/connectTarget.js';
 	import { initCaps } from '#lib/caps.svelte.js';
@@ -45,7 +47,11 @@
 	import SessionView from '#lib/screens/Session.svelte';
 	import Home from '#lib/screens/Home.svelte';
 	import PaneGameConnect from '#lib/screens/Gaming/PaneGameConnect.svelte';
+	import CouchPane from '#lib/screens/Couch/CouchPane.svelte';
+	import CouchSplash from '#lib/screens/Couch/CouchSplash.svelte';
 	import InputAssign from '#lib/screens/Gaming/InputAssign.svelte';
+	import SplitSetup, { type SetupPane } from '#lib/screens/Couch/SplitSetup.svelte';
+	import { applyPane, clearPicks } from '#lib/screens/Couch/splitPicks.svelte.js';
 	import SplitPicker from './page/SplitPicker.svelte';
 	import Approve from '#lib/screens/Approve.svelte';
 	import Connections from '#lib/screens/Connections.svelte';
@@ -173,6 +179,18 @@
 	let splitPadsOpen = $state(false);
 	// Couch-coop input assignment modal (split + gaming) — `assignPanes` is derived after `sm` below.
 	let showInputAssign = $state(false);
+	// Couch split set-up (PS5-style boxes: what each screen shows and what plays it).
+	let showSplitSetup = $state(false);
+	/** Split set-up's "Choose host": the screen being picked for (the couch home shows, limited). */
+	let splitPickFor = $state<number | null>(null);
+	/** A pick from that home: connect into the screen, then back to the set-up. */
+	function pickConnect(t: { name: string; id: string }, m?: 'remote' | 'game', gameId?: string) {
+		const i = splitPickFor;
+		splitPickFor = null;
+		if (i == null) return;
+		sm.connectIntoPane(i, t, m ?? 'game', gameId);
+		showSplitSetup = true;
+	}
 	// The personality every pane runs in split mode, captured the moment the picker opens.
 	// In SPLIT mode ALL panes are one fixed mode (gaming OR remote) — never a mix. When not
 	// yet split we snapshot the app's current `mode`; once split we keep the established
@@ -309,6 +327,31 @@
 	$effect(() => setLivePeers(sm.sessions.filter((s) => s.phase === 'active').map((s) => s.target.id)));
 	// The split panes that have a LIVE session, so each input device can be locked to one (couch
 	// co-op). Drives the input-assign button/modal — shown with ≥2 live game panes.
+	const setupPanes = $derived<SetupPane[]>(
+		sm.panes.map((tabId, i) => {
+			const s = tabId != null ? sm.sessions.find((x) => x.tabId === tabId) : undefined;
+			return {
+				index: i,
+				playId: s?.playId ?? -1,
+				name: s ? s.label || s.target.name : '',
+				state: !s ? 'empty' : s.phase === 'active' ? 'live' : 'connecting'
+			};
+		})
+	);
+	// Split set-up picks made before a screen had a host apply once its session is live.
+	const appliedPid: Record<number, number> = {};
+	$effect(() => {
+		for (const p of setupPanes) {
+			const pid = p.state === 'live' ? p.playId : -1;
+			if (pid >= 0 && appliedPid[p.index] !== pid) {
+				appliedPid[p.index] = pid;
+				applyPane(p.index, pid);
+			} else if (pid < 0) delete appliedPid[p.index];
+		}
+	});
+	$effect(() => {
+		if (sm.splitMode === 'off') untrack(clearPicks);
+	});
 	const assignPanes = $derived(
 		sm.panes
 			.map((tabId, i) => ({
@@ -495,6 +538,18 @@
 	// session running inside the remote shell the other way round. Same rule as the
 	// controller's Guide-button toggle.
 	const modeLocked = $derived(sm.sessions.length > 0 || hostSessions.length > 0);
+	/** Gaming mode shows the couch interface (Settings → Couch interface). */
+	const couchOn = $derived(mode === 'game' && ui.couchUi);
+	/** Controllers / input for a game split: the couch set-up, else the classic pop-up. */
+	const couchSplit = $derived(couchOn && sm.splitMode !== 'off' && sm.splitSessionMode === 'game');
+	// The couch look covers the whole app while it is on (home, split panes, modals), not
+	// only while the couch home is on screen.
+	$effect(() => {
+		if (couchOn) document.documentElement.setAttribute('data-couch', '');
+		else document.documentElement.removeAttribute('data-couch');
+	});
+	// Mouse / touch clicks in the couch screens sound like the pad's select / back.
+	$effect(() => (couchOn ? installClickCues() : undefined));
 
 	// Update badge: a session tab's video is drawn natively OVER the webview, so a modal opened
 	// there sits hidden under it. Show it on the Home tab instead (split mode has no Home: the
@@ -664,6 +719,16 @@
 	// UI is ready `splashDone` swaps them. The in-window splash below is only for the
 	// browser preview (`bun run dev`), where there is no splash window.
 	let booting = $state(true);
+	// The couch's own start (Big Picture style) each time the couch comes on: at launch in
+	// game mode (after the boot splash), or on switching to game mode / turning couch on.
+	let couchSplash = $state(false);
+	let couchWas = false;
+	$effect(() => {
+		const on = couchOn && !booting;
+		if (on && !couchWas) couchSplash = true;
+		if (!on && !booting) couchSplash = false;
+		couchWas = on;
+	});
 	let splashOn = $state(!isTauri);
 	// Resolves once the launch splash has fully faded out. The CLI `--connect` auto-connect
 	// awaits this before kicking off the actual network connect, so the Connecting screen
@@ -966,6 +1031,12 @@
 		// never in the approval popup. In gaming mode this leaves it; from remote it enters.
 		await onGuideToggle(() => {
 			if (isPopup) return;
+			// Couch on screen: the Guide button opens its quick menu (like a console's home
+			// button); leaving gaming mode is an entry there.
+			if (couchOn && sm.activeTab === 'home' && sm.splitMode === 'off') {
+				couchMenu.open = !couchMenu.open;
+				return;
+			}
 			toggleMode(); // a no-op while a connection is open (modeLocked)
 		});
 		// Settings → "wake on controller": the Guide/PS button brought the hidden/background
@@ -1136,6 +1207,7 @@
 			modalCount.n > 0 ||
 			!!pwPrompt ||
 			showInputAssign ||
+			showSplitSetup ||
 			(updateStore.open && updateStore.available)
 	);
 	$effect(() => {
@@ -1318,6 +1390,7 @@
 	$effect(() => {
 		if (isPopup) return;
 		api.setWakeHosts(ui.wakeHosts !== false).catch(() => {});
+		api.replaySet(ui.replay === true).catch(() => {});
 	});
 
 	// Pulsar's own volume (Settings → Display → Audio, session menu → Audio) follows the setting.
@@ -1392,13 +1465,18 @@
 			<!-- A tab dragged from another Pulsar window is over this one's tab area. -->
 			<div class="tab-drop-hover" aria-hidden="true"><span>{t('tab.dropHere')}</span></div>
 		{/if}
+		{#if couchSplash}
+			<CouchSplash onDone={() => (couchSplash = false)} />
+		{/if}
 		{#if splashOn}
 			<div class="splash" class:gone={!booting} aria-hidden="true">
 				<div class="splash-mark"><PulsarMark size={76} /></div>
 				<div class="splash-word">Pulsar</div>
 			</div>
 		{/if}
-		{#if !isPip && (!sm.fullscreen || (sm.splitMode === 'off' && sm.activeTab === 'home'))}
+		<!-- Couch (gaming mode's TV interface) in fullscreen is a kiosk: no title bar at all;
+		     its own top bar + quick menu (Guide / PS button) carry the window actions. -->
+		{#if !isPip && (!sm.fullscreen || (sm.splitMode === 'off' && sm.activeTab === 'home' && !couchOn))}
 			<Chrome
 				title={sm.activeTab === 'home' && mode !== 'game' ? t('nav.' + view) : ''}
 				gaming={mode === 'game'}
@@ -1415,7 +1493,9 @@
 				onTogglePin={pin.available ? () => void pin.toggle() : undefined}
 				pinMaybeIgnored={pin.maybeIgnored}
 				onOpenControllers={() =>
-					sm.splitSessionMode === 'game' && assignPanes.length
+					couchSplit
+						? (showSplitSetup = true)
+						: sm.splitSessionMode === 'game' && assignPanes.length
 						? (showInputAssign = true)
 						: (splitPadsOpen = true)}
 			/>
@@ -1465,7 +1545,11 @@
 		<!-- Home is hidden whenever a session tab is active OR split mode is on (split has
 		     no "home" pane). Single-tab flow is unchanged when splitMode==='off'. -->
 		{#if !isTabWin}
-		<div class="layer" class:hidden={sm.activeTab !== 'home' || sm.splitMode !== 'off'}>
+		<div
+			class="layer"
+			class:hidden={splitPickFor == null && (sm.activeTab !== 'home' || sm.splitMode !== 'off')}
+			class:picking={splitPickFor != null}
+		>
 			<HomeView
 				nav={navItems}
 				{hostOnly}
@@ -1483,19 +1567,28 @@
 				{hostClientIds}
 				{hostNames}
 				{activity}
-				active={sm.activeTab === 'home' && sm.splitMode === 'off'}
+				active={splitPickFor != null || (sm.activeTab === 'home' && sm.splitMode === 'off')}
 				fullscreen={sm.fullscreen}
 				onToggleFullscreen={sm.toggleFullscreen}
 				onView={(v) => (view = v)}
 				onGoOnline={goOnline}
 				onRefreshPw={refreshPw}
 				onDisconnect={kickPeer}
-				onConnect={sm.startConnect}
+				onConnect={splitPickFor != null ? pickConnect : sm.startConnect}
 				onStream={sm.startHostSession}
 				onClearConnectErr={() => (sm.connectErr = '')}
 				onAuthDone={closePwFor}
 				splitMode={sm.splitMode}
 				onSplit={openSplit}
+				onToggleMode={hostOnly ? undefined : toggleMode}
+				{modeLocked}
+				running={sm.sessions.map((s) => ({ tabId: s.tabId, name: s.label || s.target.name }))}
+				onResume={selectTab}
+				pickFor={splitPickFor}
+				onPickCancel={() => {
+					splitPickFor = null;
+					showSplitSetup = true;
+				}}
 			/>
 		</div>
 		{/if}
@@ -1581,8 +1674,21 @@
 						style={paneCellStyle(i)}
 						onpointerdowncapture={() => sm.focusPane(i)}
 					>
-						<div class="pane-connect-scroll">
-							{#if sm.splitSessionMode === 'game'}
+						<div class="pane-connect-scroll" class:couch={sm.splitSessionMode === 'game' && couchOn}>
+							{#if sm.splitSessionMode === 'game' && couchOn}
+								<CouchPane
+									index={i}
+									focused={i === sm.focusedPane && !showSplitSetup && !showSplitPicker && splitPickFor == null}
+									onConnect={sm.connectIntoPane}
+									usageFor={(id) => sm.paneUsageFor(id)}
+									onFetched={closePwFor}
+									onChoose={() => {
+										showSplitSetup = false;
+										sm.focusPane(i);
+										splitPickFor = i;
+									}}
+								/>
+							{:else if sm.splitSessionMode === 'game'}
 								<PaneGameConnect
 									index={i}
 									focused={i === sm.focusedPane}
@@ -1674,7 +1780,10 @@
 			<SplitPicker
 				splitMode={sm.splitMode}
 				entryMode={splitEntryMode}
-				onPick={(layout) => sm.setLayout(layout, splitEntryMode)}
+				onPick={(layout) => {
+					sm.setLayout(layout, splitEntryMode);
+					if (couchOn && splitEntryMode === 'game') showSplitSetup = true;
+				}}
 				onExit={() => sm.exitSplit()}
 				onClose={() => (showSplitPicker = false)}
 			/>
@@ -1686,7 +1795,7 @@
 		     Linux native render fills only the panes above it). Shown only when the top bar is hidden
 		     (split + fullscreen) so the two never appear at once. -->
 		{#if sm.splitMode !== 'off' && sm.fullscreen}
-			<div class="split-bar">
+			<div class="split-bar" data-couchui>
 				<button class="sb-btn danger" onclick={() => sm.exitSplit()}>
 					<Icon name="x" size={15} />{t('split.exit')}
 				</button>
@@ -1696,12 +1805,37 @@
 				<button class="sb-btn" onclick={sm.toggleFullscreen}>
 					<Icon name="expand" size={15} />{t('gaming.fullscreen')}
 				</button>
-				{#if sm.splitSessionMode === 'game' && assignPanes.length >= 2}
+				{#if couchSplit}
+					<button class="sb-btn" onclick={() => (showSplitSetup = true)}>
+						<Icon name="gaming" size={15} />{t('couch.splitSetup')}
+					</button>
+				{:else if sm.splitSessionMode === 'game' && assignPanes.length >= 2}
 					<button class="sb-btn" onclick={() => (showInputAssign = true)}>
 						<Icon name="gaming" size={15} />{t('chrome.inputAssign')}
 					</button>
 				{/if}
 			</div>
+		{/if}
+		{#if showSplitSetup && couchSplit}
+			<SplitSetup
+				panes={setupPanes}
+				layout={sm.splitMode === 'off' ? 'h2' : sm.splitMode}
+				onPick={(i) => {
+					// "Choose host": the couch home, limited to picking, for screen i.
+					showSplitSetup = false;
+					sm.focusPane(i);
+					splitPickFor = i;
+				}}
+				onLayout={() => {
+					showSplitSetup = false;
+					openSplit();
+				}}
+				onExit={() => {
+					showSplitSetup = false;
+					sm.exitSplit();
+				}}
+				onClose={() => (showSplitSetup = false)}
+			/>
 		{/if}
 		{#if showInputAssign}
 			<InputAssign panes={assignPanes} onClose={() => (showInputAssign = false)} />
@@ -1749,6 +1883,34 @@
 		background: #e81123;
 		border-color: #e81123;
 		color: #fff;
+	}
+	/* Couch: the split bar and the pane frames in the couch look (dark, white accents). */
+	:global(:root[data-couch]) .split-bar {
+		height: 54px;
+		gap: 12px;
+		border-top: 1px solid rgb(255 255 255 / 0.08);
+		background: oklch(0.12 0.015 260);
+	}
+	:global(:root[data-couch]) .sb-btn {
+		height: 38px;
+		padding: 0 18px;
+		font-size: 14px;
+		border: 1px solid rgb(255 255 255 / 0.16);
+		border-radius: 19px;
+		background: rgb(255 255 255 / 0.08);
+		color: #fff;
+	}
+	:global(:root[data-couch]) .sb-btn:hover {
+		background: rgb(255 255 255 / 0.16);
+	}
+	:global(:root[data-couch]) .stage.split .layer.pane.focused {
+		outline: 3px solid #fff;
+		outline-offset: -3px;
+	}
+	.pane-connect-scroll.couch {
+		padding: 0;
+		overflow: hidden;
+		background: none;
 	}
 	.stage {
 		position: relative;
@@ -1854,6 +2016,12 @@
 	}
 	.layer.hidden {
 		display: none;
+	}
+	/* Split set-up's "Choose host": the couch home covers the whole split stage. */
+	.stage.split .layer.picking {
+		position: absolute;
+		inset: 0;
+		z-index: 20;
 	}
 	/* ── Split mode ───────────────────────────────────────────────────────────────
 	   The stage becomes a CSS grid; each pane (a paned session OR an empty connect screen)

@@ -142,6 +142,58 @@ pub(crate) fn wifi(peer: Option<IpAddr>) -> Option<bool> {
 	w
 }
 
+/// The adapter this computer's default route leaves on (behind an overlay VPN: the link under
+/// it), for the couch's network panel (`net_detail.rs`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RouteAdapter {
+	/// The OS's id: Windows the adapter GUID (`{…}`), elsewhere the interface name.
+	pub(crate) dev: String,
+	/// What to show: Windows the adapter description, macOS the hardware port, Linux the USB
+	/// product or the driver.
+	pub(crate) desc: String,
+	pub(crate) wifi: bool,
+	pub(crate) mobile: bool,
+	/// A USB adapter (a USB Ethernet dongle, a phone over USB).
+	pub(crate) usb: bool,
+	/// The negotiated link speed (Ethernet: 100 / 1000 / 2500…; Wi-Fi: the current rate).
+	pub(crate) link_mbps: Option<u32>,
+	pub(crate) gateway: Option<std::net::Ipv4Addr>,
+}
+
+pub(crate) fn default_adapter() -> Option<RouteAdapter> {
+	imp::default_adapter()
+}
+
+/// The default route adapter's hardware (MAC) address, `aa:bb:cc:dd:ee:ff` — what Wake-on-LAN
+/// needs to wake this computer (`wol.rs`).
+pub(crate) fn route_mac() -> Option<String> {
+	imp::route_mac().filter(|m| m.len() == 17 && m != "00:00:00:00:00:00")
+}
+
+/// The couch's network indicator: how this computer is online now (its default route).
+#[derive(serde::Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum NetLink {
+	Wired,
+	Wifi,
+	Mobile,
+	Unknown,
+}
+
+/// `network_link`: Wi-Fi / cable / phone or cellular, for the default route. Blocking parts
+/// run off the async runtime.
+#[tauri::command]
+pub(crate) async fn network_link() -> NetLink {
+	tokio::task::spawn_blocking(|| match (detect(None), wifi(None)) {
+		(LinkKind::Mobile(_), _) => NetLink::Mobile,
+		(_, Some(true)) => NetLink::Wifi,
+		(LinkKind::Fixed, Some(false)) => NetLink::Wired,
+		_ => NetLink::Unknown,
+	})
+	.await
+	.unwrap_or(NetLink::Unknown)
+}
+
 #[cfg(windows)]
 mod imp {
 	use super::*;
@@ -160,6 +212,10 @@ mod imp {
 		desc: String,
 		name: String,
 		gateways: Vec<[u8; 4]>,
+		/// `{GUID}` (the WLAN API's interface id).
+		guid: String,
+		rx_bps: u64,
+		mac: String,
 	}
 
 	fn wide(p: *const u16) -> String {
@@ -217,6 +273,20 @@ mod imp {
 					desc: wide(a.Description),
 					name: wide(a.FriendlyName),
 					gateways,
+					guid: if a.AdapterName.is_null() {
+						String::new()
+					} else {
+						// SAFETY: a NUL-terminated ANSI string inside `buf`.
+						unsafe { std::ffi::CStr::from_ptr(a.AdapterName as *const std::ffi::c_char) }
+							.to_string_lossy()
+							.into_owned()
+					},
+					rx_bps: a.ReceiveLinkSpeed,
+					mac: a.PhysicalAddress[..(a.PhysicalAddressLength as usize).min(8)]
+						.iter()
+						.map(|b| format!("{b:02x}"))
+						.collect::<Vec<_>>()
+						.join(":"),
 				});
 				cur = a.Next;
 			}
@@ -278,6 +348,25 @@ mod imp {
 		let list = adapters();
 		route_adapter(&list, peer).map(|a| a.if_type == IF_TYPE_WIFI)
 	}
+
+	pub(super) fn default_adapter() -> Option<RouteAdapter> {
+		let list = adapters();
+		let a = route_adapter(&list, None)?;
+		Some(RouteAdapter {
+			dev: a.guid.clone(),
+			desc: a.desc.clone(),
+			wifi: a.if_type == IF_TYPE_WIFI,
+			mobile: judge(a).is_mobile(),
+			usb: a.desc.to_ascii_lowercase().contains("usb"),
+			link_mbps: (a.rx_bps > 0 && a.rx_bps != u64::MAX).then(|| (a.rx_bps / 1_000_000) as u32),
+			gateway: a.gateways.first().map(|g| std::net::Ipv4Addr::from(*g)),
+		})
+	}
+
+	pub(super) fn route_mac() -> Option<String> {
+		let list = adapters();
+		route_adapter(&list, None).map(|a| a.mac.clone())
+	}
 }
 
 #[cfg(target_os = "macos")]
@@ -328,6 +417,36 @@ mod imp {
 		let (dev, _) = peer_route(peer)?;
 		let port = hardware_port(&dev)?;
 		Some(port.contains("Wi-Fi") || port.contains("AirPort"))
+	}
+
+	pub(super) fn route_mac() -> Option<String> {
+		let (dev, _) = route("default")?;
+		// `ifconfig en0`: "	ether a4:83:e7:12:34:56".
+		let t = run("/sbin/ifconfig", &[&dev])?;
+		t.lines().find_map(|l| l.trim_start().strip_prefix("ether ").map(|m| m.trim().to_ascii_lowercase()))
+	}
+
+	pub(super) fn default_adapter() -> Option<RouteAdapter> {
+		let (dev, gw) = route("default")?;
+		let port = hardware_port(&dev).unwrap_or_else(|| dev.clone());
+		// `ifconfig` media line: "media: autoselect (1000baseT <full-duplex>)".
+		let link_mbps = run("/sbin/ifconfig", &[&dev]).and_then(|t| {
+			let m = t.lines().find(|l| l.trim_start().starts_with("media:"))?;
+			let i = m.find("base")?;
+			let digits: String = m[..i].chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+			let n: u32 = digits.chars().rev().collect::<String>().parse().ok()?;
+			// "10Gbase-T" style lines carry G before base.
+			Some(if m[..i].ends_with('G') { n * 1000 } else { n })
+		});
+		Some(RouteAdapter {
+			wifi: port.contains("Wi-Fi") || port.contains("AirPort"),
+			mobile: gw == "172.20.10.1" || mobile_hint(&port).is_some(),
+			usb: port.contains("USB"),
+			link_mbps,
+			gateway: gw.parse().ok(),
+			desc: port,
+			dev,
+		})
 	}
 
 	pub(super) fn detect(peer: Option<IpAddr>) -> LinkKind {
@@ -385,6 +504,42 @@ mod imp {
 		Some(sys.join("wireless").exists() || sys.join("phy80211").exists())
 	}
 
+	pub(super) fn route_mac() -> Option<String> {
+		let (dev, _) = std::fs::read_to_string("/proc/net/route").ok().as_deref().and_then(default_route)?;
+		std::fs::read_to_string(std::path::Path::new("/sys/class/net").join(dev).join("address"))
+			.ok()
+			.map(|m| m.trim().to_ascii_lowercase())
+	}
+
+	pub(super) fn default_adapter() -> Option<RouteAdapter> {
+		let (dev, gw) = std::fs::read_to_string("/proc/net/route").ok().as_deref().and_then(default_route)?;
+		let sys = std::path::Path::new("/sys/class/net").join(&dev);
+		let wifi = sys.join("wireless").exists() || sys.join("phy80211").exists();
+		let device = std::fs::canonicalize(sys.join("device")).ok();
+		let usb = device.as_ref().is_some_and(|p| p.to_string_lossy().contains("/usb"));
+		let driver = std::fs::read_link(sys.join("device/driver"))
+			.ok()
+			.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+			.unwrap_or_default();
+		// A USB adapter's product name sits on its USB device (the interface's parent).
+		let product = device
+			.as_ref()
+			.and_then(|p| p.parent())
+			.and_then(|p| std::fs::read_to_string(p.join("product")).ok())
+			.map(|s| s.trim().to_string())
+			.filter(|s| !s.is_empty());
+		let speed = std::fs::read_to_string(sys.join("speed")).ok().and_then(|s| s.trim().parse::<i64>().ok());
+		Some(RouteAdapter {
+			desc: product.unwrap_or_else(|| if driver.is_empty() { dev.clone() } else { format!("{dev} ({driver})") }),
+			wifi,
+			mobile: detect(None).is_mobile(),
+			usb,
+			link_mbps: speed.filter(|s| *s > 0).map(|s| s as u32),
+			gateway: (gw != [0, 0, 0, 0]).then(|| std::net::Ipv4Addr::from(gw)),
+			dev,
+		})
+	}
+
 	pub(super) fn detect(_peer: Option<IpAddr>) -> LinkKind {
 		let Some((dev, gw)) = std::fs::read_to_string("/proc/net/route").ok().as_deref().and_then(default_route) else {
 			return LinkKind::Unknown;
@@ -419,6 +574,12 @@ mod imp {
 		LinkKind::Unknown
 	}
 	pub(super) fn wifi(_peer: Option<IpAddr>) -> Option<bool> {
+		None
+	}
+	pub(super) fn default_adapter() -> Option<RouteAdapter> {
+		None
+	}
+	pub(super) fn route_mac() -> Option<String> {
 		None
 	}
 }

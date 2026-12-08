@@ -32,6 +32,7 @@ use sdl3_sys::events::{
 };
 use sdl3_sys::gamepad::*;
 use sdl3_sys::guid::SDL_GUID;
+use sdl3_sys::joystick::SDL_JOYSTICK_CONNECTION_WIRELESS;
 use sdl3_sys::hints::{
     SDL_SetHint, SDL_HINT_JOYSTICK_HIDAPI, SDL_HINT_JOYSTICK_HIDAPI_PS4,
     SDL_HINT_JOYSTICK_HIDAPI_PS5,
@@ -70,6 +71,13 @@ pub struct PadView {
     /// touchpad-as-mouse reader on Windows and macOS (`touchpad_mouse.rs`). `None` = the pad
     /// has no touchpad.
     pub touch: Option<TouchFrame>,
+    /// Connected without a cable (Bluetooth / a wireless adapter).
+    pub wireless: bool,
+    /// Bluetooth address when the pad reports it (DS4 / DualSense: SDL's serial is the MAC).
+    /// Lets the couch "turn off controller" drop the link (`pad_power.rs`).
+    pub bt_addr: Option<u64>,
+    /// SDL player index (on Windows = the XInput slot of an XInput pad), -1 = none.
+    pub player_index: i32,
 }
 
 /// A rumble request routed to the SDL thread: prefer the GUID-matched pad, else slot-Nth.
@@ -84,6 +92,9 @@ struct RumbleCmd {
     dur_ms: Option<u32>,
     /// Light-bar colour instead of a rumble (split-join player colours); motors untouched.
     led: Option<[u8; 3]>,
+    /// A couch navigation tick: goes to the pad whose input changed last (`guid`/`slot`
+    /// ignored), not to a slot.
+    nav: bool,
 }
 
 struct Shared {
@@ -157,7 +168,7 @@ impl SdlPads {
     /// Replay a host rumble command on the physical pad. `guid` = the slot's device key from
     /// the live controller order (preferred match); 0/0 stops the motors. Best-effort.
     pub fn rumble(&self, guid: Option<String>, slot: u8, large: u8, small: u8) {
-        let _ = self.rumble_tx.try_send(RumbleCmd { guid, slot, large, small, dur_ms: None, led: None });
+        let _ = self.rumble_tx.try_send(RumbleCmd { guid, slot, large, small, dur_ms: None, led: None, nav: false });
     }
 
     /// Fire a one-shot rumble PULSE on a pad (by uuid) so the user can FEEL its vibration
@@ -171,12 +182,27 @@ impl SdlPads {
             small: 255,
             dur_ms: Some(TEST_RUMBLE_MS),
             led: None,
+            nav: false,
+        });
+    }
+
+    /// A short haptic tick on the pad last used (couch navigation feedback). `strength`
+    /// 0-255; still scaled by that pad's own vibration setting (an "off" pad stays still).
+    pub fn nav_pulse(&self, strength: u8, dur_ms: u32) {
+        let _ = self.rumble_tx.try_send(RumbleCmd {
+            guid: None,
+            slot: 0,
+            large: strength / 3,
+            small: strength,
+            dur_ms: Some(dur_ms),
+            led: None,
+            nav: true,
         });
     }
 
     /// Set a pad's light bar (DualSense / DS4; a no-op on pads without one).
     pub fn led(&self, uuid: String, rgb: [u8; 3]) {
-        let _ = self.rumble_tx.try_send(RumbleCmd { guid: Some(uuid), slot: 0, large: 0, small: 0, dur_ms: None, led: Some(rgb) });
+        let _ = self.rumble_tx.try_send(RumbleCmd { guid: Some(uuid), slot: 0, large: 0, small: 0, dur_ms: None, led: Some(rgb), nav: false });
     }
 }
 
@@ -347,6 +373,11 @@ pub fn kbm_lock_owner(dev_key: &str) -> Option<u64> {
     kbm_lock_map().lock().unwrap().get(dev_key).copied()
 }
 
+/// Any keyboard / mouse is locked to a session (Windows / macOS switch per-device routing on).
+pub fn kbm_any_lock() -> bool {
+    !kbm_lock_map().lock().unwrap().is_empty()
+}
+
 /// The vibration level (0..3) for a pad uuid, defaulting to medium (2) when unset.
 fn rumble_level_for(uuid: &str) -> u32 {
     rumble_map().lock().unwrap().get(uuid).copied().unwrap_or(2) as u32
@@ -400,6 +431,8 @@ struct OpenPad {
     kind: GamepadKind,
     name: String,
     path: Option<std::ffi::CString>,
+    wireless: bool,
+    bt_addr: Option<u64>,
     /// The Y divisor SDL normalized this pad's touchpad with, which turns its contacts back
     /// into raw touchpad units (`None` = the pad has no touchpad).
     pad_height: Option<f64>,
@@ -428,6 +461,8 @@ fn run(shared: Arc<Shared>, rumble_rx: Receiver<RumbleCmd>, ready: std::sync::mp
     let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
     let mut needs_refresh = true; // open already-connected pads on the first pass
     let mut battery_at = std::time::Instant::now();
+    // The pad whose input changed last (see `RumbleCmd::nav`).
+    let mut last_used: Option<String> = None;
 
     loop {
         // Block until a controller event arrives (0 CPU while waiting) or the timeout fires
@@ -465,6 +500,11 @@ fn run(shared: Arc<Shared>, rumble_rx: Receiver<RumbleCmd>, ready: std::sync::mp
                 None => unsafe { (read_state(p.ptr), p.pad_height.map(|h| read_touch(p.ptr, h))) },
             };
             if last.get(inst) != Some(&st) {
+                // An existing pad's input changed: it is the one being used (the nav tick's
+                // target). A newly opened pad's first read doesn't count.
+                if last.contains_key(inst) {
+                    last_used = Some(p.uuid.clone());
+                }
                 last.insert(*inst, st);
                 changed = true;
             }
@@ -496,6 +536,9 @@ fn run(shared: Arc<Shared>, rumble_rx: Receiver<RumbleCmd>, ready: std::sync::mp
                     battery,
                     path: p.path.clone(),
                     touch,
+                    wireless: p.wireless,
+                    bt_addr: p.bt_addr,
+                    player_index: unsafe { SDL_GetGamepadPlayerIndex(p.ptr) },
                 });
             }
             views.sort_by(|a, b| a.uuid.cmp(&b.uuid));
@@ -508,7 +551,13 @@ fn run(shared: Arc<Shared>, rumble_rx: Receiver<RumbleCmd>, ready: std::sync::mp
 
         // Apply any pending rumble (the host's force-feedback), latest-wins coalesced.
         while let Ok(cmd) = rumble_rx.try_recv() {
-            apply_rumble(&open, &cmd);
+            if cmd.nav {
+                if let Some(u) = &last_used {
+                    apply_rumble(&open, &RumbleCmd { guid: Some(u.clone()), nav: false, ..cmd });
+                }
+            } else {
+                apply_rumble(&open, &cmd);
+            }
         }
     }
 }
@@ -548,7 +597,14 @@ fn refresh(open: &mut HashMap<u32, OpenPad>) {
                     let pad_height = (SDL_GetNumGamepadTouchpads(ptr) > 0).then_some(
                         if kind == GamepadKind::Ds5 { SDL_DS5_Y_SCALE } else { SDL_DS4_Y_SCALE },
                     );
-                    open.insert(id.0, OpenPad { ptr, uuid, kind, name, path, pad_height });
+                    let wireless = SDL_GetGamepadConnectionState(ptr) == SDL_JOYSTICK_CONNECTION_WIRELESS;
+                    let serial_ptr = SDL_GetGamepadSerial(ptr);
+                    let bt_addr = if wireless && !serial_ptr.is_null() {
+                        parse_bt_addr(&CStr::from_ptr(serial_ptr).to_string_lossy())
+                    } else {
+                        None
+                    };
+                    open.insert(id.0, OpenPad { ptr, uuid, kind, name, path, wireless, bt_addr, pad_height });
                 }
             }
             SDL_free(ids as *mut c_void);
@@ -681,5 +737,30 @@ mod ds5_tests {
         assert!(!st.is_pressed(button::DPAD_UP) && !st.is_pressed(button::B));
         r[8] = 0x08; // hat released
         assert_eq!(ds5_usb_to_state(&r).buttons & (button::DPAD_UP | button::DPAD_DOWN), 0);
+    }
+}
+
+/// A Bluetooth address from a pad serial: 12 hex digits, with or without `:` / `-`
+/// ("a0:5a:5c:12:34:56", "a05a5c123456"). Anything else (a USB serial) = None.
+pub fn parse_bt_addr(serial: &str) -> Option<u64> {
+    let hex: String = serial.chars().filter(|c| *c != ':' && *c != '-').collect();
+    if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u64::from_str_radix(&hex, 16).ok()?;
+    (v != 0).then_some(v)
+}
+
+#[cfg(test)]
+mod bt_addr_tests {
+    use super::parse_bt_addr;
+
+    #[test]
+    fn parses_mac_forms_and_rejects_other_serials() {
+        assert_eq!(parse_bt_addr("a0:5a:5c:12:34:56"), Some(0xa05a5c123456));
+        assert_eq!(parse_bt_addr("A05A5C123456"), Some(0xa05a5c123456));
+        assert_eq!(parse_bt_addr("00:00:00:00:00:00"), None);
+        assert_eq!(parse_bt_addr("3032363030"), None);
+        assert_eq!(parse_bt_addr(""), None);
     }
 }

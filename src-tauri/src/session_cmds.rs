@@ -1136,16 +1136,20 @@ pub(crate) async fn set_overlay_button_pos(
 pub(crate) fn spawn_engage_sync(app: tauri::AppHandle) {
 	use tauri::Manager;
 	std::thread::spawn(move || {
-		let mut last: Option<bool> = None;
+		let mut last: Option<(bool, bool)> = None;
 		let mut tick = 0u32;
 		loop {
 			std::thread::sleep(std::time::Duration::from_millis(100));
 			tick = tick.wrapping_add(1);
 			let engaged = crate::kbdhook::is_engaged();
-			if last == Some(engaged) && tick % 20 != 0 {
+			// Split screen per-device keyboard / mouse routing: re-read the locks + pane count and
+			// tell the renderers (Windows: `kbroute`, their keyboard hook lets keys through).
+			let routing = crate::kbdhook::refresh_kbm_routing(&app);
+			if last == Some((engaged, routing)) && tick % 20 != 0 {
 				continue;
 			}
-			last = Some(engaged);
+			last = Some((engaged, routing));
+			let route_line = crate::kbdhook::render_route_line();
 			let stdins: Vec<_> = app
 				.state::<AppState>()
 				.plays
@@ -1158,6 +1162,9 @@ pub(crate) fn spawn_engage_sync(app: tauri::AppHandle) {
 				use std::io::Write;
 				if let Some(si) = stdin.lock().unwrap().as_mut() {
 					let _ = writeln!(si, "engaged {}", if engaged { 1 } else { 0 });
+					if let Some(l) = &route_line {
+						let _ = writeln!(si, "{l}");
+					}
 					let _ = si.flush();
 				}
 			}
@@ -1576,6 +1583,64 @@ pub(crate) async fn set_audio_devices(mic: String, speaker: String) -> Result<()
 	crate::audio_devices::set_pref(crate::audio_devices::Kind::Mic, &mic);
 	crate::audio_devices::set_pref(crate::audio_devices::Kind::Speaker, &speaker);
 	Ok(())
+}
+
+/// Client: the playback devices present (names), for the split set-up's per-pane output.
+#[tauri::command]
+pub(crate) async fn list_speakers() -> Vec<String> {
+	tokio::task::spawn_blocking(|| {
+		crate::audio_devices::devices(crate::audio_devices::Kind::Speaker)
+			.unwrap_or_default()
+			.into_iter()
+			.map(|(_, n)| n)
+			.collect()
+	})
+	.await
+	.unwrap_or_default()
+}
+
+/// The OS's current default output's name (what "System default" means right now).
+#[tauri::command]
+pub(crate) async fn default_speaker() -> Option<String> {
+	tokio::task::spawn_blocking(crate::audio_devices::default_speaker).await.ok().flatten()
+}
+
+/// The microphones (names) — the split set-up's per-screen microphone.
+#[tauri::command]
+pub(crate) async fn list_mics() -> Vec<String> {
+	tokio::task::spawn_blocking(|| {
+		crate::audio_devices::devices(crate::audio_devices::Kind::Mic)
+			.unwrap_or_default()
+			.into_iter()
+			.map(|(_, n)| n)
+			.collect()
+	})
+	.await
+	.unwrap_or_default()
+}
+
+/// Client split screen: play `id` records `device` ("" = the usual mic, "-" = none).
+#[tauri::command]
+pub(crate) fn set_play_mic(id: u64, device: String) {
+	crate::audio_devices::set_play_mic(id, &device);
+}
+
+/// Client split screen: every pane's own microphone (play id → device name or "-").
+#[tauri::command]
+pub(crate) fn play_mics() -> std::collections::BTreeMap<u64, String> {
+	crate::audio_devices::play_mics()
+}
+
+/// Client split screen: play `id` plays on `device` ("" = the usual output, "-" = silent).
+#[tauri::command]
+pub(crate) fn set_play_speaker(id: u64, device: String) {
+	crate::audio_devices::set_play_speaker(id, &device);
+}
+
+/// Client split screen: every pane's own output (play id → device name or "-").
+#[tauri::command]
+pub(crate) fn play_speakers() -> std::collections::BTreeMap<u64, String> {
+	crate::audio_devices::play_speakers()
 }
 
 /// Client: Controllers panel → "DS4 headset jack" (experimental, USB).

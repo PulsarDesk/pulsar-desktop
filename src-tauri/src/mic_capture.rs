@@ -74,13 +74,15 @@ impl Drop for Mic {
 
 /// Start capturing into `tx` (the session's side channel). `ffmpeg` = the bundled ffmpeg, for
 /// the fallback recorder only.
-pub fn start(tx: tokio::sync::mpsc::Sender<DataMsg>, ffmpeg: String) -> std::io::Result<Mic> {
+/// `play` = the session it records for (split screen: that pane's own microphone, see
+/// `audio_devices::play_mic`); `None` = the usual pick (calls).
+pub fn start(tx: tokio::sync::mpsc::Sender<DataMsg>, ffmpeg: String, play: Option<u64>) -> std::io::Result<Mic> {
 	let stop = Arc::new(AtomicBool::new(false));
 	let child = Arc::new(Mutex::new(None));
 	let (s, c) = (stop.clone(), child.clone());
 	let thread = std::thread::Builder::new().name("mic-capture".into()).spawn(move || {
 		if devs::ensure_sdl() {
-			run_sdl(&tx, &s);
+			run_sdl(&tx, &s, play);
 		} else {
 			run_recorder(&tx, &s, &c, &ffmpeg);
 		}
@@ -153,13 +155,20 @@ impl Drop for Rec {
 }
 
 /// Where the mic should be now (the pick when present, else the default).
-fn want() -> (Option<u32>, Option<Vec<devs::Dev>>) {
+/// The device to record: the pane's own (split screen), else the pick.
+fn want(play: Option<u64>) -> (Option<u32>, Option<Vec<devs::Dev>>) {
 	let list = devs::devices(Kind::Mic);
-	let w = list.as_deref().and_then(|l| devs::resolve(&devs::pref(Kind::Mic), l));
+	let pick = play.and_then(devs::play_mic).filter(|n| n != devs::MUTED).unwrap_or_else(|| devs::pref(Kind::Mic));
+	let w = list.as_deref().and_then(|l| devs::resolve(&pick, l));
 	(w, list)
 }
 
-fn run_sdl(tx: &tokio::sync::mpsc::Sender<DataMsg>, stop: &AtomicBool) {
+/// The split set-up turned this pane's microphone off.
+fn muted(play: Option<u64>) -> bool {
+	play.and_then(devs::play_mic).is_some_and(|n| n == devs::MUTED)
+}
+
+fn run_sdl(tx: &tokio::sync::mpsc::Sender<DataMsg>, stop: &AtomicBool, play: Option<u64>) {
 	let mut rec: Option<Rec> = None;
 	let mut retry = Retry::default();
 	let mut next_check = Instant::now();
@@ -170,8 +179,17 @@ fn run_sdl(tx: &tokio::sync::mpsc::Sender<DataMsg>, stop: &AtomicBool) {
 	tracing::info!(pick = %devs::pref(Kind::Mic), "mic: capture up (SDL3)");
 	while !stop.load(Ordering::SeqCst) {
 		let now = Instant::now();
+		// A pane whose microphone the split set-up turned off: hold no device, send nothing.
+		if muted(play) {
+			if rec.take().is_some() {
+				tracing::info!(?play, "mic: pane microphone off");
+			}
+			buf.clear();
+			std::thread::sleep(Duration::from_millis(200));
+			continue;
+		}
 		if rec.is_none() && retry.due(now) {
-			let (w, _) = want();
+			let (w, _) = want(play);
 			let first = w.map(Opened::Device).unwrap_or(Opened::Default);
 			rec = Rec::open(first).or_else(|| (first != Opened::Default).then(|| Rec::open(Opened::Default)).flatten());
 			match &rec {
@@ -204,7 +222,7 @@ fn run_sdl(tx: &tokio::sync::mpsc::Sender<DataMsg>, stop: &AtomicBool) {
 			}
 			if now >= next_check {
 				next_check = now + devs::CHECK_EVERY;
-				let (w, list) = want();
+				let (w, list) = want(play);
 				let moved = list.as_deref().is_some_and(|l| devs::needs_reopen(r.on, w, l));
 				let stalled = now.duration_since(r.last_data) > devs::STALL;
 				if moved || stalled {

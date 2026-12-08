@@ -196,7 +196,9 @@
 	<div class="head"><h1>{t('settings.title')}</h1><p class="sub">{t('settings.sub')}</p></div>
 {/if}
 <div class="layout">
-	<div class="rail">
+	<!-- Pad routes: Up from the top category → the shell's current tab (couch), Right → the
+	     card; Down from the search box → the card, Left from the card → the open category. -->
+	<div class="rail" data-navup='.ctabs [aria-current="page"]' data-navright=".settings .card">
 		{#each tabs as tb (tb.id)}
 			<button class="tab" class:on={!searching && tab === tb.id} onclick={() => pickTab(tb.id)}>
 				<Icon name={tb.icon} size={17} />{t('settings.tab.' + tb.id)}
@@ -206,7 +208,7 @@
 
 	<!-- Right column: the search box on top (level with the tab rail), the content card below. -->
 	<div class="main">
-		<div class="search">
+		<div class="search" data-navdown=".settings .card">
 			<Icon name="search" size={15} />
 			<input
 				bind:this={searchEl}
@@ -221,7 +223,7 @@
 				<button class="clear" aria-label={t('settings.searchClear')} onclick={() => { query = ''; searchEl?.focus(); }}><Icon name="x" size={14} /></button>
 			{/if}
 		</div>
-	<div class="card" bind:this={cardEl}>
+	<div class="card" bind:this={cardEl} data-navleft=".settings .rail .tab.on|.settings .rail" data-navup=".settings .search input">
 		{#if searching}
 			<!-- Every tab at once; settingsSearch.ts hides what doesn't match. -->
 			{#each tabs as tb (tb.id)}

@@ -338,6 +338,9 @@ pub(super) async fn hold_session(
 	// Linux: video goes to the renderer's Unix datagram socket instead (no IP stack per
 	// packet); UDP stays the path elsewhere and for consumers that don't bind it.
 	let mut v_unix = crate::native_view::VideoSink::new(video_port);
+	// Instant replay / screenshots (replay.rs): a copy of every video RTP datagram, recorder
+	// thread per session; ends with this function.
+	let mut replay_tap = crate::replay::Tap::start(id, &codec_h);
 	let a_dest = std::net::SocketAddr::from(([127, 0, 0, 1], audio_port));
 	// One-shot diagnostic: did host media actually reach this client + get forwarded?
 	let mut first_video_logged = false;
@@ -769,6 +772,7 @@ pub(super) async fn hold_session(
 								repair_st.on_xor_parity(rtp, now, nack_on)
 							};
 							for (_, pkt) in &po.rebuilt {
+								replay_tap.video(&cur_codec, pkt);
 								if !v_unix.try_send(pkt) {
 									if let Some(s) = fwd_sock.as_ref() {
 										let _ = s.send_to(pkt, v_dest).await;
@@ -799,6 +803,7 @@ pub(super) async fn hold_session(
 						// NACK freshly-missing seqs so the host retransmits them.
 						if tag == media::TAG_VIDEO {
 							last_video = std::time::Instant::now();
+							replay_tap.video(&cur_codec, rtp);
 							if let Some(seq) = media::rtp_seq(rtp) {
 								// Frame boundary = a new RTP timestamp: the previous frame is
 								// complete, sample its send-vs-arrival delay for the estimator
@@ -1000,6 +1005,7 @@ pub(super) async fn hold_session(
 								// The host's display name — the UI updates the session target
 								// chip and the recents cache. Kept for the file toasts too.
 								host_name = name.clone();
+								replay_tap.host_name(&name);
 								crate::call::set_peer_name(crate::call::CallKey::Client(id), &name);
 								// The renderer labels the host pointer with it (issue #7).
 								{
@@ -1466,6 +1472,11 @@ pub(super) async fn hold_session(
 				{
 					let _ = send_data(&sess, &DataMsg::MediaNack(vec![0])).await;
 					tracing::info!("renderer lost its reference picture → keyframe request");
+				}
+				// Instant replay / a screenshot needs a keyframe (replay.rs: none for 10 s, ≤ 1 per 10 s).
+				if replay_tap.take_idr_request() && host_nack {
+					let _ = send_data(&sess, &DataMsg::MediaNack(vec![0])).await;
+					tracing::debug!("replay → keyframe request");
 				}
 				{
 					// Held-back NACKs whose wait ran out while no packet came to send them, one

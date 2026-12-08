@@ -34,6 +34,9 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
+# Local wall-clock time for the replay clip / screenshot file names (replay.rs). Already in the
+# lock (tauri / iana-time-zone pull it in); `clock` = `Local::now()`.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Load the (bundled) Interception driver's user-mode DLL at runtime, for keyboard
 # capture below the OS hook layer (works where WH_KEYBOARD_LL is bypassed, e.g.
 # ASTER multiseat). Optional at runtime — falls back to WH_KEYBOARD_LL if absent.
@@ -114,6 +117,8 @@ windows-sys = { version = "0.61", features = [
 	"Win32_System_DataExchange", # clipboard_sync: GetClipboardSequenceNumber (poll only on change)
 	"Win32_System_Registry", # legacy_install: the per-user pulsar-setup install's HKCU uninstall entry
 	"Win32_System_Power", # link_hint: GetSystemPowerStatus (on battery?)
+	"Win32_Devices_Bluetooth", # pad_power: BluetoothFindFirstRadio (turn a Bluetooth pad off)
+	"Win32_System_IO", # pad_power: DeviceIoControl(IOCTL_BTH_DISCONNECT_DEVICE)
 	"Win32_System_RemoteDesktop", # ui_start: WTSSessionInfoEx lock state (defer the webview while locked)
 	"Win32_System_StationsAndDesktops", # ui_start: OpenInputDesktop name (Winlogon = locked / secure desktop)
 	"Win32_Security_Authorization", # shared_mode: SDDL → protected ACL on %ProgramData%\Pulsar, owner check
@@ -125,11 +130,15 @@ windows-sys = { version = "0.61", features = [
 	"Win32_NetworkManagement_IpHelper", # mobile_link: GetBestInterfaceEx + GetAdaptersAddresses (is the route a phone tether?)
 	"Win32_NetworkManagement_Ndis", # (IP_ADAPTER_ADDRESSES_LH needs it)
 	"Win32_Networking_WinSock", # (SOCKADDR_IN for GetBestInterfaceEx)
+	"Win32_NetworkManagement_WiFi", # net_detail: WLAN API (Wi-Fi generation, band, signal, rates)
 ] }
 # dpi_watch.rs: re-sync WebView2's RasterizationScale after a display change (same versions
 # wry already pulls in — no new crates).
 webview2-com = "0.39"
 windows-core = "0.62"
+# bt_pair.rs: Bluetooth discovery + pairing (WinRT DeviceInformation / custom pairing / Radios).
+windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Devices_Enumeration", "Devices_Bluetooth", "Devices_Radios"] }
+windows-collections = "0.3" # IIterable<HSTRING> for the watcher property list (same 0.3.2 `windows` pulls in)
 # Self-avatar resolution (avatar.rs): decode the account picture / wallpaper, center-crop
 # + downscale (same pipeline as the Linux block below).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }

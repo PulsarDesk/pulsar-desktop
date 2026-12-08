@@ -57,6 +57,7 @@ vi.mock('#lib/api.js', async () => {
 
 // Stub recordConnection imported inside sessions.svelte.ts via #lib/peers.svelte.js
 vi.mock('#lib/peers.svelte.js', () => ({ recordConnection: vi.fn(), setPeerIdentity: vi.fn() }));
+vi.mock('#lib/couchStore.svelte.js', () => ({ recordGamePlay: vi.fn(), addPlayTime: vi.fn() }));
 
 // Stub i18n (t) to avoid loading JSON files in Node
 vi.mock('#lib/i18n.svelte.js', () => ({ t: (k: string) => k }));
@@ -65,6 +66,7 @@ import { api } from '#lib/api.js';
 import { SessionManager, RESUME_DELAYS_MS } from './sessions.svelte';
 import { ui } from '#lib/settings.svelte.js';
 import { PORTAL_PICK } from '#lib/api.types.js';
+import { recordGamePlay } from '#lib/couchStore.svelte.js';
 
 function makeManager(mode: 'remote' | 'game' = 'remote') {
 	return new SessionManager({ getMode: () => mode, onAuthDone: () => {} });
@@ -161,6 +163,8 @@ describe('SessionManager — same-host split: per-pane host-display selection (P
 		expect(mgr.sessions).toHaveLength(2);
 		expect(mgr.sessions.every((s) => s.mode === 'game')).toBe(true);
 		expect(displayArg(1)).toBe(1);
+		// Couch "continue playing" learns the whole-screen game on that host.
+		expect(vi.mocked(recordGamePlay)).toHaveBeenCalledWith(target.id, '', target.name);
 	});
 
 	it('a third same-host pane skips both used monitors → idx 2', async () => {
