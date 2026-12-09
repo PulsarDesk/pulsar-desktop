@@ -51,6 +51,7 @@ export {
 	onPeerName,
 	onPeerId,
 	onPairedDevicesChanged,
+	onHostPointerLock,
 	onKbdLeave,
 	onKbdEngaged,
 	onKbdReleased,

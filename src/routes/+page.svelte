@@ -1368,6 +1368,12 @@
 		api.setPointerFree(ui.pointerFree).catch(() => {});
 	});
 
+	// Local OS cursor (remote mode, 0 ms latency) follows the setting.
+	$effect(() => {
+		if (isPopup) return;
+		api.setLocalCursor(ui.localCursor).catch(() => {});
+	});
+
 	// Picture upscaling (Settings → Display) follows the setting.
 	$effect(() => {
 		if (isPopup) return;

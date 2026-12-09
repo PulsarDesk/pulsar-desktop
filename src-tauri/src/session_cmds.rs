@@ -1681,6 +1681,21 @@ pub(crate) async fn set_pointer_free(on: bool) -> Result<(), String> {
 	Ok(())
 }
 
+/// Client: the "Local cursor (0 ms)" switch (Settings → Display). Process-wide; stored for
+/// new renderers and pushed live to every open session's renderer (`localcursor 0|1`).
+#[tauri::command]
+pub(crate) async fn set_local_cursor(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+	crate::kbdhook::set_local_cursor(on);
+	let stdins: Vec<_> = state.plays.lock().unwrap().values().map(|p| p.render_stdin.clone()).collect();
+	for si in stdins {
+		use std::io::Write as _;
+		if let Some(si) = si.lock().unwrap().as_mut() {
+			let _ = writeln!(si, "localcursor {}", if on { 1 } else { 0 });
+		}
+	}
+	Ok(())
+}
+
 /// The picture upscalers this machine can run (Settings → Display → Picture upscaling lists only these).
 #[tauri::command]
 pub(crate) fn upscale_modes() -> Vec<&'static str> {

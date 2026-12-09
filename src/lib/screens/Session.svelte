@@ -32,6 +32,7 @@
 		onOverlayFs,
 		onOverlayFiles,
 		onFsEntries,
+		onHostPointerLock,
 		onPeerAvatar,
 		onPeerName,
 		onChatMsg,
@@ -209,6 +210,11 @@
 	// How the video fills the viewport (AnyDesk-style): fit (keep aspect),
 	// stretch (fill, may distort), or original (1:1 native pixels).
 	let fitMode = $state<'fit' | 'stretch' | 'original'>('fit');
+	// Show local cursor (Settings → Display): keeps the local OS cursor visible alongside the
+	// host's cursor in Remote Desktop mode (helpful on high-latency / relayed links), auto-hiding
+	// when a game locks the pointer.
+	let pointerLocked = $state(false);
+	const useLocalCursor = $derived(ui.localCursor && mode === 'remote' && !pointerLocked);
 	// Host-stream control state + live setters (resolution/fps/bitrate/quality/pacing/audio +
 	// codec/encoder). See Session/controls.svelte.ts. Created at component init so its
 	// persisted frame-pacing one-shot effect scopes to the component. (The decoder is
@@ -1349,6 +1355,9 @@
 		scope.add(onOverlayControl((id) => {
 			if (id === playId) takeControl();
 		}));
+		scope.add(onHostPointerLock((e) => {
+			if (e.id === playId) pointerLocked = e.on;
+		}));
 		// NOTE: focus loss must NOT close the overlay (alt-tabbing away and back kept
 		// losing it). It can't strand either: a click on the overlay refocuses the
 		// app (renderer XSetInputFocus), so the close combo + scrim click keep working.
@@ -1366,6 +1375,7 @@
 		class:on={media.hasVideo}
 		class:nativeinput={native}
 		class:control={input.controlling && !hostBusy}
+		class:localcursor={useLocalCursor}
 		tabindex="0"
 		onpointerdown={input.onDown}
 		onpointermove={input.onMove}
@@ -1549,10 +1559,10 @@
 	.video.control {
 		outline: 2px solid var(--accent);
 		outline-offset: -2px;
-		/* While controlling, the HOST's cursor (rendered into the stream) is the pointer —
-		   hide the local one over the video so there aren't two arrows fighting (and any
-		   sub-frame offset between them is invisible). Leaving the video/stopping control
-		   restores the normal cursor. */
+	}
+	.video.control:not(.localcursor) {
+		/* While controlling (and not using local OS cursor), the HOST's cursor is the pointer —
+		   hide the local one over the video so there aren't two arrows fighting. */
 		cursor: none;
 	}
 	.filepick {

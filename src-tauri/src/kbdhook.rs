@@ -53,6 +53,19 @@ pub fn pointer_free() -> bool {
 	POINTER_FREE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// "Local cursor (0 ms)" (Settings → Display, default OFF): in a REMOTE-mode session keep
+/// this PC's native OS cursor visible while controlling instead of hiding it behind the
+/// host-rendered cursor. Auto-disables when a game locks the pointer (`PointerLock`).
+static LOCAL_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_local_cursor(on: bool) {
+	LOCAL_CURSOR.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn local_cursor() -> bool {
+	LOCAL_CURSOR.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The user's shortcuts (issue #18, Settings → General): Ctrl+Shift+<evdev key> toggles "keep on
 /// top" / sends the session to a small window. 0 = off. Caught like the built-in combos (engaged
 /// or merely Pulsar focused) and emitted as `shortcut` "pin" / "pip".
