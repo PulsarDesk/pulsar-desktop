@@ -1039,9 +1039,17 @@ pub(super) async fn hold_session(
 							}
 							DataMsg::PointerLock(on) => {
 								// The host hid its cursor (a game grabbed the mouse): send relative
-								// motion while it lasts, absolute again once it shows.
+								// motion while it lasts, absolute again once it shows. Also tell the
+								// renderer + frontend so local-cursor mode auto-hides during lock.
 								tracing::info!(on, "host pointer lock");
 								crate::kbdhook::set_pointer_lock(id, on);
+								{
+									use std::io::Write as _;
+									if let Some(si) = render_stdin.lock().unwrap().as_mut() {
+										let _ = writeln!(si, "ptrlock {}", if on { 1 } else { 0 });
+									}
+								}
+								let _ = app_ev.emit("host-pointer-lock", (id, on));
 							}
 							DataMsg::Displays(list) => {
 								// The host's monitors changed mid-session: refresh the monitor

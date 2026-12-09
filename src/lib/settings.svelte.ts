@@ -131,6 +131,9 @@ export interface UiSettings {
 	 * this PC, coming back over the video takes control again (Parsec-style, issue #3). Off =
 	 * the cursor stays locked to the video until Ctrl+Alt+Z. Also in the session menu. */
 	pointerFree: boolean;
+	/** Remote mode: keep the local OS cursor visible at 0 ms latency while controlling
+	 * (auto-hides on host PointerLock). Default off. */
+	localCursor: boolean;
 	/** 3 / 4-finger touchpad swipes and taps go to the host while controlling it (the host does
 	 * what its own OS settings say for that gesture); this PC's own gestures are held off
 	 * meanwhile where the OS allows it. Default on. */
@@ -356,6 +359,7 @@ const DEFAULTS: UiSettings = {
 	audioQuality: 'auto',
 	mouseSens: 1,
 	pointerFree: false,
+	localCursor: false,
 	touchpadGestures: true,
 	hostCursor: true,
 	duplicateSessions: false,
