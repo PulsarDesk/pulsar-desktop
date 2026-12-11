@@ -305,6 +305,21 @@ jobs:
           EOF
           cat "$RUNNER_TEMP/appimage.conf.json"
 
+      # Linux x64 DEB dependencies must match the ELF SONAMEs actually linked by
+      # this build (including the separate renderer). Generate them before Tauri
+      # bundles/signs the installers. Preserve the existing AppImage overlay and
+      # leave the ARM/Rockchip packaging path unchanged.
+      - name: Generate Linux x64 DEB runtime dependencies
+        if: matrix.name == 'linux-x64'
+        shell: bash
+        run: |
+          sudo apt-get install -y dpkg-dev binutils
+          bun run tauri build --no-bundle
+          python3 scripts/deb/runtime-dependencies.py --output "$RUNNER_TEMP/deb-deps.json" \
+            target/release/pulsar src-tauri/resources/pulsar-render src-tauri/resources/ffmpeg
+          jq -s '.[0] * .[1]' "$RUNNER_TEMP/appimage.conf.json" "$RUNNER_TEMP/deb-deps.json" > "$RUNNER_TEMP/linux-bundle.conf.json"
+          mv "$RUNNER_TEMP/linux-bundle.conf.json" "$RUNNER_TEMP/appimage.conf.json"
+
       # macOS host virtual gamepad (pulsar-core input/mac_hid.rs) needs the RESTRICTED
       # entitlement com.apple.developer.hid.virtual.device: a Developer ID signature plus an
       # embedded provisioning profile that grants it. Only when those secrets exist is the
