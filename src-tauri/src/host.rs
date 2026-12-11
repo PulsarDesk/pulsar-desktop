@@ -2514,9 +2514,8 @@ pub(crate) async fn bring_online(
 				// What this host can ACTUALLY stream, best-first — answers the client's
 				// `QueryStreamCaps` so its "auto" codec resolves to what we will really
 				// send (the client writes its decoder SDP before the stream starts).
-				// Wayland captures via the GStreamer x264 path → H.264 only; otherwise
-				// run the same validated encoder/codec resolution the stream start uses
-				// (probes are cached, so this is cheap after the first call).
+				// Wayland advertises the validated GStreamer families used by stream start;
+				// other platforms keep the merged startup capabilities.
 				let stream_caps = {
 					let stream_cfg = stream_cfg.clone();
 					let app_h = app_h.clone();
@@ -2530,38 +2529,42 @@ pub(crate) async fn bring_online(
 							.lock()
 							.unwrap()
 							.clone();
-						if let Some(lc) = probed {
-							// `capture` is a Linux-only module in pulsar-core — gate the
-							// call (same pattern as the gst probe below).
-							#[cfg(target_os = "linux")]
-							let wayland = pulsar_core::capture::is_wayland();
-							#[cfg(not(target_os = "linux"))]
-							let wayland = false;
-							// Wayland encodes ONLY through gst: keep gst-backed families
-							// (+ software, which gst's x264 covers too).
-							let usable = |e: &crate::caps::EncoderCap| {
-								!wayland || e.backend == "gst" || e.id == "software"
+						// The merged UI list retains the first backend label (often FFmpeg)
+						// even when the same family also passed the GStreamer probe. Wayland
+						// must use the independent snapshot, not filter that merged list.
+						#[cfg(target_os = "linux")]
+						if pulsar_core::capture::is_wayland() {
+							let (codecs, encoders) = match probed.as_ref() {
+								Some(lc) => lc.wayland_stream.clone(),
+								None => crate::caps::wayland_stream_caps(
+									&crate::process::validated_gst_encoders(),
+								),
 							};
+							return StreamCaps {
+								codecs,
+								encoders,
+								features: media_features(),
+								displays: crate::process::host_displays(),
+							};
+						}
+						if let Some(lc) = probed {
 							let mut encoders: Vec<String> = lc
 								.encoders
 								.iter()
-								.filter(|e| usable(e))
 								.map(|e| e.id.clone())
 								.collect();
 							if encoders.is_empty() {
 								encoders.push("software".to_string());
 							}
 							let hw_h265 = lc.encoders.iter().any(|e| {
-								usable(e)
-									&& e.id != "software" && e.codecs.iter().any(|c| c == "h265")
+								e.id != "software" && e.codecs.iter().any(|c| c == "h265")
 							});
 							// AV1 only from a validated HARDWARE encoder (software realtime AV1
 							// isn't viable on the hosts we target — same rule as hw_h265). Mirrors
 							// the inline fallback so the probed and inline paths advertise the same
 							// codecs; without this AV1 is never negotiated even when both ends support it.
 							let hw_av1 = lc.encoders.iter().any(|e| {
-								usable(e)
-									&& e.id != "software" && e.codecs.iter().any(|c| c == "av1")
+								e.id != "software" && e.codecs.iter().any(|c| c == "av1")
 							});
 							// Quality-descending, best-first.
 							let mut codecs = Vec::new();
@@ -2580,9 +2583,7 @@ pub(crate) async fn bring_online(
 							};
 						}
 						// Fallback (probe still running): compute inline, same chain.
-						// Validated gst families (Linux): the Wayland path encodes through gst
-						// exclusively, and on X11 they cover HW encoders ffmpeg lacks (Orange Pi
-						// MPP). hw_h265 = any gst HARDWARE family validated for HEVC.
+						// On X11, GStreamer covers HW encoders FFmpeg lacks (Orange Pi MPP).
 						#[cfg(target_os = "linux")]
 						let gst = crate::process::validated_gst_encoders();
 						#[cfg(not(target_os = "linux"))]
@@ -2591,29 +2592,6 @@ pub(crate) async fn bring_online(
 							*e != pulsar_core::pipeline::gst::GstEncoder::X264
 								&& codecs.contains(&VCodec::H265)
 						});
-						// Wayland: gst is the ONLY encode path — caps come from it alone.
-						#[cfg(target_os = "linux")]
-						let wayland = pulsar_core::capture::is_wayland();
-						#[cfg(not(target_os = "linux"))]
-						let wayland = false;
-						if wayland {
-							let mut encoders: Vec<String> =
-								gst.iter().map(|(e, _)| e.wire_id().to_string()).collect();
-							if encoders.is_empty() {
-								encoders.push("software".to_string());
-							}
-							let codecs = if gst_hw_h265 {
-								vec!["h265".to_string(), "h264".to_string()]
-							} else {
-								vec!["h264".to_string()]
-							};
-							return StreamCaps {
-								codecs,
-								encoders,
-								features: media_features(),
-								displays: crate::process::host_displays(),
-							};
-						}
 						let cfg = stream_cfg.lock().unwrap().clone();
 						let ffmpeg = crate::process::ffmpeg_bin(&app_h);
 						// Encoder backends that really work here (cached one-frame probes),
