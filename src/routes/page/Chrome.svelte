@@ -4,6 +4,7 @@
 	import { isTauri, isWindowMaximized } from '#lib/api.js';
 	import { t } from '#lib/i18n.svelte.js';
 	import { gamingNav } from '#lib/gamepadNav.svelte.js';
+	import { ui } from '#lib/settings.svelte.js';
 	import { update } from '#lib/update.svelte.js';
 
 	type Props = {
@@ -157,6 +158,15 @@
 		apply(on);
 		return { update: apply, destroy: () => off?.() };
 	}
+	const pinShortcut = $derived(
+		ui.shortcutPin.startsWith('Key') ? `Ctrl+Shift+${ui.shortcutPin.slice(3)}` : ''
+	);
+	const pinTitle = $derived(
+		(pinned ? t('chrome.unpin') : t('chrome.pin')) +
+			(pinShortcut ? ` (${pinShortcut})` : '') +
+			(pinMaybeIgnored ? ' — ' + t('chrome.pinWayland') : '')
+	);
+	const fullscreenTitle = $derived(`${t('gaming.fullscreen')} (F11 · Ctrl+Shift+F11)`);
 </script>
 
 <!-- App toolbar (the OS now draws the title bar + window controls + drag/resize). -->
@@ -223,7 +233,7 @@
 				class="game-btn"
 				class:on={pinned}
 				use:navItem={gaming}
-				title={(pinned ? t('chrome.unpin') : t('chrome.pin')) + (pinMaybeIgnored ? ' — ' + t('chrome.pinWayland') : '')}
+				title={pinTitle}
 				aria-label={t('chrome.pin')}
 				aria-pressed={pinned}
 				onclick={() => onTogglePin()}
@@ -236,7 +246,7 @@
 				class="game-btn"
 				class:on={fullscreen}
 				use:navItem={gaming}
-				title={t('gaming.fullscreen')}
+				title={fullscreenTitle}
 				aria-label={t('gaming.fullscreen')}
 				aria-pressed={fullscreen}
 				onclick={() => onToggleFullscreen()}
