@@ -636,7 +636,8 @@ pub(crate) async fn start_remote_play(
 									let _ = writeln!(si, "{}", crate::master_volume::render_line());
 									let _ = writeln!(si, "msens {}", crate::kbdhook::mouse_sensitivity());
 									let _ = writeln!(si, "ptrfree {}", if crate::kbdhook::pointer_free() { 1 } else { 0 });
-									let _ = writeln!(si, "localcursor {}", if crate::kbdhook::local_cursor() { 1 } else { 0 });
+									let _ = writeln!(si, "{}", crate::kbdhook::local_cursor_line());
+									let _ = writeln!(si, "{}", crate::kbdhook::ptrlock_line(id));
 									let _ = writeln!(si, "{}", crate::winpin::render_line(id));
 									let _ = writeln!(si, "{}", crate::pip::render_line(id));
 									let _ = writeln!(si, "{}", crate::winalpha::render_line(id));
@@ -957,7 +958,8 @@ pub(crate) async fn start_remote_play(
 										let _ = writeln!(si, "{}", crate::master_volume::render_line());
 										let _ = writeln!(si, "msens {}", crate::kbdhook::mouse_sensitivity());
 										let _ = writeln!(si, "ptrfree {}", if crate::kbdhook::pointer_free() { 1 } else { 0 });
-										let _ = writeln!(si, "localcursor {}", if crate::kbdhook::local_cursor() { 1 } else { 0 });
+										let _ = writeln!(si, "{}", crate::kbdhook::local_cursor_line());
+										let _ = writeln!(si, "{}", crate::kbdhook::ptrlock_line(id));
 										let _ = writeln!(si, "{}", crate::winpin::render_line(id));
 										let _ = writeln!(si, "{}", crate::pip::render_line(id));
 										let _ = writeln!(si, "{}", crate::winalpha::render_line(id));

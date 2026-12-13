@@ -952,6 +952,14 @@ unsafe impl Sync for Interception {}
 static INTERCEPT: OnceLock<Interception> = OnceLock::new();
 /// 0 = undecided, 1 = Interception driver, 2 = WH_KEYBOARD_LL fallback.
 static MECHANISM: AtomicU8 = AtomicU8::new(0);
+
+/// The local cursor follows the mouse while engaged: true on the WH_MOUSE_LL path (absolute,
+/// clipped to the video), false with Interception (relative deltas, the cursor stays still)
+/// and while per-device routing is on (the mouse hook swallows every move). Undecided (no arm
+/// yet) counts as true; the engage sync loop re-sends the line once it is known.
+pub(super) fn cursor_follows_mouse() -> bool {
+	MECHANISM.load(Ordering::SeqCst) != 1 && !ROUTING.load(Ordering::SeqCst)
+}
 /// Also capture the MOUSE (relative) — only in native-renderer mode, where there's
 /// no webview canvas to read pointer events from.
 static MOUSE_CAPTURE: AtomicBool = AtomicBool::new(false);
@@ -1786,17 +1794,16 @@ fn forwarded_as_pen_touch(extra: usize) -> bool {
 /// such a game turns into an endless spin; while this is on it sends raw-input deltas instead
 /// (`raw_mouse_proc`) and freezes the local cursor. The Interception path is relative anyway.
 static POINTER_LOCK: AtomicBool = AtomicBool::new(false);
-/// The last host report: which session (play id) and whether its pointer is locked. Kept so
-/// `enable()` for a NEW session can apply that session's state: the host reports the lock
-/// only on change, and it often arrives BEFORE the new session's capture is enabled — a plain
-/// reset there dropped it, so every reconnect into a game sent absolute motion (endless camera
-/// spin, 2026-11-11).
-static POINTER_LOCK_ID: AtomicU64 = AtomicU64::new(u64::MAX);
-static POINTER_LOCK_REPORTED: AtomicBool = AtomicBool::new(false);
-
+/// Each session's last host report lives in `kbdhook::POINTER_LOCKED` (per play id), so
+/// `enable()` for a session can apply ITS state: the host reports the lock only on change, and
+/// it often arrives BEFORE the new session's capture is enabled — a plain reset there dropped
+/// it, so every reconnect into a game sent absolute motion (endless camera spin, 2026-11-11).
+/// Only the armed session's report touches the live `POINTER_LOCK`: a game in a background tab
+/// locking its pointer must not freeze the cursor of the tab being controlled.
 pub fn set_pointer_lock(id: u64, on: bool) {
-	POINTER_LOCK_ID.store(id, Ordering::SeqCst);
-	POINTER_LOCK_REPORTED.store(on, Ordering::SeqCst);
+	if LAST_PLAY.load(Ordering::SeqCst) != id {
+		return; // another session's report; `enable()` applies it when that one is armed
+	}
 	let was = POINTER_LOCK.swap(on, Ordering::SeqCst);
 	// Free cursor: a pointer lock switches the confine on/off — apply it now, not on the tick.
 	if was != on && ENGAGED.load(Ordering::SeqCst) && super::free_pointer_session() {
@@ -1806,7 +1813,7 @@ pub fn set_pointer_lock(id: u64, on: bool) {
 
 /// The pointer-lock state a session starting capture should use: its own last report.
 fn pointer_lock_for(id: u64) -> bool {
-	POINTER_LOCK_ID.load(Ordering::SeqCst) == id && POINTER_LOCK_REPORTED.load(Ordering::SeqCst)
+	super::pointer_locked(id)
 }
 
 /// A message-only window on the hook thread that takes raw mouse input (`RIDEV_INPUTSINK`:

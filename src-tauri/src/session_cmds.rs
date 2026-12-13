@@ -1136,7 +1136,7 @@ pub(crate) async fn set_overlay_button_pos(
 pub(crate) fn spawn_engage_sync(app: tauri::AppHandle) {
 	use tauri::Manager;
 	std::thread::spawn(move || {
-		let mut last: Option<(bool, bool)> = None;
+		let mut last: Option<(bool, bool, String)> = None;
 		let mut tick = 0u32;
 		loop {
 			std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1145,26 +1145,35 @@ pub(crate) fn spawn_engage_sync(app: tauri::AppHandle) {
 			// Split screen per-device keyboard / mouse routing: re-read the locks + pane count and
 			// tell the renderers (Windows: `kbroute`, their keyboard hook lets keys through).
 			let routing = crate::kbdhook::refresh_kbm_routing(&app);
-			if last == Some((engaged, routing)) && tick % 20 != 0 {
+			// "Show local cursor": whether it applies changes with the capture (Windows mechanism
+			// picked on the first arm, routing; Linux mouse grab on a re-arm), so it is part of
+			// the change key and rides along with these lines.
+			let local_line = crate::kbdhook::local_cursor_line();
+			let key = (engaged, routing, local_line);
+			if last.as_ref() == Some(&key) && tick % 20 != 0 {
 				continue;
 			}
-			last = Some((engaged, routing));
+			let local_line = key.2.clone();
+			last = Some(key);
 			let route_line = crate::kbdhook::render_route_line();
 			let stdins: Vec<_> = app
 				.state::<AppState>()
 				.plays
 				.lock()
 				.unwrap()
-				.values()
-				.map(|p| p.render_stdin.clone())
+				.iter()
+				.map(|(id, p)| (*id, p.render_stdin.clone()))
 				.collect();
-			for stdin in stdins {
+			crate::kbdhook::retain_pointer_locks(&stdins.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+			for (id, stdin) in stdins {
 				use std::io::Write;
 				if let Some(si) = stdin.lock().unwrap().as_mut() {
 					let _ = writeln!(si, "engaged {}", if engaged { 1 } else { 0 });
 					if let Some(l) = &route_line {
 						let _ = writeln!(si, "{l}");
 					}
+					let _ = writeln!(si, "{local_line}");
+					let _ = writeln!(si, "{}", crate::kbdhook::ptrlock_line(id));
 					let _ = si.flush();
 				}
 			}
@@ -1686,11 +1695,12 @@ pub(crate) async fn set_pointer_free(on: bool) -> Result<(), String> {
 #[tauri::command]
 pub(crate) async fn set_local_cursor(state: State<'_, AppState>, on: bool) -> Result<(), String> {
 	crate::kbdhook::set_local_cursor(on);
+	let line = crate::kbdhook::local_cursor_line();
 	let stdins: Vec<_> = state.plays.lock().unwrap().values().map(|p| p.render_stdin.clone()).collect();
 	for si in stdins {
 		use std::io::Write as _;
 		if let Some(si) = si.lock().unwrap().as_mut() {
-			let _ = writeln!(si, "localcursor {}", if on { 1 } else { 0 });
+			let _ = writeln!(si, "{line}");
 		}
 	}
 	Ok(())

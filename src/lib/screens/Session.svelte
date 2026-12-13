@@ -214,6 +214,12 @@
 	// host's cursor in Remote Desktop mode (helpful on high-latency / relayed links), auto-hiding
 	// when a game locks the pointer.
 	let pointerLocked = $state(false);
+	// A lock belongs to one play: a reconnect (new playId) starts unlocked, else a session
+	// that dropped while a game held the pointer would keep the local cursor hidden.
+	$effect.pre(() => {
+		void playId;
+		pointerLocked = false;
+	});
 	const useLocalCursor = $derived(ui.localCursor && mode === 'remote' && !pointerLocked);
 	// Host-stream control state + live setters (resolution/fps/bitrate/quality/pacing/audio +
 	// codec/encoder). See Session/controls.svelte.ts. Created at component init so its
