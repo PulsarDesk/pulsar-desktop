@@ -189,6 +189,10 @@ pub fn pointer_free_changed(on: bool) {
 	mi::set_pointer_free(on);
 }
 
+pub fn local_cursor_changed(on: bool) {
+	mi::set_local_cursor(on);
+}
+
 pub fn shortcuts_changed(pin: u32, pip: u32) {
 	mi::set_shortcuts(pin, pip);
 }

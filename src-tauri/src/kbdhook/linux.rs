@@ -528,7 +528,16 @@ fn flush_held(
 	}
 }
 
+/// The armed capture also takes the mouse (`enable(.., mouse = true, ..)`): engaged, the X
+/// cursor then stays still (see `kbdhook::cursor_follows_mouse`).
+static MOUSE_ARMED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn mouse_armed() -> bool {
+	RUNNING.load(Ordering::SeqCst) && MOUSE_ARMED.load(Ordering::SeqCst)
+}
+
 pub fn enable(app: AppHandle, tx: Sender<InputEvent>, mouse: bool, id: u64, start_suspended: bool) {
+	MOUSE_ARMED.store(mouse, Ordering::SeqCst);
 	// Supersede any prior capture thread (a tab switch is stop+start back-to-back;
 	// the bumped generation makes the old thread exit on its next loop pass).
 	let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;

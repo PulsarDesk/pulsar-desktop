@@ -156,6 +156,9 @@ pub(crate) static ENGAGED: AtomicBool = AtomicBool::new(false);
 pub(crate) static MOUSE_CAPTURE: AtomicBool = AtomicBool::new(false);
 static REMOTE: AtomicBool = AtomicBool::new(true);
 static FREE_SETTING: AtomicBool = AtomicBool::new(false);
+/// "Show local cursor": in remote mode the cursor stays visible while engaged (absolute mode
+/// only; relative mode freezes it, so it hides there as before).
+static LOCAL_CURSOR: AtomicBool = AtomicBool::new(false);
 /// The armed session is taken with a click only (`Arm::click_only`).
 static CLICK_ONLY: AtomicBool = AtomicBool::new(false);
 /// The OS capture (event tap) is running. Without it nothing engages: the webview path
@@ -593,6 +596,13 @@ pub fn set_pointer_lock(id: u64, on: bool) {
 	}
 }
 
+/// The "Show local cursor" setting flipped.
+pub fn set_local_cursor(on: bool) {
+	if LOCAL_CURSOR.swap(on, SeqCst) != on && ENGAGED.load(SeqCst) {
+		apply_pointer_mode(None);
+	}
+}
+
 /// The free-cursor setting flipped.
 pub fn set_pointer_free(on: bool) {
 	if FREE_SETTING.swap(on, SeqCst) != on && ENGAGED.load(SeqCst) {
@@ -676,8 +686,9 @@ fn apply_pointer_mode(click: Option<(f64, f64)>) {
 		return;
 	}
 	// The local cursor hides while engaged, as on Windows and Linux: the host's own pointer is
-	// in the video (free cursor included), a second one on top only gets in the way.
-	os::hide_cursor(true);
+	// in the video (free cursor included), a second one on top only gets in the way. With
+	// "Show local cursor" it stays in remote mode while absolute (it follows the mouse).
+	os::hide_cursor(relative_mode() || !(REMOTE.load(SeqCst) && LOCAL_CURSOR.load(SeqCst)));
 	let pos = click.or_else(os::cursor_pos);
 	let rect = video_rect();
 	if let (Some((x, y)), Some(r)) = (pos, rect) {

@@ -322,6 +322,13 @@
 </div>
 <div class="srow">
 	<div class="st">
+		<b>{t('settings.localCursor')}</b>
+		<span>{t('settings.localCursorDesc')}</span>
+	</div>
+	<button class="toggle" aria-label={t('settings.localCursor')} class:on={ui.localCursor} aria-pressed={ui.localCursor} onclick={() => { ui.localCursor = !ui.localCursor; saveUi(); }}><span class="knob"></span></button>
+</div>
+<div class="srow">
+	<div class="st">
 		<b>{t('settings.touchpadGestures')}</b>
 		<span>{t('settings.touchpadGesturesDesc')}</span>
 	</div>

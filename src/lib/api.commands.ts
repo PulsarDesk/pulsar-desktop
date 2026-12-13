@@ -506,6 +506,7 @@ export const api = {
 	/** Relative-mouse sensitivity multiplier (process-wide; 1 = unchanged). */
 	setMouseSensitivity: (value: number) => invoke<void>('set_mouse_sensitivity', { value }),
 	setPointerFree: (on: boolean) => invoke<void>('set_pointer_free', { on }),
+	setLocalCursor: (on: boolean) => invoke<void>('set_local_cursor', { on }),
 	/** Settings → "Send touchpad gestures" (process-wide). */
 	setTouchpadGestures: (on: boolean) => invoke<void>('set_touchpad_gestures', { on }),
 	setHostCursor: (on: boolean) => invoke<void>('set_host_cursor', { on }),

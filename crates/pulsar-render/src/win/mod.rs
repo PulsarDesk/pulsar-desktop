@@ -120,6 +120,11 @@ static OVERLAY_BTN: AtomicBool = AtomicBool::new(true);
 static OVBTN_POS: Mutex<(f32, f32)> = Mutex::new(crate::overlay::BTN_POS_DEFAULT);
 /// Live engage state from the app (`engaged 0|1`) — drives cursor visibility.
 static ENGAGED_R: AtomicBool = AtomicBool::new(false);
+/// "Show local cursor" (app stdin `localcursor 0|1`, already 0 when the capture keeps the
+/// cursor still): in remote mode the local cursor stays visible while engaged, unless the
+/// host holds a pointer lock (`ptrlock 0|1`). linux.rs parity.
+static LOCAL_CURSOR_R: AtomicBool = AtomicBool::new(false);
+static PTR_LOCK_R: AtomicBool = AtomicBool::new(false);
 /// Picture-in-picture: the press on the video not yet decided (drag vs click), in points.
 static PIP_PRESS: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 /// `--mode remote` (the host-pointer marker and its cursor un-hide are remote-only).
@@ -129,7 +134,10 @@ static REMOTE_MODE: AtomicBool = AtomicBool::new(false);
 /// their own mouse (issue #7): then both pointers must be visible.
 fn hide_local_cursor() -> bool {
 	let mode = if REMOTE_MODE.load(Ordering::SeqCst) { crate::overlay::Mode::Remote } else { crate::overlay::Mode::Game };
-	ENGAGED_R.load(Ordering::SeqCst) && !OPEN.load(Ordering::SeqCst) && !crate::overlay::host_ptr_active(mode)
+	let local = LOCAL_CURSOR_R.load(Ordering::SeqCst)
+		&& REMOTE_MODE.load(Ordering::SeqCst)
+		&& !PTR_LOCK_R.load(Ordering::SeqCst);
+	ENGAGED_R.load(Ordering::SeqCst) && !OPEN.load(Ordering::SeqCst) && !crate::overlay::host_ptr_active(mode) && !local
 }
 /// Session audio truth (app stdin `audio tx=1 mute=0 mic=0`) for the overlay's Ses
 /// section — same statics + defaults as linux.rs; synced into `ostate` each frame so
@@ -537,6 +545,10 @@ fn stdin_control() {
 			crate::overlay::set_auto_adj(rest.trim() == "1");
 		} else if let Some(rest) = l.strip_prefix("ptrfree ") {
 			crate::overlay::set_ptr_free(rest.trim() == "1");
+		} else if let Some(rest) = l.strip_prefix("localcursor ") {
+			LOCAL_CURSOR_R.store(rest.trim() == "1", Ordering::SeqCst);
+		} else if let Some(rest) = l.strip_prefix("ptrlock ") {
+			PTR_LOCK_R.store(rest.trim() == "1", Ordering::SeqCst);
 		} else if let Some(rest) = l.strip_prefix("pin ") {
 			// "Keep on top" (issue #18): `pin <available> <on>`.
 			crate::overlay::pin_line(rest);

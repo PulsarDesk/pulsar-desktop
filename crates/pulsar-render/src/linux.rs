@@ -97,6 +97,11 @@ static RTT_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// hides over the video ONLY while engaged — after Ctrl+Alt+Z the user has their
 /// mouse back, so it must be visible again.
 static ENGAGED_R: AtomicBool = AtomicBool::new(false);
+/// Local OS cursor mode (app stdin `localcursor 0|1`): in Remote Desktop mode keep the
+/// local X11 cursor visible while engaged (0 ms pointer feedback) unless `PTR_LOCK_R` is on.
+static LOCAL_CURSOR_R: AtomicBool = AtomicBool::new(false);
+/// Host pointer lock state (app stdin `ptrlock 0|1`): a game grabbed/hid the host cursor.
+static PTR_LOCK_R: AtomicBool = AtomicBool::new(false);
 /// The Rust RTP path's depacketizer has dropped access units for ≥ 400 ms waiting for a
 /// keyframe / RFI recovery frame (`stream::rtp::WAITING`) while the session lives: the
 /// non-blocking "recovering connection" pill (overlay::draw_recovering). Set by the stall
@@ -515,6 +520,20 @@ pub fn run() {
 						}
 					}
 				}
+				// Local OS cursor toggle (Settings → Display → Local cursor, remote mode only).
+				Some("localcursor") => {
+					if let Some(v) = it.next() {
+						let on = v == "1" || v == "on" || v == "true";
+						LOCAL_CURSOR_R.store(on, Ordering::SeqCst);
+					}
+				}
+				// Host pointer lock (a game hid/grabbed the cursor): always hide local cursor.
+				Some("ptrlock") => {
+					if let Some(v) = it.next() {
+						let on = v == "1" || v == "on" || v == "true";
+						PTR_LOCK_R.store(on, Ordering::SeqCst);
+					}
+				}
 				// Cursor side-channel position (normalized 0..1 in the streamed screen). The
 				// host captured without a hardware cursor (KMS), so we draw it over the video.
 				Some("cursor") => {
@@ -602,6 +621,7 @@ pub fn run() {
 						// captured (no release edge ever came), which left the local cursor
 						// hidden over the next session's video.
 						ENGAGED_R.store(false, Ordering::SeqCst);
+						PTR_LOCK_R.store(false, Ordering::SeqCst);
 						*FS_REMOTE.lock().unwrap() = (String::new(), Vec::new());
 						*CURSOR_POS.lock().unwrap() = None;
 						*CURSOR_IMG.lock().unwrap() = None;
@@ -1761,7 +1781,15 @@ unsafe fn real_run(wid: u64, mode: Mode) {
 		} else {
 			crate::overlay::Mode::Game
 		});
-		let want_hidden = !standalone && !open && ENGAGED_R.load(Ordering::SeqCst) && !dbg_disengaged && !host_busy;
+		let local_cur = LOCAL_CURSOR_R.load(Ordering::SeqCst)
+			&& MODE_REMOTE.load(Ordering::SeqCst)
+			&& !PTR_LOCK_R.load(Ordering::SeqCst);
+		let want_hidden = !standalone
+			&& !open
+			&& ENGAGED_R.load(Ordering::SeqCst)
+			&& !dbg_disengaged
+			&& !host_busy
+			&& !local_cur;
 		if want_hidden != cursor_hidden {
 			if want_hidden {
 				xlib::XDefineCursor(xd, win, invisible);

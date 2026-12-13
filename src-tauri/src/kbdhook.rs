@@ -53,6 +53,81 @@ pub fn pointer_free() -> bool {
 	POINTER_FREE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// "Local cursor (0 ms)" (Settings → Display, default OFF): in a REMOTE-mode session keep
+/// this PC's native OS cursor visible while controlling instead of hiding it behind the
+/// host-rendered cursor. Auto-disables when a game locks the pointer (`PointerLock`).
+static LOCAL_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_local_cursor(on: bool) {
+	let was = LOCAL_CURSOR.swap(on, std::sync::atomic::Ordering::SeqCst);
+	// macOS hides the cursor in the event-tap engine, not in the renderer.
+	#[cfg(target_os = "macos")]
+	if was != on {
+		mac::local_cursor_changed(on);
+	}
+	#[cfg(not(target_os = "macos"))]
+	let _ = was;
+}
+
+pub fn local_cursor() -> bool {
+	LOCAL_CURSOR.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The renderer's `localcursor 0|1` line: the setting, but only where the local cursor really
+/// follows the mouse while engaged; elsewhere showing it would leave a frozen arrow on the
+/// video. Re-sent by the engage sync loop (`session_cmds::spawn_engage_sync`), so a change of
+/// the Windows capture mechanism or of the split routing reaches the renderers.
+pub fn local_cursor_line() -> String {
+	format!("localcursor {}", u8::from(local_cursor() && cursor_follows_mouse()))
+}
+
+/// Windows: the WH_MOUSE_LL path moves the cursor; Interception and per-device routing do not.
+#[cfg(windows)]
+fn cursor_follows_mouse() -> bool {
+	imp::cursor_follows_mouse()
+}
+/// Linux: remote-mode control arms the evdev capture keyboard-only and the pointer goes over the
+/// canvas (absolute), so the X cursor moves. When the capture also grabs the mouse (EVIOCGRAB:
+/// game mode, a tab re-arm restoring control, kiosk, the renderer's own engage) it sends
+/// relative motion and the X cursor stays still.
+#[cfg(target_os = "linux")]
+fn cursor_follows_mouse() -> bool {
+	!linux::mouse_armed()
+}
+/// macOS hides / shows the cursor in the event-tap engine itself (relative mode keeps it hidden).
+#[cfg(not(any(windows, target_os = "linux")))]
+fn cursor_follows_mouse() -> bool {
+	true
+}
+
+/// Plays whose host holds a pointer lock right now (`DataMsg::PointerLock`), so a renderer
+/// spawned mid-lock (codec / monitor switch) is seeded with `ptrlock 1` instead of showing the
+/// local cursor over a game that froze it.
+static POINTER_LOCKED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+pub fn note_pointer_lock(id: u64, on: bool) {
+	let mut g = POINTER_LOCKED.lock().unwrap_or_else(|e| e.into_inner());
+	g.retain(|&x| x != id);
+	if on {
+		g.push(id);
+	}
+}
+
+/// Whether play `id`'s host holds a pointer lock (its last report).
+pub fn pointer_locked(id: u64) -> bool {
+	POINTER_LOCKED.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+}
+
+/// The renderer's `ptrlock 0|1` line for play `id`.
+pub fn ptrlock_line(id: u64) -> String {
+	format!("ptrlock {}", u8::from(pointer_locked(id)))
+}
+
+/// Drop the lock state of plays that ended.
+pub fn retain_pointer_locks(live: &[u64]) {
+	POINTER_LOCKED.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| live.contains(x));
+}
+
 /// The user's shortcuts (issue #18, Settings → General): Ctrl+Shift+<evdev key> toggles "keep on
 /// top" / sends the session to a small window. 0 = off. Caught like the built-in combos (engaged
 /// or merely Pulsar focused) and emitted as `shortcut` "pin" / "pip".

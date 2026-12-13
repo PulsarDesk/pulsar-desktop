@@ -178,6 +178,9 @@ export const onPairedDevicesChanged = (cb: () => void) => listenTo<null>('paired
  * instead of its `ip:port` on a direct/same-LAN connect. */
 export const onPeerId = (cb: (e: { peer: string; id: string }) => void) =>
 	listenTo<[string, string]>('peer-id', (p) => cb({ peer: p[0], id: p[1] }));
+/** Client: host entered or left pointer lock (`DataMsg::PointerLock`). */
+export const onHostPointerLock = (cb: (e: { id: number; on: boolean }) => void) =>
+	listenTo<[number, boolean]>('host-pointer-lock', (p) => cb({ id: p[0], on: p[1] }));
 /** Client (Windows hook): the user pressed the Ctrl+Alt+Shift leave combo while
  * the OS-level keyboard hook had focus — the UI should drop control. */
 export const onKbdLeave = (cb: () => void) => listenTo<null>('kbd-leave', () => cb());
