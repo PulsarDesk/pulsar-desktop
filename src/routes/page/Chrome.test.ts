@@ -39,14 +39,34 @@ describe('Chrome update badge', () => {
 });
 
 describe('Chrome keep-on-top pin (issue #18)', () => {
-	it('toggles the window pin and shows its state', async () => {
+	it('toggles the window pin and shows its state and shortcut', async () => {
 		const onTogglePin = vi.fn();
 		render(Chrome, { props: { ...base, onToggleMode: () => {}, onTogglePin, pinned: true } });
 		const btn = screen.getByRole('button', { name: 'Üstte tut' });
 		expect(btn).toHaveAttribute('aria-pressed', 'true');
-		expect(btn).toHaveAttribute('title', 'Üstte tutmayı bırak');
+		expect(btn).toHaveAttribute('title', 'Üstte tutmayı bırak (Ctrl+Shift+T)');
 		await fireEvent.click(btn);
 		expect(onTogglePin).toHaveBeenCalledOnce();
+	});
+
+	it('omits the pin shortcut from the tooltip when disabled in settings', async () => {
+		const { ui } = await import('#lib/settings.svelte.js');
+		const prev = ui.shortcutPin;
+		ui.shortcutPin = '';
+		try {
+			render(Chrome, { props: { ...base, onToggleMode: () => {}, onTogglePin: () => {}, pinned: true } });
+			expect(screen.getByRole('button', { name: 'Üstte tut' })).toHaveAttribute('title', 'Üstte tutmayı bırak');
+		} finally {
+			ui.shortcutPin = prev;
+		}
+	});
+
+	it('shows fullscreen shortcuts in the fullscreen button tooltip', () => {
+		render(Chrome, { props: { ...base, onToggleMode: () => {}, onToggleFullscreen: () => {} } });
+		expect(screen.getByRole('button', { name: 'Tam ekran' })).toHaveAttribute(
+			'title',
+			'Tam ekran (F11 · Ctrl+Shift+F11)'
+		);
 	});
 
 	it('is absent when the feature is off, and hidden in fullscreen', () => {
