@@ -189,6 +189,8 @@ export interface UiSettings {
 	 * the host's session audio), and on a Linux host of the system-audio capture. On by default;
 	 * off for headphones-only setups that want the untouched mic. */
 	echoCancel: boolean;
+	/** Host: executable names left out of the streamed system audio (Windows process loopback). */
+	mutedAudioApps: string[];
 	/** Client microphone sent to the host, by device name ('' = system default). Picked in the
 	 * in-session menu (Audio → Microphone device); falls back to the default while unplugged. */
 	micDevice: string;
@@ -378,6 +380,7 @@ const DEFAULTS: UiSettings = {
 	statusBarFullscreen: false,
 	ds4Headset: false,
 	echoCancel: true,
+	mutedAudioApps: [],
 	micDevice: '',
 	speakerDevice: '',
 	ringtone: 'classic',

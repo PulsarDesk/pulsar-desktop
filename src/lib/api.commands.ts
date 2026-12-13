@@ -40,7 +40,7 @@ export type NetDetail = {
 	} | null;
 };
 import type { FsEntry, LocalCaps } from './api.types';
-import type { FoundGame, GameInfo, LanDevice, PenSample, PlayInfo, RemoteSources, ScannedApp, TouchSample, WindowInfo } from './api.types';
+import type { FoundGame, GameInfo, HostAudioApps, LanDevice, PenSample, PlayInfo, RemoteSources, ScannedApp, TouchSample, WindowInfo } from './api.types';
 import { invoke } from './api.invoke';
 import { withLanNames } from './lanName';
 import type { ClientAwake, Ds5Settings } from './settings.svelte';
@@ -512,6 +512,13 @@ export const api = {
 	setDs4Headset: (on: boolean) => invoke<void>('set_ds4_headset', { on }),
 	/** Echo cancellation of the mic (and a Linux host's system-audio capture) on / off. */
 	setEchoCancel: (on: boolean) => invoke<void>('set_echo_cancel', { on }),
+	/** Host's active audio apps + whether per-app exclusion is supported on this OS. */
+	hostAudioApps: () => invoke<HostAudioApps>('host_audio_apps'),
+	/** Leave one host app out of the streamed audio, or put it back (by executable name). */
+	setHostAudioAppMuted: (key: string, muted: boolean) =>
+		invoke<void>('set_host_audio_app_muted', { key, muted }),
+	/** Replace the host's excluded-app list in one call (startup restore). */
+	setHostAudioAppsMuted: (keys: string[]) => invoke<void>('set_host_audio_apps_muted', { keys }),
 	/** This computer's mic sent to the host + the output the session plays on, by device name
 	 * ('' = system default). Process-wide; running sessions move within half a second. */
 	setAudioDevices: (mic: string, speaker: string) =>

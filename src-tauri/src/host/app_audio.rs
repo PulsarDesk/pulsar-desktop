@@ -54,6 +54,21 @@ pub(crate) fn set_muted(key: &str, muted: bool) {
 	}
 }
 
+/// Replace the left-out set in one shot (used to restore the host's saved exclusions on startup).
+pub(crate) fn set_all_muted<I: IntoIterator<Item = String>>(keys: I) {
+	let next: BTreeSet<String> = keys
+		.into_iter()
+		.map(|k| k.trim().to_lowercase())
+		.filter(|k| !k.is_empty())
+		.collect();
+	let mut g = MUTED.lock().unwrap_or_else(|e| e.into_inner());
+	if *g != next {
+		*g = next;
+		GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		tracing::info!(count = g.len(), "audio: host app exclusions synced");
+	}
+}
+
 /// The left-out executables (lower case).
 pub(crate) fn muted() -> BTreeSet<String> {
 	MUTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -200,5 +215,22 @@ mod tests {
 		assert_eq!(display_name("ms-teams.exe"), "Microsoft Teams");
 		assert_eq!(display_name("spotify.exe"), "Spotify");
 		assert_eq!(display_name("x"), "X");
+	}
+
+	#[test]
+	fn set_all_muted_normalizes_and_bumps_generation() {
+		set_all_muted(Vec::<String>::new());
+		let g0 = generation();
+		set_all_muted(vec![" Discord.exe ".into(), "".into(), "discord.exe".into(), "Telegram.exe".into()]);
+		assert!(generation() > g0);
+		let m = muted();
+		assert!(m.contains("discord.exe"));
+		assert!(m.contains("telegram.exe"));
+		assert_eq!(m.len(), 2);
+		let g1 = generation();
+		// Same set is a no-op (no spurious generation bump).
+		set_all_muted(vec!["telegram.exe".into(), "DISCORD.EXE".into()]);
+		assert_eq!(generation(), g1);
+		set_all_muted(Vec::<String>::new());
 	}
 }

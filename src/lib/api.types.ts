@@ -98,6 +98,20 @@ export interface RemoteSources {
 	displays: HostDisplay[];
 }
 
+/** One host app with an active audio session (or already excluded from host audio). */
+export interface HostAudioApp {
+	key: string;
+	name: string;
+	muted: boolean;
+	voice: boolean;
+}
+
+/** Response of `host_audio_apps` (`src-tauri/src/session_cmds.rs`). */
+export interface HostAudioApps {
+	supported: boolean;
+	apps: HostAudioApp[];
+}
+
 /** A side-channel text message: `peer` is the host-side peer id, or (for client
  * events) the play id as a string. */
 export interface DataText {

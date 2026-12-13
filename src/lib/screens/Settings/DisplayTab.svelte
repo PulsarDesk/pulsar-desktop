@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
-	import { api } from '#lib/api.js';
+	import { api, type HostAudioApp } from '#lib/api.js';
 	import type { Config } from '#lib/types.js';
 	import {
 		ui,
@@ -108,6 +108,62 @@
 	onMount(() => {
 		refreshAudioSources();
 		const id = setInterval(refreshAudioSources, 10_000);
+		return () => clearInterval(id);
+	});
+
+	// Host-side per-app audio exclusions (Windows 10 20H1+ process loopback). Polled while
+	// this tab is open so newly started apps appear without leaving Settings; only reassigned
+	// when the list actually changes (same MutationObserver guard as `audioSources` above).
+	let hostAudioSupported = $state(false);
+	let hostAudioApps = $state<HostAudioApp[]>([]);
+	let customAudioApp = $state('');
+	async function refreshHostAudioApps() {
+		const res = await api.hostAudioApps().catch(() => ({ supported: false, apps: [] }));
+		if (res.supported !== hostAudioSupported) hostAudioSupported = res.supported;
+		const next = res.apps;
+		const same =
+			next.length === hostAudioApps.length &&
+			next.every(
+				(a, i) =>
+					a.key === hostAudioApps[i].key &&
+					a.name === hostAudioApps[i].name &&
+					a.muted === hostAudioApps[i].muted &&
+					a.voice === hostAudioApps[i].voice
+			);
+		if (!same) hostAudioApps = next;
+	}
+	function syncMutedPref(key: string, muted: boolean) {
+		const low = key.trim().toLowerCase();
+		if (!low) return;
+		const prev = (ui.mutedAudioApps ?? []).map((k) => k.toLowerCase());
+		const next = muted
+			? prev.includes(low)
+				? prev
+				: [...prev, low]
+			: prev.filter((k) => k !== low);
+		ui.mutedAudioApps = next;
+		saveUi();
+	}
+	async function toggleAudioApp(app: HostAudioApp) {
+		const muted = !app.muted;
+		hostAudioApps = hostAudioApps.map((a) => (a.key === app.key ? { ...a, muted } : a));
+		syncMutedPref(app.key, muted);
+		await api.setHostAudioAppMuted(app.key, muted).catch(() => {});
+		await refreshHostAudioApps();
+	}
+	async function addCustomAudioApp() {
+		const raw = customAudioApp.trim();
+		if (!raw) return;
+		const key = raw.includes('.') ? raw.toLowerCase() : `${raw.toLowerCase()}.exe`;
+		customAudioApp = '';
+		syncMutedPref(key, true);
+		await api.setHostAudioAppMuted(key, true).catch(() => {});
+		await refreshHostAudioApps();
+	}
+	onMount(() => {
+		if (clientOnly) return;
+		refreshHostAudioApps();
+		const id = setInterval(refreshHostAudioApps, 5_000);
 		return () => clearInterval(id);
 	});
 	// The dropdown options: the live devices, plus the saved device if it's no longer
@@ -468,6 +524,57 @@
 		</div>
 	{/if}
 </div>
+{#if hostAudioSupported}
+	<div class="srow srow-apps">
+		<div class="st">
+			<div class="appshead">
+				<b>{t('settings.audioApps')}</b>
+				<button
+					class="btn btn-ghost ringbtn"
+					aria-label={t('settings.audioAppsRefresh')}
+					title={t('settings.audioAppsRefresh')}
+					onclick={refreshHostAudioApps}
+				><Icon name="refresh" size={14} /></button>
+			</div>
+			<span>{t('settings.audioAppsDesc')}</span>
+			{#if hostAudioApps.length > 0}
+				<div class="chips">
+					{#each hostAudioApps as app (app.key.toLowerCase())}
+						<button
+							class="chip"
+							class:on={app.muted}
+							aria-pressed={app.muted}
+							title={app.key}
+							onclick={() => toggleAudioApp(app)}
+						>
+							{app.name}{#if app.voice}<em class="voicebadge">{t('settings.audioAppsVoice')}</em>{/if}
+						</button>
+					{/each}
+				</div>
+			{:else}
+				<span class="appsempty">{t('settings.audioAppsEmpty')}</span>
+			{/if}
+			<form
+				class="appsadd"
+				onsubmit={(e) => {
+					e.preventDefault();
+					addCustomAudioApp();
+				}}
+			>
+				<input
+					class="appinput"
+					type="text"
+					placeholder={t('settings.audioAppsAddPh')}
+					aria-label={t('settings.audioAppsAddPh')}
+					bind:value={customAudioApp}
+				/>
+				<button class="btn btn-ghost ringbtn" type="submit" disabled={!customAudioApp.trim()}>
+					{t('settings.audioAppsAdd')}
+				</button>
+			</form>
+		</div>
+	</div>
+{/if}
 {/if}
 
 <style>
@@ -570,6 +677,45 @@
 		max-width: 250px;
 		font-family: var(--font-mono);
 		font-size: 12.5px;
+	}
+	.srow-apps {
+		align-items: flex-start;
+	}
+	.appshead {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	.voicebadge {
+		font-style: normal;
+		font-size: 10.5px;
+		margin-left: 6px;
+		opacity: 0.78;
+	}
+	.appsempty {
+		margin-top: 8px;
+		font-size: 12px;
+		color: var(--text-faint);
+	}
+	.appsadd {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		margin-top: 10px;
+	}
+	.appinput {
+		font-family: var(--font-mono);
+		font-size: 12.5px;
+		color: var(--text);
+		background: var(--surface);
+		border: 1px solid var(--border-strong);
+		border-radius: var(--r-sm);
+		padding: 6px 10px;
+		width: 200px;
+	}
+	.appinput:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
 	}
 	/* Section header ("Streaming" / "Host") — splits the tab into the client-side
 	   viewing prefs and the host-side encode/send knobs. */

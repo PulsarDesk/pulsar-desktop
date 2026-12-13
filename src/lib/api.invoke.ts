@@ -376,6 +376,10 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 		case 'set_touchpad_gestures':
 		case 'set_host_cursor':
 		case 'set_ds4_headset':
+		case 'host_audio_apps':
+			return Promise.resolve({ supported: false, apps: [] } as unknown as T);
+		case 'set_host_audio_app_muted':
+		case 'set_host_audio_apps_muted':
 		case 'set_echo_cancel':
 		case 'set_audio_devices':
 		case 'set_play_monitor':

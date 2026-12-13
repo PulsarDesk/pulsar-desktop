@@ -1657,6 +1657,39 @@ pub(crate) fn set_echo_cancel(on: bool) {
 	crate::pcm_out::far_end::set_enabled(on);
 }
 
+/// Host's active audio apps + whether per-app exclusion is supported on this OS (Windows 10 20H1+).
+#[derive(serde::Serialize)]
+pub(crate) struct HostAudioApps {
+	pub(crate) supported: bool,
+	pub(crate) apps: Vec<pulsar_core::service::AudioAppInfo>,
+}
+
+/// Settings → Host audio → Excluded apps: list every app with an active audio session plus any
+/// already-excluded executable. Empty + `supported: false` off Windows.
+#[tauri::command]
+pub(crate) fn host_audio_apps() -> HostAudioApps {
+	let supported = crate::host::app_audio::supported();
+	let apps = if supported { crate::host::app_audio::app_list() } else { Vec::new() };
+	HostAudioApps { supported, apps }
+}
+
+/// Settings → Host audio → Excluded apps: leave one executable out of the host's session audio,
+/// or put it back. Takes effect live within half a second (`host/handlers/app_mix.rs`).
+#[tauri::command]
+pub(crate) fn set_host_audio_app_muted(key: String, muted: bool) {
+	if crate::host::app_audio::supported() {
+		crate::host::app_audio::set_muted(&key, muted);
+	}
+}
+
+/// Replace the host's excluded-app list in one call (restores saved UI exclusions on startup).
+#[tauri::command]
+pub(crate) fn set_host_audio_apps_muted(keys: Vec<String>) {
+	if crate::host::app_audio::supported() {
+		crate::host::app_audio::set_all_muted(keys);
+	}
+}
+
 /// Client: "Show the other side's cursor" (Settings / session menu). Process-wide; pushed to
 /// every running renderer at once.
 #[tauri::command]
