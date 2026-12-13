@@ -20,6 +20,8 @@ export type {
 	SessionEvent,
 	AuthPrompt,
 	RemoteSources,
+	HostAudioApp,
+	HostAudioApps,
 	DeviceCredInfo,
 	PairOutcome,
 	PairedDevice

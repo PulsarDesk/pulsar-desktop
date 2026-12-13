@@ -1417,6 +1417,12 @@
 		api.setEchoCancel(ui.echoCancel !== false).catch(() => {});
 	});
 
+	// Host-side excluded audio apps (Settings → Display → Host audio) follow the saved list.
+	$effect(() => {
+		if (isPopup) return;
+		api.setHostAudioAppsMuted(ui.mutedAudioApps ?? []).catch(() => {});
+	});
+
 	// Experimental DS4 headset jack (Windows USB) follows the setting.
 	$effect(() => {
 		if (isPopup) return;
