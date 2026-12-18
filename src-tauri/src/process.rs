@@ -471,10 +471,43 @@ pub fn validated_gst_encoders() -> Vec<(pipeline::gst::GstEncoder, Vec<VCodec>)>
 			.filter(|&codec| gst_probe(enc, codec).is_some())
 			.collect();
 		if !codecs.is_empty() {
+			if enc == GstEncoder::Va {
+				for &codec in &codecs {
+					let _ = va_lp_element(codec);
+				}
+			}
 			out.push((enc, codecs));
 		}
 	}
 	out
+}
+
+/// Prefer Intel fixed-function VDEnc (`vah265lpenc` / `vah264lpenc`) over shader-based
+/// `vah265enc` / `vah264enc` when validated; avoids ~25 fps shader ceiling on Intel iGPUs.
+#[cfg(target_os = "linux")]
+pub fn va_lp_element(codec: VCodec) -> Option<&'static str> {
+	use pipeline::gst::{self, GstEncoder};
+	use std::collections::HashMap;
+	use std::sync::{Mutex, OnceLock};
+	let (base, lp) = match codec {
+		VCodec::H265 => ("vah265enc", "vah265lpenc"),
+		VCodec::H264 => ("vah264enc", "vah264lpenc"),
+		_ => return None,
+	};
+	static CACHE: OnceLock<Mutex<HashMap<VCodec, Option<&'static str>>>> = OnceLock::new();
+	let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+	if let Some(&hit) = cache.lock().unwrap().get(&codec) {
+		return hit;
+	}
+	let ok = gst_element_exists(gst_tool("gst-inspect-1.0"), lp)
+		&& gst::encoder_fragment(GstEncoder::Va, codec, 4000, 30).is_some_and(|frag| {
+			let lp_frag = frag.replacen(base, lp, 1);
+			probe_gst_pipeline(gst_tool("gst-launch-1.0"), &gst::probe_pipeline(&lp_frag))
+		});
+	let res = ok.then_some(lp);
+	tracing::info!(?codec, lp = ?res, "gst va-lp encoder probe");
+	cache.lock().unwrap().insert(codec, res);
+	res
 }
 
 /// Whether a validated (family, codec) only works on the SYSTEM gst (see

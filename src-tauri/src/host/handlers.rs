@@ -3036,7 +3036,7 @@ pub(super) fn make_on_stream(
 			let validated = crate::process::validated_gst_encoders();
 			let (genc, gcodec) = crate::process::pick_gst(&validated, &enc_pref, &req.codec)
 				.unwrap_or((pipeline::gst::GstEncoder::X264, pipeline::VCodec::H264));
-			let fragment =
+			let mut fragment =
 				pipeline::gst::encoder_fragment_with(genc, gcodec, bitrate, fps, req.loss_recovery)
 					.unwrap_or_else(|| {
 						pipeline::gst::encoder_fragment_with(
@@ -3048,6 +3048,12 @@ pub(super) fn make_on_stream(
 						)
 						.expect("x264/h264 fragment always builds")
 					});
+			if genc == pipeline::gst::GstEncoder::Va {
+				if let (Some(base), Some(lp)) = (genc.element(gcodec), crate::process::va_lp_element(gcodec)) {
+					fragment = fragment.replacen(base, lp, 1);
+					tracing::info!(?gcodec, element = lp, "wayland VA-API using low-power fixed-function encoder");
+				}
+			}
 			// Encode summary for the client's stats panel (the Wayland path never sent
 			// one before, so the panel showed nothing).
 			let fps_part = if eff_fps != req_fps {
