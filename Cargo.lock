@@ -5176,6 +5176,7 @@ dependencies = [
 [[package]]
 name = "pulsar-core"
 version = "0.1.0-dev.27"
+source = "git+https://github.com/PulsarDesk/pulsar-core#f4f674afb5b868e0e32b648194b5cc23adace686"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -9020,11 +9021,3 @@ dependencies = [
  "syn 3.0.9",
  "winnow 1.0.4",
 ]
-
-[[patch.unused]]
-name = "reed-solomon-erasure"
-version = "6.0.0"
-
-[[patch.unused]]
-name = "vigem-client"
-version = "0.1.4"
