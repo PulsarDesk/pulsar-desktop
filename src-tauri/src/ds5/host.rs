@@ -319,9 +319,15 @@ impl Ds5Host {
 			mac: local_mac(format!("{}/{slot}", self.peer).as_bytes()),
 			..Default::default()
 		};
+		// Windows may make the pad's new speaker endpoint the default output: remember the
+		// current one so it can be put back (`default_keeper`).
+		super::default_keeper::before_plug();
 		match HostPad::start(cfg) {
 			Ok((vpad, rx)) => {
 				tracing::info!(slot, pad = %vpad.describe(), "ds5 host: virtual DualSense up");
+				if matches!(vpad, HostPad::Usbip(_)) {
+					super::default_keeper::after_plug();
+				}
 				vpad.set_input(&first.to_usb_input());
 				vpad.set_mic_prebuffer(MIC_PREBUFFER_MS);
 				let vpad = Arc::new(vpad);
