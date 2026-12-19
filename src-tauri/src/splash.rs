@@ -33,11 +33,11 @@ const H: f64 = CARD_H;
 /// Set once the main window has been revealed (by the UI or the fallback).
 static DONE: AtomicBool = AtomicBool::new(false);
 /// The splash's own language (the UI's), fixed at launch.
-static ENGLISH: AtomicBool = AtomicBool::new(true);
+static LANGUAGE: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
 
 /// A splash string in the splash's language.
 fn tr(key: &str) -> &'static str {
-	crate::i18n::t_in(key, ENGLISH.load(Ordering::Relaxed))
+	crate::i18n::t_in(key, LANGUAGE.get().copied().unwrap_or("en"))
 }
 
 /// A startup milestone shown on the splash.
@@ -111,6 +111,15 @@ fn hint_path(app: &AppHandle) -> std::path::PathBuf {
 	crate::util::config_path(app).with_file_name("splash-theme")
 }
 
+/// Persisted by the webview alongside the theme, before the next launch
+/// constructs the tray and splash. Older hint files may have no locale.
+pub(crate) fn language_hint(app: &AppHandle) -> Option<String> {
+	let hint = std::fs::read_to_string(hint_path(app)).ok()?;
+	hint.split_whitespace()
+		.find_map(|w| w.strip_prefix("lang="))
+		.map(str::to_owned)
+}
+
 /// (dark, game) from the hint file; light remote when it's missing (fresh install = light).
 fn read_hint(app: &AppHandle) -> (bool, bool) {
 	let s = std::fs::read_to_string(hint_path(app)).unwrap_or_default();
@@ -165,18 +174,7 @@ pub(crate) fn show(app: &AppHandle) {
 	if crate::autostart::is_background_launch() {
 		return;
 	}
-	// The splash text follows the UI's language (from the hint; the UI keeps its own choice,
-	// which can differ from config.json's).
-	let hint = std::fs::read_to_string(hint_path(app)).unwrap_or_default();
-	let english = match hint.split_whitespace().find_map(|w| w.strip_prefix("lang=")) {
-		Some(l) => l != "tr",
-		None => {
-			let path = crate::util::config_path(app);
-			let cfg = pulsar_core::config::Config::load(&path);
-			!matches!(crate::i18n::config_language(&cfg, &path), pulsar_core::config::Language::Tr)
-		}
-	};
-	ENGLISH.store(english, Ordering::Relaxed);
+	LANGUAGE.get_or_init(crate::i18n::lang);
 	let (dark, game) = read_hint(app);
 	let version = app.package_info().version.to_string();
 	#[cfg(target_os = "linux")]

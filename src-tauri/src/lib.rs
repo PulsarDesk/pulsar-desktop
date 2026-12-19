@@ -532,7 +532,11 @@ pub fn run() {
 			// A new install (no config yet): the OS language when it is Turkish, else English.
 			cfg.language = crate::i18n::config_language(&cfg, &path);
 			tracing::info!(relay = %cfg.relay, "config loaded");
-			crate::i18n::set_lang(&cfg.language);
+			if let Some(code) = crate::splash::language_hint(app.handle()) {
+				crate::i18n::set_ui_language(&code);
+			} else {
+				crate::i18n::set_lang(&cfg.language);
+			}
 			*app.state::<AppState>().config.lock().unwrap() = cfg;
 
 			// The main window (tauri.conf `create:false`, `visible:false`) + the splash. Built
