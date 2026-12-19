@@ -32,6 +32,8 @@ pub(crate) fn model(vid: u16, pid: u16) -> Option<&'static str> {
 /// The UI label of a pad: its model, else the family for Sony / Xbox, else the OS name.
 pub(crate) fn label(uuid: &str, kind: GamepadKind, name: &str) -> String {
 	let mut guid = [0u8; 16];
+	// A duplicate pad's key is `<guid>-<tag>` (see controllers::unique_uuid).
+	let uuid = uuid.get(..32).unwrap_or(uuid);
 	let ok = uuid.len() == 32
 		&& (0..16).all(|i| match u8::from_str_radix(&uuid[i * 2..i * 2 + 2], 16) {
 			Ok(b) => {

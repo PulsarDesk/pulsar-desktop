@@ -604,6 +604,16 @@ fn refresh(open: &mut HashMap<u32, OpenPad>) {
                     } else {
                         None
                     };
+                    // Two identical pads (two DualSenses over Bluetooth, …) share one SDL
+                    // GUID. Everything downstream keys pads by uuid (slot map, rumble, DS5
+                    // client), so a shared key merged them into ONE forwarded pad. Give the
+                    // later one a distinct, stable-ish key; the first keeps the bare GUID so
+                    // its saved settings still apply.
+                    let uuid = if open.values().any(|p| p.uuid == uuid) {
+                        unique_uuid(&uuid, bt_addr, path.as_deref(), id.0, open)
+                    } else {
+                        uuid
+                    };
                     open.insert(id.0, OpenPad { ptr, uuid, kind, name, path, wireless, bt_addr, pad_height });
                 }
             }
@@ -706,6 +716,35 @@ fn apply_rumble(open: &HashMap<u32, OpenPad>, cmd: &RumbleCmd) {
     let high = (((cmd.small as u32) << 8) * lvl / 3) as u16;
     let ok = unsafe { SDL_RumbleGamepad(pad.ptr, low, high, cmd.dur_ms.unwrap_or(RUMBLE_MS)) };
     tracing::debug!(slot = cmd.slot, name = %pad.name, large = cmd.large, small = cmd.small, lvl, ok, "rumble: SDL_RumbleGamepad");
+}
+
+/// A key for a pad whose SDL GUID `base` another open pad already uses: `base-<tag>`, the
+/// tag from the Bluetooth address, else a hash of the HID path, else the SDL instance id.
+fn unique_uuid(
+    base: &str,
+    bt_addr: Option<u64>,
+    path: Option<&CStr>,
+    instance: u32,
+    open: &HashMap<u32, OpenPad>,
+) -> String {
+    let tag = match (bt_addr, path) {
+        (Some(a), _) => format!("{a:012x}"),
+        (None, Some(p)) => {
+            // FNV-1a over the lowercased path: stable for the same port across runs.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in p.to_bytes() {
+                h = (h ^ b.to_ascii_lowercase() as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            format!("{h:016x}")
+        }
+        (None, None) => format!("i{instance}"),
+    };
+    let key = format!("{base}-{tag}");
+    if open.values().any(|p| p.uuid == key) {
+        format!("{base}-i{instance}")
+    } else {
+        key
+    }
 }
 
 /// Lowercase-hex of an SDL GUID's 16 bytes — the stable device key (matches gilrs `uuid()`).
