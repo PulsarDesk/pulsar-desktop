@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use pulsar_core::service::{
-	decode_data, media, request_stream, send_data, send_input, send_keepalive, ClientStats,
+	decode_data, media, request_stream, send_data, send_input, send_input_held, send_keepalive, ClientStats,
 	DataMsg, InputEvent, LossRecovery, QualityPref, StreamReq,
 };
 use pulsar_core::Session;
@@ -614,6 +614,12 @@ pub(super) async fn hold_session(
 	// loop comes round at least every `pen_tick` (50 ms), so the edge is seen without new input.
 	let mut held = pulsar_core::input::held::HeldInput::new();
 	let mut was_watching = false;
+	// Every 250 ms while keys / buttons are down (and for a while after the last change), the
+	// held set goes to the host (`Msg::InputHeld`): each key event is one datagram, so a lost up
+	// (a Wi-Fi stall) left Ctrl / Alt pressed on the host; the host lets go of what this list
+	// no longer has (pulsar-core `input::held`). Old hosts ignore the message.
+	let mut held_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+	held_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	// Each pad's latest state while watching (dropped), keyed by slot (`None` = the legacy single pad): turning "Only
 	// watch" off sends them at once, so a button held through the toggle reaches the host without waiting for a change.
 	let mut watched_pads: std::collections::BTreeMap<Option<u8>, InputEvent> = std::collections::BTreeMap::new();
@@ -691,6 +697,12 @@ pub(super) async fn hold_session(
 				}
 				None => break,
 			},
+			_ = held_tick.tick() => {
+				if !watch_only.load(Ordering::Relaxed) && held.snapshot_due(std::time::Duration::from_secs(3)) {
+					let (keys, buttons) = held.snapshot();
+					let _ = send_input_held(&mut sess, keys, buttons).await;
+				}
+			}
 			_ = pen_tick.tick() => {
 				let now = std::time::Instant::now();
 				let mut evs = Vec::new();
@@ -914,7 +926,15 @@ pub(super) async fn hold_session(
 								let keyframe_free =
 									cur_recovery == LossRecovery::IntraRefresh || rfi_reach(host_rfi, &cur_codec);
 								let rtt_med = repair_st.rtt().median(rtt as f32);
-								let fd = fast_drop_on(fast_drop, game_mode, keyframe_free, rtt_med);
+								// The first pongs carry session setup (seen 850-1000 ms on a 28 ms
+								// path, 2026-12-19): deciding on them latched the fast drop on — NACK
+								// off for the whole session (the hysteresis never let a 28 ms median
+								// turn it off). Decide only once a few real samples are in.
+								let fd = if repair_st.rtt().recent().len() >= 4 {
+									fast_drop_on(fast_drop, game_mode, keyframe_free, rtt_med)
+								} else {
+									fast_drop
+								};
 								if fd != fast_drop {
 									fast_drop = fd;
 									nack_on = host_nack && !fd;
@@ -1475,12 +1495,15 @@ pub(super) async fn hold_session(
 				}
 				// The renderer fell back to waiting for a keyframe (a gap its reorder window could
 				// not wait out, or a resync) while this loop may count the loss as repaired: ask now.
-				if crate::render_stats::RENDER_WANTS_IDR.swap(false, std::sync::atomic::Ordering::Relaxed)
-					&& host_nack
-					&& kf_pacer.try_request(std::time::Instant::now(), std::time::Duration::ZERO, repair_st.rtt().ema())
-				{
-					let _ = send_data(&sess, &DataMsg::MediaNack(vec![0])).await;
-					tracing::info!("renderer lost its reference picture → keyframe request");
+				if host_nack && crate::render_stats::RENDER_WANTS_IDR.swap(false, std::sync::atomic::Ordering::Relaxed) {
+					if kf_pacer.try_request(std::time::Instant::now(), std::time::Duration::ZERO, repair_st.rtt().ema()) {
+						let _ = send_data(&sess, &DataMsg::MediaNack(vec![0])).await;
+						tracing::info!("renderer lost its reference picture → keyframe request");
+					} else {
+						// Paced out: keep the request for a later pass. Dropping it left the frozen
+						// renderer waiting for the host's 10 s safety keyframe (it asks only once).
+						crate::render_stats::RENDER_WANTS_IDR.store(true, std::sync::atomic::Ordering::Relaxed);
+					}
 				}
 				// Instant replay / a screenshot needs a keyframe (replay.rs: none for 10 s, ≤ 1 per 10 s).
 				if replay_tap.take_idr_request() && host_nack {
