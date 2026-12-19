@@ -939,6 +939,8 @@ pub(crate) async fn bring_online(
 			// the session is still owned; `None` only if the session state was already torn
 			// down (then pre-auth simply doesn't apply and normal auth runs).
 			let peer_pubkey = session.peer_pubkey().await;
+			// The client's verified post-quantum identity (pairing binds it, see pairing.rs).
+			let peer_pq = session.peer_pq_key().await;
 			let session_handle = tokio::spawn(async move {
 				let mut session = session;
 				// The client's first message is its access request (password may be
@@ -1047,7 +1049,7 @@ pub(crate) async fn bring_online(
 				// as the pre-auth above. 2FA still applies (see `pairing::needs_totp`).
 				let paired = require_auth
 					&& !preauthorized
-					&& peer_pubkey.as_ref().is_some_and(|k| crate::pairing::is_paired(&app_h, k));
+					&& peer_pubkey.as_ref().is_some_and(|k| crate::pairing::is_paired(&app_h, k, peer_pq.as_ref()));
 				let gate = crate::pairing::gate(
 					require_auth,
 					preauthorized,
@@ -1155,7 +1157,7 @@ pub(crate) async fn bring_online(
 				};
 				if approved && auth_via == crate::pairing::AuthVia::Paired {
 					if let Some(pk) = peer_pubkey.as_ref() {
-						crate::pairing::touch(&app_h, pk);
+						crate::pairing::touch(&app_h, pk, peer_pq.as_ref());
 					}
 				}
 				if approved {
@@ -1186,6 +1188,11 @@ pub(crate) async fn bring_online(
 				}
 				let _ = accept(&mut session).await;
 				tracing::info!(%peer, "incoming session connected");
+				// An older Pulsar on the client skips the post-quantum upgrade: tell the host.
+				if !session.is_pq().await {
+					tracing::warn!(%peer, "incoming session is not post-quantum (older Pulsar)");
+					crate::toast::not_pq(&app_h, crate::i18n::t("warn.notPqClient").replace("{peer}", &peer));
+				}
 				hosting_priority(true);
 				let _ = app_h.emit(
 					"session",

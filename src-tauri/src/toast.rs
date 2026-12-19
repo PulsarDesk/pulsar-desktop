@@ -93,6 +93,11 @@ fn chat_preview(text: &str) -> String {
 	}
 }
 
+/// A client connected without the post-quantum upgrade (an older Pulsar); `text` says so.
+pub(crate) fn not_pq(app: &AppHandle, text: String) {
+	push(app, "pq-off", text, String::new(), None);
+}
+
 /// A connected client's controller could not get a virtual pad on this host; `text` is the
 /// localized cause (crate::pad_notice::host_text).
 pub(crate) fn pad_unavailable(app: &AppHandle, text: String) {

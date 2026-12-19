@@ -492,6 +492,12 @@ pub(crate) async fn start_remote_play(
 	// Falls back to the webview on any spawn failure.
 	// Allocate the play id early â€” the Linux single-surface renderer keys its GL state by it.
 	let id = state.next_play.fetch_add(1, Ordering::SeqCst);
+	// An older Pulsar on the host skips the post-quantum upgrade: say so in-session
+	// (drained on the play loop's 2 s tick).
+	if !sess.is_pq().await {
+		tracing::warn!("session is not post-quantum: the host runs an older Pulsar");
+		crate::play_notice::push(id, crate::i18n::t("warn.notPqHost"));
+	}
 	// Settings â†’ "Optimize the stream before showing it" (Windows native renderer).
 	let pre_optimize = cfg!(windows) && state.config.lock().unwrap().pre_optimize_stream;
 	let mut native_child: Option<Child> = None;

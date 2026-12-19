@@ -73,6 +73,7 @@ mod wake_store;
 mod wol;
 mod device_test;
 mod library_scan;
+mod game_file;
 mod pad_model;
 mod ringtone;
 mod sys_battery;
@@ -1033,6 +1034,9 @@ pub fn run() {
 			call::set_ringtone,
 			call::ringtone_preview,
 			call::pick_ringtone,
+			call::pick_program,
+			game_file::inspect_game_file,
+			avatar::desktop_wallpaper,
 			ui_sound::ui_sound,
 			sys_battery::system_battery,
 			mobile_link::network_link,

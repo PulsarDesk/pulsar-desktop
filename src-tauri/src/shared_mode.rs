@@ -44,9 +44,12 @@ pub(crate) const APP_ID: &str = "dev.pulsar.app";
 /// Files that live in the shared dir in shared mode (and are copied there on migration).
 pub(crate) const SHARED_FILES: &[&str] = &[
 	"identity.key",
+	// The post-quantum (ML-DSA-87) identity seed kept next to it (pulsar-core `Identity::pq_path`).
+	"identity.key.mldsa",
 	"config.json",
 	"paired_devices.json",
 	"known_peers.json",
+	"known_peers_pq.json",
 	"device_creds.json",
 	"peers.json",
 ];

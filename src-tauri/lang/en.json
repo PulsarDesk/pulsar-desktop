@@ -37,7 +37,7 @@
 	"host.screenPermission": "Can't capture the screen: the host Mac hasn't given Pulsar the Screen Recording permission (System Settings → Privacy & Security → Screen & System Audio Recording). Grant it and restart Pulsar.",
 	"host.plaintextRefused": "This client did not ask for encrypted video (old version). No unencrypted stream was started; update the client.",
 	"host.mediaForwarderFailed": "The host could not open the encrypted video channel; no stream was started. Try connecting again.",
-	"err.identityChanged": "The identity behind this device has changed. Accept the new identity and reconnect?",
+	"err.identityChanged": "This device's identity changed since the last connection. The connection was refused for safety.",
 	"err.localRelayBind": "Could not start the in-app relay (the port may be in use)",
 	"splash.start": "Starting…",
 	"splash.ui": "Preparing the interface…",
@@ -100,5 +100,8 @@
 	"call.call-declined": "Call declined",
 	"call.call-noanswer": "No answer",
 	"call.call-missed": "Missed call",
-	"call.call-ended": "Call ended"
+	"call.call-ended": "Call ended",
+	"warn.notPqHost": "This connection isn't quantum-safe: the other device runs an older Pulsar. Update Pulsar there.",
+	"warn.notPqClient": "{peer} connected with an older Pulsar: the connection isn't quantum-safe. Update Pulsar on that device.",
+	"err.pqDowngrade": "This device used quantum-safe encryption before, but not now. The connection was refused for safety; if it was downgraded on purpose, forget the device and connect again."
 }
