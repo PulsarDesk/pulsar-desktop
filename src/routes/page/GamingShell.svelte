@@ -233,6 +233,8 @@
 		/* Positioned ancestor so the controllers popup (Modal, position:absolute inset:0)
 		   covers the whole gaming shell instead of escaping to the document. */
 		position: relative;
+		/* The title bar above is the app frame (no border of its own). */
+		border-top: 1px solid var(--border);
 		/* A cooler, more immersive backdrop than the neutral remote shell. */
 		background:
 			radial-gradient(120% 80% at 50% -10%, var(--accent-soft) 0%, transparent 60%),
@@ -249,7 +251,11 @@
 		/* Settings (padNav) fills this box and scrolls its own content card, so the title
 		   and the tab rail stay put; nothing here scrolls. */
 		overflow: hidden;
+		/* A panel floating on the backdrop, like the dock below it. */
+		margin: 16px 18px 14px;
 		padding: 24px;
 		background: var(--bg);
+		border: 1px solid var(--border);
+		border-radius: var(--r-lg);
 	}
 </style>

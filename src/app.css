@@ -11,6 +11,9 @@
 	--surface-3: oklch(0.962 0.007 260);
 	--border: oklch(0.918 0.006 262);
 	--border-strong: oklch(0.862 0.009 262);
+	/* App frame: the title bar, tab strip and sidebar share it; the page content sits on
+	   --bg inside it as an inset canvas (rounded top-left corner). */
+	--frame: oklch(0.965 0.008 264);
 
 	--text: oklch(0.235 0.018 268);
 	--text-muted: oklch(0.505 0.014 266);
@@ -198,6 +201,7 @@
 	--surface-3: oklch(0.29 0.015 265);
 	--border: oklch(0.32 0.014 265);
 	--border-strong: oklch(0.42 0.016 265);
+	--frame: oklch(0.198 0.013 265);
 	--text: oklch(0.95 0.008 265);
 	--text-muted: oklch(0.72 0.012 265);
 	--text-faint: oklch(0.56 0.012 265);
@@ -334,7 +338,7 @@ h4 {
 .window {
 	width: 100%;
 	height: 100vh;
-	background: var(--surface);
+	background: var(--frame);
 	/* Native OS decorations draw the title bar + frame now, so the app content fills the
 	   window flush (no custom rounded border â€” that was the frameless look). */
 	border: none;
@@ -425,10 +429,21 @@ h4 {
 }
 .content {
 	flex: 1;
+	min-width: 0;
 	position: relative;
-	overflow: auto;
+	/* Vertical only: a diagonal touchpad swipe must not slide the page sideways. */
+	overflow-x: hidden;
+	overflow-y: auto;
+	overscroll-behavior: none;
 	padding: 32px;
-	background: var(--bg);
+	/* The inset canvas: the frame (sidebar + title bar) wraps it, one rounded corner where
+	   they meet, and a faint accent glow in that corner. */
+	background:
+		radial-gradient(70% 50% at 0% 0%, color-mix(in oklch, var(--accent-soft) 55%, transparent), transparent 70%),
+		var(--bg);
+	border-top: 1px solid var(--border);
+	border-left: 1px solid var(--border);
+	border-top-left-radius: var(--r-lg);
 }
 :root[data-density='compact'] .content {
 	padding: 22px;
@@ -436,13 +451,22 @@ h4 {
 :root[data-density='comfy'] .content {
 	padding: 42px;
 }
-.content::-webkit-scrollbar {
-	width: 10px;
+/* No visible scrollbars anywhere (like native apps): wheel / touchpad / keys still scroll. */
+* {
+	scrollbar-width: none;
+	/* No elastic rubber-band bounce at a scroll end (Chromium/WebView2 does it on touchpads),
+	   and no scroll chaining into the frame: an app, not a web page. */
+	overscroll-behavior: none;
 }
-.content::-webkit-scrollbar-thumb {
-	background: var(--border-strong);
-	border-radius: 6px;
-	border: 3px solid var(--bg);
+*::-webkit-scrollbar {
+	display: none;
+}
+/* The window frame itself never scrolls (only the page area inside does). Both axes
+   hidden: hiding just one makes the other compute to `auto`. */
+html,
+body {
+	overflow: hidden;
+	overscroll-behavior: none;
 }
 
 /* SOFTWARE PAINT (AC off, e.g. opi5/WebKitGTK): no GPU compositing, so every frame software-
@@ -458,6 +482,10 @@ h4 {
 	--shadow-lg: 0 1px 2px oklch(0 0 0 / 0.45);
 	--shadow-accent: none;
 	--shadow-2: 0 1px 2px oklch(0 0 0 / 0.45);
+}
+/* The content canvas' corner glow: a gradient repainted on every scroll frame. */
+:root[data-sw-ui] .content {
+	background: var(--bg);
 }
 /* 2. backdrop-filter (modal / overlay / video-status blur) is the single worst CPU cost in
    software paint â€” kill it everywhere. */

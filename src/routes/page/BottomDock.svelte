@@ -130,27 +130,33 @@
 {/if}
 
 <style>
+	/* A floating pill dock over the gaming shell's backdrop (replaces the sidebar). */
 	.dock {
 		flex: none;
 		display: grid;
 		grid-template-columns: 1fr auto 1fr;
 		align-items: center;
 		gap: 12px;
-		height: 72px;
-		padding: 0 18px;
-		background: var(--surface-2);
-		border-top: 1px solid var(--border);
+		height: 66px;
+		margin: 0 18px 16px;
+		padding: 0 12px 0 14px;
+		border: 1px solid var(--border);
+		border-radius: var(--r-xl);
+		background: color-mix(in oklch, var(--surface) 86%, transparent);
+		backdrop-filter: blur(14px);
+		-webkit-backdrop-filter: blur(14px);
+		box-shadow: var(--shadow);
 	}
 	.me {
 		display: flex;
 		align-items: center;
-		gap: 9px;
+		gap: 10px;
 		min-width: 0;
 	}
 	.meavatar {
-		width: 34px;
-		height: 34px;
-		border-radius: 9px;
+		width: 36px;
+		height: 36px;
+		border-radius: 11px;
 		background: var(--accent-soft);
 		color: var(--accent-fg);
 		display: grid;
@@ -185,56 +191,70 @@
 		gap: 5px;
 	}
 	.mestatus .dot {
-		width: 6px;
-		height: 6px;
+		width: 7px;
+		height: 7px;
 		border-radius: 50%;
 		background: var(--ok);
+		box-shadow: 0 0 0 3px color-mix(in oklch, var(--ok) 22%, transparent);
 	}
 	.mestatus.off {
 		color: var(--text-faint);
 	}
 	.mestatus.off .dot {
 		background: var(--border-strong);
+		box-shadow: none;
 	}
 	.reconnect {
 		margin-left: 4px;
-		font-size: 11.5px;
+		font-size: 12px;
 		font-weight: 600;
 		color: var(--accent-ink);
 		background: var(--accent-soft);
 		border: 1px solid var(--accent-soft-2);
-		border-radius: var(--r-sm);
-		padding: 5px 10px;
+		border-radius: var(--r-pill);
+		padding: 6px 12px;
 		cursor: pointer;
+		transition: background 140ms var(--ease);
+	}
+	.reconnect:hover {
+		background: var(--accent-soft-2);
 	}
 	.navmid {
 		display: flex;
-		gap: 8px;
+		gap: 4px;
+		padding: 4px;
+		border-radius: var(--r-pill);
+		background: var(--surface-2);
+		border: 1px solid var(--border);
 	}
 	.navlink {
 		display: flex;
-		flex-direction: column;
 		align-items: center;
-		gap: 3px;
-		min-width: 84px;
-		padding: 9px 16px;
+		gap: 8px;
+		min-width: 0;
+		height: 40px;
+		padding: 0 18px;
 		border: 1px solid transparent;
-		border-radius: var(--r);
+		border-radius: var(--r-pill);
 		cursor: pointer;
 		font-family: var(--font-sans);
-		font-size: 12px;
+		font-size: 13.5px;
 		font-weight: 600;
 		color: var(--text-muted);
 		background: transparent;
-		transition: all var(--dur) var(--ease);
+		transition:
+			background 140ms var(--ease),
+			color 140ms var(--ease),
+			box-shadow 140ms var(--ease);
 	}
 	.navlink:hover {
-		background: var(--surface-3);
 		color: var(--text);
 	}
 	.navlink.on {
 		color: var(--accent-ink);
-		background: var(--accent-soft);
+		background: var(--surface);
+		border-color: var(--border);
+		box-shadow: var(--shadow-xs);
 	}
 	.right {
 		justify-self: end;
@@ -242,44 +262,32 @@
 		align-items: center;
 		gap: 12px;
 	}
-	.fsbtn {
-		display: grid;
-		place-items: center;
-		width: 38px;
-		height: 38px;
-		border: 1px solid var(--border);
-		border-radius: var(--r-sm);
-		background: var(--surface);
-		color: var(--text-muted);
-		cursor: pointer;
-		transition: all var(--dur) var(--ease);
-	}
-	.fsbtn:hover {
-		background: var(--surface-3);
-		color: var(--text);
-	}
-	.fsbtn.on {
-		background: var(--accent-soft);
-		border-color: var(--accent);
-		color: var(--accent-ink);
-	}
 	.pads {
 		display: flex;
 		align-items: center;
-		gap: 6px;
+		gap: 7px;
 		color: var(--text-muted);
 		font-size: 13px;
 		font-family: inherit;
 		border: 1px solid var(--border);
-		border-radius: var(--r-sm);
-		background: var(--surface);
+		border-radius: var(--r-pill);
+		background: var(--surface-2);
 		height: 38px;
-		padding: 0 11px;
+		padding: 0 14px;
 		cursor: pointer;
-		transition: all var(--dur) var(--ease);
+		transition:
+			background 140ms var(--ease),
+			color 140ms var(--ease);
 	}
 	.pads:hover {
 		background: var(--surface-3);
 		color: var(--text);
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.navlink,
+		.pads,
+		.reconnect {
+			transition: none;
+		}
 	}
 </style>

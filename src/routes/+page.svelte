@@ -34,6 +34,7 @@
 		clearRelayAuth
 	} from '#lib/relayAuth.svelte.js';
 	import { gameStore } from '#lib/games.svelte.js';
+	import { autoImportDue, importLibraries } from '#lib/libraryImport.svelte.js';
 	import { ui, configTick, saveUi } from '#lib/settings.svelte.js';
 	import { couchMenu } from '#lib/couchStore.svelte.js';
 	import { modalCount } from '#lib/overlayModals.svelte.js';
@@ -1349,6 +1350,17 @@
 		api.publishGames($state.snapshot(gameStore.games)).catch(() => {});
 	});
 
+	// Library import on startup too, not only when game mode opens: a host that never opens
+	// game mode otherwise publishes none of its Steam / Epic / … games to clients. Once per
+	// app run (game mode then skips its own automatic run), a few seconds after boot.
+	onMount(() => {
+		if (isPopupOnly || isPip || isTabWin || !isTauri) return;
+		const t = setTimeout(() => {
+			if (autoImportDue()) void importLibraries();
+		}, 5000);
+		return () => clearTimeout(t);
+	});
+
 	// The capture's relative-mouse sensitivity follows the setting (startup + every change,
 	// from Settings or the session menu).
 	$effect(() => {
@@ -2075,7 +2087,8 @@
 		min-height: 0;
 		display: flex;
 		flex-direction: column;
-		overflow: auto;
+		overflow-x: hidden;
+		overflow-y: auto;
 		padding: 18px;
 		background:
 			radial-gradient(120% 80% at 50% -10%, var(--accent-soft) 0%, transparent 55%),
