@@ -3,6 +3,7 @@ import tr from './i18n/tr.json';
 import en from './i18n/en.json';
 import ru from './i18n/ru.json';
 import kk from './i18n/kk.json';
+import zh from './i18n/zh.json';
 import { sharedErrorKey, sharedHostErrorKey, sharedNoAccessKey } from './sharedMode';
 
 describe('shared mode error copy', () => {
@@ -30,7 +31,7 @@ describe('shared mode error copy', () => {
 			sharedNoAccessKey(false),
 			'shared.repairUnix'
 		];
-		for (const dict of [tr, en, ru, kk] as Record<string, string>[]) {
+		for (const dict of [tr, en, ru, kk, zh] as Record<string, string>[]) {
 			for (const k of keys) expect(dict[k], k).toBeTruthy();
 		}
 	});

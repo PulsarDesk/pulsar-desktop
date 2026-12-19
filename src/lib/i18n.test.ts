@@ -27,8 +27,8 @@ describe('i18n', () => {
 		expect(t('does.not.exist')).toBe('does.not.exist');
 	});
 
-	it('offers Turkish, English, Russian and Kazakh', () => {
-		expect(LANGS.map((l) => l.value).sort()).toEqual(['en', 'kk', 'ru', 'tr']);
+	it('offers Turkish, English, Russian, Kazakh and Simplified Chinese', () => {
+		expect(LANGS.map((l) => l.value).sort()).toEqual(['en', 'kk', 'ru', 'tr', 'zh']);
 	});
 
 	it('persists the choice and cycles through all languages via cycleLang', () => {
@@ -42,7 +42,23 @@ describe('i18n', () => {
 		cycleLang();
 		expect(i18n.lang).toBe('kk');
 		cycleLang();
+		expect(i18n.lang).toBe('zh');
+		cycleLang();
 		expect(i18n.lang).toBe('tr');
+	});
+
+	it('detects Simplified Chinese and respects language preference order', () => {
+		for (const code of ['zh', 'zh-CN', 'zh-Hans', 'zh-Hans-SG', 'zh_SG']) {
+			expect(detect([code])).toBe('zh');
+		}
+		expect(detect(['en-US', 'zh-CN'])).toBe('en');
+		expect(detect(['zh-Hant-TW', 'ru'])).toBe('ru');
+	});
+
+	it('loads the Chinese catalog and interpolates placeholders', () => {
+		setLang('zh');
+		expect(t('nav.settings')).toBe('设置');
+		expect(t('devices.minAgo', { n: 5 })).toBe('5 分钟前');
 	});
 
 	it('defaults a new install to English unless the OS language is shipped', () => {

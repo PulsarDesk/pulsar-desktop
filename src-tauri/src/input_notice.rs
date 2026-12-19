@@ -26,7 +26,7 @@
 //! [`WINDOW_REPEAT`]. The host toast is shown at most once per cause every [`TOAST_EVERY`]
 //! across all sessions.
 //!
-//! Strings live in `lang/{tr,en}.json` (`input.*`); an unknown cause token (a newer host)
+//! Strings live in `lang/{tr,en,zh}.json` (`input.*`); an unknown cause token (a newer host)
 //! falls back to the generic text.
 
 use std::collections::HashMap;
@@ -81,9 +81,9 @@ pub(crate) fn host_text(f: InputFailure) -> String {
 }
 
 /// The client's notice for the cause token `reason` the host reported.
-pub(crate) fn client_text(reason: &str, english: bool) -> String {
-	let title = crate::i18n::t_in("input.client.title", english);
-	let why = crate::i18n::t_in(reason_key(InputFailure::from_wire(reason), false), english);
+pub(crate) fn client_text(reason: &str, lang: &str) -> String {
+	let title = crate::i18n::t_in("input.client.title", lang);
+	let why = crate::i18n::t_in(reason_key(InputFailure::from_wire(reason), false), lang);
 	format!("{title}: {why}")
 }
 
@@ -475,10 +475,10 @@ mod tests {
 		}
 		keys.extend(["input.host.uinput_no_seat", "input.host.uinput_fixed"]);
 		for k in keys {
-			assert_ne!(crate::i18n::t_in(k, false), k, "tr missing {k}");
+			assert_ne!(crate::i18n::t_in(k, "tr"), k, "tr missing {k}");
 			assert_ne!(
-				crate::i18n::t_in(k, true),
-				crate::i18n::t_in(k, false),
+				crate::i18n::t_in(k, "en"),
+				crate::i18n::t_in(k, "tr"),
 				"en missing {k}"
 			);
 		}
@@ -486,18 +486,18 @@ mod tests {
 
 	#[test]
 	fn client_text_names_the_cause_and_tolerates_unknown_reasons() {
-		let s = client_text("mac_accessibility", false);
+		let s = client_text("mac_accessibility", "tr");
 		assert!(
-			s.starts_with(crate::i18n::t_in("input.client.title", false)),
+			s.starts_with(crate::i18n::t_in("input.client.title", "tr")),
 			"{s}"
 		);
 		assert!(
-			s.ends_with(crate::i18n::t_in("input.client.mac_accessibility", false)),
+			s.ends_with(crate::i18n::t_in("input.client.mac_accessibility", "tr")),
 			"{s}"
 		);
-		let s = client_text("from_the_future", true);
+		let s = client_text("from_the_future", "en");
 		assert!(
-			s.ends_with(crate::i18n::t_in("input.client.unavailable", true)),
+			s.ends_with(crate::i18n::t_in("input.client.unavailable", "en")),
 			"{s}"
 		);
 	}

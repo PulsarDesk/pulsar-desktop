@@ -185,9 +185,11 @@ fn shortfall_due(
 	}
 }
 
-/// The shortfall notice text in the UI language (`stream.shortfall`, English unless Turkish).
-fn shortfall_text(picked: &str, current: &str, english: bool) -> String {
-	crate::i18n::t_in("stream.shortfall", english).replace("{picked}", picked).replace("{current}", current)
+/// The shortfall notice text in the UI language (`stream.shortfall`).
+fn shortfall_text(picked: &str, current: &str, lang: &str) -> String {
+	crate::i18n::t_in("stream.shortfall", lang)
+		.replace("{picked}", picked)
+		.replace("{current}", current)
 }
 
 /// Hold the control session open full-duplex: forward input + side-channel data,
@@ -1166,7 +1168,7 @@ pub(super) async fn hold_session(
 								tracing::warn!(slot, %reason, "host has no virtual pad for this controller");
 								crate::play_notice::push(
 									id,
-									crate::pad_notice::client_text(slot, &reason, crate::i18n::lang() == "en"),
+									crate::pad_notice::client_text(slot, &reason, crate::i18n::lang()),
 								);
 							}
 							DataMsg::InputUnavailable { reason } => {
@@ -1178,7 +1180,7 @@ pub(super) async fn hold_session(
 								tracing::warn!(%reason, "host reports remote input does not reach its desktop");
 								crate::play_notice::push(
 									id,
-									crate::input_notice::client_text(&reason, crate::i18n::lang() == "en"),
+									crate::input_notice::client_text(&reason, crate::i18n::lang()),
 								);
 							}
 							DataMsg::FsEntries { path, entries } => {
@@ -1789,7 +1791,7 @@ pub(super) async fn hold_session(
 						if let Some((picked, current)) = shortfall {
 							shortfall_told = shortfall_key;
 							shortfall_told_at = Some(std::time::Instant::now());
-							let text = shortfall_text(&picked.label(), &current.label(), crate::i18n::lang() == "en");
+							let text = shortfall_text(&picked.label(), &current.label(), crate::i18n::lang());
 							tracing::info!(picked = %picked.label(), current = %current.label(), "pick shortfall → notice");
 							use std::io::Write as _;
 							let mut native = false;
@@ -2242,8 +2244,18 @@ mod kf_tests {
 
 	#[test]
 	fn shortfall_text_is_localized() {
-		assert_eq!(shortfall_text("1080p120", "720p60", false), "Bağlantı 1080p120 taşımıyor — 720p60 kullanılıyor");
-		assert_eq!(shortfall_text("1080p120", "720p60", true), "The connection can't carry 1080p120 — using 720p60");
+		assert_eq!(
+			shortfall_text("1080p120", "720p60", "zh"),
+			"网络无法承载 1080p120，已改用 720p60"
+		);
+		assert_eq!(
+			shortfall_text("1080p120", "720p60", "tr"),
+			"Bağlantı 1080p120 taşımıyor — 720p60 kullanılıyor"
+		);
+		assert_eq!(
+			shortfall_text("1080p120", "720p60", "en"),
+			"The connection can't carry 1080p120 — using 720p60"
+		);
 	}
 
 

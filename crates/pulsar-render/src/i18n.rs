@@ -1,23 +1,30 @@
-//! Native-renderer i18n: EVERY user-visible string lives in `lang/tr.json` +
-//! `lang/en.json` (compiled in via `include_str!`), keyed lookups via [`t`]. The
-//! renderer is a separate process, so the webview's i18n tables can't be shared —
-//! the app passes its `Config.language` as `--lang tr|en` and [`set_english`]
-//! selects the catalog. English is the default (no `--lang`, or anything but `tr`);
-//! missing keys fall back to English, then to the key itself so a typo is visible
-//! instead of silent.
+//! The renderer is a separate process. The app passes the UI language via
+//! --lang and missing strings fall back to English.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 static TR_JSON: &str = include_str!("../lang/tr.json");
 static EN_JSON: &str = include_str!("../lang/en.json");
+static ZH_JSON: &str = include_str!("../lang/zh.json");
 
-static ENGLISH: AtomicBool = AtomicBool::new(true);
+static LANGUAGE: AtomicU8 = AtomicU8::new(0);
+const EN: u8 = 0;
+const TR: u8 = 1;
+const ZH: u8 = 2;
 
-/// `--lang tr` → Turkish; anything else (or no `--lang`) stays English.
-pub fn set_english(en: bool) {
-	ENGLISH.store(en, Ordering::Relaxed);
+pub fn set_language(code: &str) {
+	let language = match code {
+		"zh" => ZH,
+		code if code.starts_with("tr") => TR,
+		_ => EN,
+	};
+	LANGUAGE.store(language, Ordering::Relaxed);
+}
+
+pub fn is_chinese() -> bool {
+	LANGUAGE.load(Ordering::Relaxed) == ZH
 }
 
 fn parse(json: &'static str) -> HashMap<&'static str, &'static str> {
@@ -45,16 +52,36 @@ fn en() -> &'static HashMap<&'static str, &'static str> {
 	T.get_or_init(|| parse(EN_JSON))
 }
 
-/// Localized string for `key` in the active language (TR → EN fallback → the key).
+fn zh() -> &'static HashMap<&'static str, &'static str> {
+	static T: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+	T.get_or_init(|| parse(ZH_JSON))
+}
+
+/// Look up a string in the active language, then English.
 pub fn t(key: &str) -> &'static str {
-	if !ENGLISH.load(Ordering::Relaxed) {
-		if let Some(s) = tr().get(key) {
-			return s;
-		}
+	let local = match LANGUAGE.load(Ordering::Relaxed) {
+		ZH => zh().get(key),
+		TR => tr().get(key),
+		_ => None,
+	};
+	if let Some(s) = local {
+		return s;
 	}
 	if let Some(s) = en().get(key) {
 		return s;
 	}
 	// Visible-but-safe fallback for a missing key.
 	Box::leak(key.to_string().into_boxed_str())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn chinese_covers_the_overlay() {
+		for key in en().keys() {
+			assert!(zh().contains_key(key), "missing zh translation for {key}");
+		}
+	}
 }

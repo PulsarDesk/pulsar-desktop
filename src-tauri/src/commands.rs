@@ -45,7 +45,11 @@ pub(crate) async fn set_config(
 	state: State<'_, AppState>,
 	mut config: Config,
 ) -> Result<(), String> {
-	crate::i18n::set_lang(&config.language);
+	// Config only represents English and Turkish. Saving an unrelated setting
+	// must not overwrite the active Chinese UI with its English fallback.
+	if crate::i18n::lang() != "zh" {
+		crate::i18n::set_lang(&config.language);
+	}
 	// The one-time password can only be off while a connect password is set; removing the
 	// password turns it back on (the UI applies the same rule, this is the backstop).
 	config.enforce_otp_rule();
@@ -58,25 +62,21 @@ pub(crate) async fn set_config(
 	config.save(config_path(&app)).map_err(|e| e.to_string())
 }
 
-/// Set the UI language from the frontend's switcher. The webview's i18n lives in
-/// localStorage and was never reflected here, so everything Rust renders (tray,
-/// host strings, the native overlay's `--lang`) stayed on `Config.language`'s
-/// default — an English UI still got a Turkish in-session overlay. Persisted into
-/// the config so child processes and the next launch agree.
+/// Keep native messages and the overlay in sync with the webview. The UI
+/// stores its exact locale in localStorage and the splash hint.
 #[tauri::command]
 pub(crate) async fn set_language(
 	app: AppHandle,
 	state: State<'_, AppState>,
 	lang: String,
 ) -> Result<(), String> {
-	// The Rust side has Turkish + English catalogs only: a Russian / Kazakh UI gets English
-	// (it used to get Turkish — tray, overlay, the received-files folder name).
+	crate::i18n::set_ui_language(&lang);
+	// Keep the two-value config readable by existing core versions.
 	let language = if lang == "tr" {
 		pulsar_core::config::Language::Tr
 	} else {
 		pulsar_core::config::Language::En
 	};
-	crate::i18n::set_lang(&language);
 	let cfg = {
 		let mut g = state.config.lock().unwrap();
 		if g.language == language {

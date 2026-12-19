@@ -1198,6 +1198,31 @@ pub fn parse_displays(s: &str) -> Vec<(u32, String)> {
 		.collect()
 }
 
+/// egui's bundled fonts lack Chinese glyphs. Load a system CJK font only
+/// for the Chinese overlay. Fall back to English if no font is available.
+fn chinese_font() -> Option<Vec<u8>> {
+	#[cfg(windows)]
+	{
+		let dir = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+		["msyh.ttc", "simsun.ttc", "msjh.ttc"]
+			.iter()
+			.find_map(|face| std::fs::read(dir.join(face)).ok())
+	}
+	#[cfg(not(windows))]
+	{
+		[
+			"/System/Library/Fonts/PingFang.ttc",
+			"/System/Library/Fonts/STHeiti Light.ttc",
+			"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+		]
+		.iter()
+		.find_map(|face| std::fs::read(face).ok())
+	}
+}
+
 pub fn apply_theme(ctx: &egui::Context) {
 	// Install the Phosphor icon font into egui's fonts BEFORE any frame tessellates, so its
 	// glyphs land in the font atlas. This is the single shared font-setup point — every backend
@@ -1217,6 +1242,19 @@ pub fn apply_theme(ctx: &egui::Context) {
 	);
 	if let Some(keys) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
 		keys.insert(1, "phosphor".into());
+	}
+	if crate::i18n::is_chinese() {
+		if let Some(data) = chinese_font() {
+			fonts.font_data.insert(
+				"cjk".into(),
+				std::sync::Arc::new(egui::FontData::from_owned(data)),
+			);
+			for names in fonts.families.values_mut() {
+				names.push("cjk".into());
+			}
+		} else {
+			crate::i18n::set_language("en");
+		}
 	}
 	ctx.set_fonts(fonts);
 

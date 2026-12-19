@@ -825,10 +825,14 @@ mod tests {
 		assert_eq!(notice_key(Switch::RouteOff { restore: false }, true), None);
 		assert_eq!(notice_key(Switch::Plugged, false), None);
 		for k in ["ds5.headset.on", "ds5.headset.off", "ds5.headset.player"] {
-			assert_ne!(crate::i18n::t_in(k, true), k, "{k} missing from lang/en.json");
 			assert_ne!(
-				crate::i18n::t_in(k, true),
-				crate::i18n::t_in(k, false),
+				crate::i18n::t_in(k, "en"),
+				k,
+				"{k} missing from lang/en.json"
+			);
+			assert_ne!(
+				crate::i18n::t_in(k, "en"),
+				crate::i18n::t_in(k, "tr"),
 				"{k} missing from lang/tr.json"
 			);
 		}
