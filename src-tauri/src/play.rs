@@ -47,46 +47,9 @@ pub(crate) struct ResidentRender {
 	pub(crate) game_mode: bool,
 }
 
-/// "Otomatik" audio quality: the highest the path carries. Raw (~1.6 Mbit/s, no concealment to
-/// speak of) only on a LAN the probe measured with plenty of room and a host that can send it;
-/// High Opus (320 kb/s) once the probe saw a few Mbit/s â€” or on a LAN without a probe (older
-/// host); Standard (128 kb/s) otherwise.
-///
-/// Never Raw when this client reaches the host over Wi-Fi (`wifi`): L16 has no codec
-/// concealment, and Wi-Fi loses and reorders in bursts (hidden-gaps 1.11a). The user can still
-/// pick "raw" by hand.
-pub(crate) fn auto_audio_quality(
-	probe_kbps: Option<u32>,
-	path: crate::adapt_memory::PathClass,
-	host_raw: bool,
-	wifi: bool,
-) -> pulsar_core::audio::AudioQuality {
-	use crate::adapt_memory::PathClass;
-	use pulsar_core::audio::AudioQuality;
-	match probe_kbps {
-		Some(k) if host_raw && !wifi && path == PathClass::Lan && k >= 15_000 => AudioQuality::Raw,
-		Some(k) if k >= 3_000 => AudioQuality::High,
-		None if path == PathClass::Lan => AudioQuality::High,
-		_ => AudioQuality::Standard,
-	}
-}
-
-/// A Settings / session-menu preference â†’ what to ask the host for. `raw` falls back to High on
-/// a host that can't send it; anything else (incl. `auto`) takes the [`auto_audio_quality`] pick.
-pub(crate) fn audio_quality_for(
-	pref: &str,
-	auto: pulsar_core::audio::AudioQuality,
-	host_raw: bool,
-) -> pulsar_core::audio::AudioQuality {
-	use pulsar_core::audio::AudioQuality;
-	match pref {
-		"standard" => AudioQuality::Standard,
-		"high" => AudioQuality::High,
-		"raw" if host_raw => AudioQuality::Raw,
-		"raw" => AudioQuality::High,
-		_ => auto,
-	}
-}
+/// "Auto" audio quality and a Settings pick → what to ask the host for (shared with the mobile
+/// and PS5 clients; see `pulsar_core::audio::{auto_quality, quality_for}`).
+pub(crate) use pulsar_core::audio::{auto_quality as auto_audio_quality, quality_for as audio_quality_for};
 
 /// Whether this client advertises the cursor side-channel ([`StreamReq::cursor_external`]):
 /// it tells the host the client can draw the host pointer itself, so the host may use the
@@ -2848,35 +2811,3 @@ mod tests {
 /// The adaptive controller's ceiling when neither the user nor the transport set one (shared
 /// with the mobile client; see `pulsar_core::adapt::caps`).
 pub(crate) use pulsar_core::adapt::caps::auto_cap_kbps;
-
-#[cfg(test)]
-mod audio_quality_tests {
-	use super::{audio_quality_for, auto_audio_quality};
-	use crate::adapt_memory::PathClass;
-	use pulsar_core::audio::AudioQuality::{High, Raw, Standard};
-
-	#[test]
-	fn auto_takes_the_highest_the_path_carries() {
-		assert_eq!(auto_audio_quality(Some(18_920), PathClass::Lan, true, false), Raw);
-		// The same LAN over this client's Wi-Fi: High Opus, never L16.
-		assert_eq!(auto_audio_quality(Some(18_920), PathClass::Lan, true, true), High);
-		// No raw-capable host, or not a LAN, or a thin LAN: Opus.
-		assert_eq!(auto_audio_quality(Some(18_920), PathClass::Lan, false, false), High);
-		assert_eq!(auto_audio_quality(Some(18_920), PathClass::Wan, true, false), High);
-		assert_eq!(auto_audio_quality(Some(9_000), PathClass::Lan, true, false), High);
-		assert_eq!(auto_audio_quality(Some(2_000), PathClass::Relay, true, false), Standard);
-		// An older host has no probe: a LAN still gets High, anything else Standard.
-		assert_eq!(auto_audio_quality(None, PathClass::Lan, false, false), High);
-		assert_eq!(auto_audio_quality(None, PathClass::Relay, false, false), Standard);
-	}
-
-	#[test]
-	fn a_pick_wins_over_auto_and_raw_needs_the_host() {
-		assert_eq!(audio_quality_for("auto", Raw, true), Raw);
-		assert_eq!(audio_quality_for("standard", Raw, true), Standard);
-		assert_eq!(audio_quality_for("high", Standard, true), High);
-		assert_eq!(audio_quality_for("raw", Standard, true), Raw);
-		assert_eq!(audio_quality_for("raw", Standard, false), High);
-		assert_eq!(audio_quality_for("???", High, true), High);
-	}
-}
