@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use pulsar_core::input::ds5::bt_audio::SpeakerOut;
 use pulsar_core::input::ds5::haptics::Frame;
 use pulsar_core::input::ds5::mic::{mono_to_stereo, MicAnnouncer, MicSeq, MIC_FRAME};
+use pulsar_core::input::ds5::pacing::ChangeOrRefresh;
 use pulsar_core::input::ds5::report::SetState;
 use pulsar_core::input::ds5::virtual_pad::{local_mac, Ds5HostEvent, VirtualDs5Config};
 use pulsar_core::input::ds5::wire::{Ds5Media, Ds5Report};
@@ -37,8 +38,6 @@ use super::host_duo::HostPad;
 
 /// Same cap as the ViGEm pads (`MAX_PADS` in host.rs).
 const MAX_SLOTS: u8 = 4;
-/// Re-send the output state this often even if unchanged (session datagrams can drop).
-const STATE_REFRESH: Duration = Duration::from_millis(500);
 /// Wait this long after a slot's first report before plugging its virtual pad in. The
 /// first report comes right at session start, while the host is opening its audio
 /// capture; a new USB audio device appearing then made the process-loopback activation
@@ -479,7 +478,9 @@ impl Forwarder {
 		};
 		let mut state = SetState::default();
 		let mut volume = Volume::default();
-		let mut sent: Option<(SetState, Instant)> = None;
+		// Re-send the output state every `STATE_REFRESH` even if unchanged (session
+		// datagrams can drop).
+		let mut sent: ChangeOrRefresh<SetState> = ChangeOrRefresh::default();
 		let mut haptics: VecDeque<Frame> = VecDeque::new();
 		let mut opus_q: VecDeque<Option<Vec<u8>>> = VecDeque::new();
 		let mut speaker_on = false;
@@ -551,12 +552,9 @@ impl Forwarder {
 			if have_state {
 				let mut merged = state;
 				volume.merge(&mut merged);
-				let due = match sent {
-					Some((last, at)) => last != merged || at.elapsed() >= STATE_REFRESH,
-					None => true,
-				};
-				if due {
-					sent = Some((merged, Instant::now()));
+				let now = Instant::now();
+				if sent.due(&merged, now) {
+					sent.mark_sent(merged, now);
 					let msg = DataMsg::Ds5Output {
 						slot: self.slot,
 						report: merged.0.to_vec(),

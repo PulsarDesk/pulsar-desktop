@@ -6,18 +6,7 @@
 use pulsar_core::input::PadFailure;
 
 fn reason_key(f: PadFailure, host: bool) -> &'static str {
-	match (f, host) {
-		(PadFailure::MacEntitlement, false) => "pad.client.mac_entitlement",
-		(PadFailure::MacUnsupported, false) => "pad.client.mac_unsupported",
-		(PadFailure::VigemMissing, false) => "pad.client.vigem_missing",
-		(PadFailure::UinputDenied, false) => "pad.client.uinput_denied",
-		(PadFailure::Other, false) => "pad.client.unavailable",
-		(PadFailure::MacEntitlement, true) => "pad.host.mac_entitlement",
-		(PadFailure::MacUnsupported, true) => "pad.host.mac_unsupported",
-		(PadFailure::VigemMissing, true) => "pad.host.vigem_missing",
-		(PadFailure::UinputDenied, true) => "pad.host.uinput_denied",
-		(PadFailure::Other, true) => "pad.host.unavailable",
-	}
+	f.notice_key(host)
 }
 
 /// The host's toast line (active language).

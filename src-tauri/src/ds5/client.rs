@@ -29,8 +29,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pulsar_core::input::ds5::degrade::Ds5Prefs;
+use pulsar_core::input::ds5::pacing::InputPacer;
 use pulsar_core::input::ds5::pad::{Pad, PadInput};
-use pulsar_core::input::ds5::report::{SetState, PID_DUALSENSE, PID_DUALSENSE_EDGE};
+use pulsar_core::input::ds5::report::{
+	released, triggers_off, SetState, PID_DUALSENSE, PID_DUALSENSE_EDGE,
+};
 use pulsar_core::input::ds5::wire::{Ds5Media, Ds5Report, Ds5Transport};
 use pulsar_core::input::ds5::Ds5Features;
 use pulsar_core::service::{DataMsg, InputEvent};
@@ -39,27 +42,6 @@ use super::client_audio::{MediaTx, PadAudio};
 use super::headset::{notice_key, notice_text as headset_notice, PadHeadset};
 use super::hid::{enumerate, Ds5Device, SdlHid};
 use super::policy::{notice_text, PadPolicy};
-
-/// `r` with every control let go — sticks centred, triggers, buttons (PS / touchpad click /
-/// mute included) and both touch points up. Motion + timestamps stay as read, so the host
-/// sees a pad lying still rather than a jump.
-fn released(r: Ds5Report) -> Ds5Report {
-	let mut s = r.0;
-	s[0..4].fill(0x80); // LX LY RX RY
-	s[4] = 0; // L2
-	s[5] = 0; // R2
-	s[7] = 0x08; // hat neutral, no face buttons
-	s[8] = 0; // L1 R1 L2 R2 create options L3 R3
-	s[9] = 0; // PS, touchpad click, mute (+ Edge paddles / Fn)
-	s[32] |= 0x80; // touch point 0 lifted
-	s[36] |= 0x80; // touch point 1 lifted
-	Ds5Report(s)
-}
-
-/// Least gap between two `Ds5Input` sends (250 Hz).
-const INPUT_GAP: Duration = Duration::from_millis(4);
-/// Send the input at least this often even if unchanged (keepalive, like `GamepadSlot`).
-const INPUT_KEEPALIVE: Duration = Duration::from_secs(1);
 
 enum Cmd {
 	Output(SetState),
@@ -322,16 +304,6 @@ fn find_device(path: Option<&CString>) -> Option<Ds5Device> {
 	(devs.len() == 1).then(|| devs[0].clone())
 }
 
-/// A state that releases both adaptive triggers.
-fn triggers_off() -> SetState {
-	let mut s = SetState::default();
-	s.0[0] = pulsar_core::input::ds5::report::flag::B0_RIGHT_TRIGGER
-		| pulsar_core::input::ds5::report::flag::B0_LEFT_TRIGGER;
-	s.0[10] = 0x05;
-	s.0[21] = 0x05;
-	s
-}
-
 struct PadCtx {
 	uuid: String,
 	slot: u8,
@@ -398,7 +370,8 @@ impl PadCtx {
 			PadHeadset::new(self.play_id, slot, self.uuid.clone(), self.dev.transport);
 		let mut buf = [0u8; 600];
 		let mut latest: Option<Ds5Report> = None;
-		let mut sent: Option<(Ds5Report, Instant)> = None;
+		// `Ds5Input` pacing: ≤ 250 Hz (`INPUT_GAP`), 1 s keepalive while unchanged.
+		let mut sent: InputPacer<Ds5Report> = InputPacer::default();
 		let mut last_log = Instant::now();
 		// Media arrival jitter (diagnostics): slots per window and the longest gap.
 		let (mut media_n, mut media_gap_max, mut media_last) =
@@ -490,19 +463,13 @@ impl PadCtx {
 			let hold = !crate::focus_gate::pad_forward_allowed() || crate::focus_gate::overlay_open(self.play_id);
 			let gated = hold.then(|| latest.map(released)).flatten();
 			if let Some(r) = gated.or(latest) {
-				let due = match sent {
-					Some((last, at)) => {
-						at.elapsed() >= INPUT_GAP && (last != r || at.elapsed() >= INPUT_KEEPALIVE)
-					}
-					None => true,
-				};
-				if due
+				if sent.due(&r, Instant::now())
 					&& self
 						.input_tx
 						.try_send(InputEvent::Ds5Input { slot, report: r })
 						.is_ok()
 				{
-					sent = Some((r, Instant::now()));
+					sent.mark_sent(r, Instant::now());
 				}
 			}
 			if last_log.elapsed() > Duration::from_secs(10) {
@@ -524,7 +491,7 @@ impl PadCtx {
 		// The host's virtual pad keeps its last input: let every control go there first, so
 		// a button held when this session stops driving (tab switch, pad handed to another
 		// session) doesn't stay pressed on that host.
-		if let Some(r) = sent.map(|(r, _)| r) {
+		if let Some(r) = sent.last() {
 			let _ = self.input_tx.try_send(InputEvent::Ds5Input {
 				slot,
 				report: released(r),
@@ -542,37 +509,6 @@ impl PadCtx {
 		let _ = pad.poll(Instant::now() + Duration::from_millis(10), &mut hid);
 		crate::controllers::clear_ds5_input(&self.dev.path);
 		tracing::info!(slot, "ds5 client: pad released");
-	}
-}
-
-#[cfg(test)]
-mod focus_tests {
-	use super::released;
-	use pulsar_core::input::ds5::report::STATE_LEN;
-	use pulsar_core::input::ds5::wire::Ds5Report;
-
-	#[test]
-	fn released_report_lets_every_control_go() {
-		let mut s = [0u8; STATE_LEN];
-		s[0..4].copy_from_slice(&[0x00, 0xff, 0x10, 0xe0]); // sticks deflected
-		s[4] = 0xff; // L2
-		s[5] = 0x80; // R2
-		s[6] = 0x42; // sequence counter
-		s[7] = 0x20 | 0x02; // cross + hat right
-		s[8] = 0x03; // L1 R1
-		s[9] = 0x01; // PS
-		s[15] = 0x55; // gyro byte
-		s[32] = 0x05; // touch 0 down (bit 7 clear)
-		s[36] = 0x86; // touch 1 already up
-		let r = released(Ds5Report(s)).0;
-		assert_eq!(&r[0..4], &[0x80; 4]);
-		assert_eq!((r[4], r[5]), (0, 0));
-		assert_eq!(r[7], 0x08, "hat neutral, no face buttons");
-		assert_eq!((r[8], r[9]), (0, 0));
-		assert_eq!(r[32] & 0x80, 0x80);
-		assert_eq!(r[36], 0x86);
-		assert_eq!((r[6], r[15]), (0x42, 0x55), "counter + motion untouched");
-		assert_eq!(released(Ds5Report(r)).0, r, "idempotent");
 	}
 }
 
