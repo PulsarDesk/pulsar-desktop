@@ -596,7 +596,7 @@ pub(crate) async fn start_remote_play(
 									"caps codecs={} encoders={} codec={} encoder={} conn={} displays={} curlabel={} watch={}",
 									allowed.join(","),
 									host_caps.encoders.join(","),
-									codec,
+									codec_pick,
 									enc,
 									if transport == "relay" { "Relay" } else { "P2P" },
 									fmt_displays(&host_caps.displays),

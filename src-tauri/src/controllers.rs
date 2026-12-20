@@ -25,6 +25,8 @@ use std::time::Duration;
 use pulsar_core::input::touchpad_mouse::{
     ds5_usb_touch, finger_from_normalized, TouchFrame, SDL_DS4_Y_SCALE, SDL_DS5_Y_SCALE,
 };
+use pulsar_core::input::ds5::report::usb_report_to_gamepad_state;
+use pulsar_core::input::rumble_strength;
 use pulsar_core::input::{button, vid_pid_from_sdl_guid, GamepadKind, GamepadState};
 use sdl3_sys::events::{
     SDL_PollEvent, SDL_WaitEventTimeout, SDL_Event, SDL_EVENT_GAMEPAD_ADDED,
@@ -231,7 +233,7 @@ pub fn set_ds5_input(path: &CStr, usb_input: &[u8; 64]) {
     ds5_override_map()
         .lock()
         .unwrap()
-        .insert(path_key(path), (ds5_usb_to_state(usb_input), ds5_usb_touch(usb_input)));
+        .insert(path_key(path), (usb_report_to_gamepad_state(usb_input), ds5_usb_touch(usb_input)));
 }
 
 /// The passthrough let go of the pad: SDL's own reading applies again.
@@ -246,37 +248,6 @@ fn ds5_override(path: Option<&std::ffi::CString>) -> Option<(GamepadState, Touch
         return None;
     }
     m.get(&path_key(p)).copied()
-}
-
-/// A DualSense USB input report (0x01) as [`GamepadState`], with SDL's mapping (cross = A,
-/// circle = B, square = X, triangle = Y, create = BACK, options = START, PS = GUIDE).
-pub fn ds5_usb_to_state(r: &[u8; 64]) -> GamepadState {
-    let mut st = GamepadState::default();
-    let axis = |v: u8| ((v as i32 - 128) * 256).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-    st.left_x = axis(r[1]);
-    st.left_y = axis(r[2]).saturating_neg();
-    st.right_x = axis(r[3]);
-    st.right_y = axis(r[4]).saturating_neg();
-    st.left_trigger = r[5];
-    st.right_trigger = r[6];
-    let (b0, b1, b2) = (r[8], r[9], r[10]);
-    let hat = b0 & 0x0F;
-    st.set(button::DPAD_UP, matches!(hat, 7 | 0 | 1));
-    st.set(button::DPAD_RIGHT, matches!(hat, 1..=3));
-    st.set(button::DPAD_DOWN, matches!(hat, 3..=5));
-    st.set(button::DPAD_LEFT, matches!(hat, 5..=7));
-    st.set(button::X, b0 & 0x10 != 0);
-    st.set(button::A, b0 & 0x20 != 0);
-    st.set(button::B, b0 & 0x40 != 0);
-    st.set(button::Y, b0 & 0x80 != 0);
-    st.set(button::LB, b1 & 0x01 != 0);
-    st.set(button::RB, b1 & 0x02 != 0);
-    st.set(button::BACK, b1 & 0x10 != 0);
-    st.set(button::START, b1 & 0x20 != 0);
-    st.set(button::L3, b1 & 0x40 != 0);
-    st.set(button::R3, b1 & 0x80 != 0);
-    st.set(button::GUIDE, b2 & 0x01 != 0);
-    st
 }
 
 /// PER-CONTROLLER vibration strength, keyed by pad uuid (SDL GUID hex): 0 = off, 1 = weak,
@@ -396,8 +367,8 @@ pub fn kbm_any_lock() -> bool {
 }
 
 /// The vibration level (0..3) for a pad uuid, defaulting to medium (2) when unset.
-fn rumble_level_for(uuid: &str) -> u32 {
-    rumble_map().lock().unwrap().get(uuid).copied().unwrap_or(2) as u32
+fn rumble_level_for(uuid: &str) -> u8 {
+    rumble_map().lock().unwrap().get(uuid).copied().unwrap_or(rumble_strength::DEFAULT_LEVEL)
 }
 
 /// The vibration level (0..3) for a pad uuid (medium = 2 when unset), for the DualSense
@@ -409,12 +380,7 @@ pub fn rumble_level(uuid: &str) -> u8 {
 /// A pad's vibration level as a token ("off"/"weak"/"medium"/"strong") — the form the
 /// overlay's `ctrls` line carries per pad and its seg-button highlight uses.
 pub fn rumble_token_for(uuid: &str) -> &'static str {
-    match rumble_map().lock().unwrap().get(uuid).copied().unwrap_or(2) {
-        0 => "off",
-        1 => "weak",
-        3 => "strong",
-        _ => "medium",
-    }
+    rumble_strength::token(rumble_level_for(uuid))
 }
 
 /// The process-global SDL controller manager, started on first call. `None` if SDL's
@@ -746,8 +712,8 @@ fn apply_rumble(open: &HashMap<u32, OpenPad>, cmd: &RumbleCmd) {
     } else {
         rumble_level_for(&pad.uuid)
     };
-    let low = (((cmd.large as u32) << 8) * lvl / 3) as u16;
-    let high = (((cmd.small as u32) << 8) * lvl / 3) as u16;
+    let low = rumble_strength::scale_u16(cmd.large, lvl);
+    let high = rumble_strength::scale_u16(cmd.small, lvl);
     let ok = unsafe { SDL_RumbleGamepad(pad.ptr, low, high, cmd.dur_ms.unwrap_or(RUMBLE_MS)) };
     tracing::debug!(slot = cmd.slot, name = %pad.name, large = cmd.large, small = cmd.small, lvl, ok, "rumble: SDL_RumbleGamepad");
 }
@@ -784,33 +750,6 @@ fn unique_uuid(
 /// Lowercase-hex of an SDL GUID's 16 bytes — the stable device key (matches gilrs `uuid()`).
 fn guid_hex(g: &SDL_GUID) -> String {
     g.data.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[cfg(test)]
-mod ds5_tests {
-    use super::*;
-
-    #[test]
-    fn ds5_report_maps_like_sdl() {
-        let mut r = [0u8; 64];
-        r[0] = 0x01;
-        r[1..5].copy_from_slice(&[128, 0, 255, 128]);
-        r[5] = 10;
-        r[6] = 200;
-        r[8] = 0x20 | 0x02; // cross + d-pad right
-        r[9] = 0x20; // options
-        r[10] = 0x01; // PS
-        let st = ds5_usb_to_state(&r);
-        assert_eq!(st.left_x, 0);
-        assert!(st.left_y > 30_000, "stick pushed up = up-positive");
-        assert!(st.right_x > 30_000);
-        assert_eq!((st.left_trigger, st.right_trigger), (10, 200));
-        assert!(st.is_pressed(button::A) && st.is_pressed(button::DPAD_RIGHT));
-        assert!(st.is_pressed(button::START) && st.is_pressed(button::GUIDE));
-        assert!(!st.is_pressed(button::DPAD_UP) && !st.is_pressed(button::B));
-        r[8] = 0x08; // hat released
-        assert_eq!(ds5_usb_to_state(&r).buttons & (button::DPAD_UP | button::DPAD_DOWN), 0);
-    }
 }
 
 /// A Bluetooth address from a pad serial: 12 hex digits, with or without `:` / `-`
