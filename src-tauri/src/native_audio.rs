@@ -546,6 +546,11 @@ const GAIN_PER_MS: f32 = 0.0005;
 /// repeat inside `EASE_QUIET` keep the raise. A wired LAN session never goes past
 /// `LAN_MAX_TARGET_MS` (a Wi-Fi client keeps `MAX_TARGET_MS`, see `start`).
 const DRY_STEP_MS: f32 = 10.0;
+/// A queue below this is a dry one. Not 0: while the rate correction is active (ratio ≠ 1.0)
+/// SDL's resampler keeps a few input frames back, so the queued count never reaches 0 and an
+/// empty queue read as 0.1–0.9 ms — the device played silence (crackle) and `dry` stayed 0,
+/// so the target never grew (measured 2026-12-20: q_ms "0-50" every window, dry=0).
+const DRY_MS: f32 = 1.0;
 const DRY_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_TARGET_MS: f32 = 120.0;
 const LAN_MAX_TARGET_MS: f32 = 60.0;
@@ -759,7 +764,7 @@ impl SdlOut {
 			self.last_drain = now;
 		}
 		self.last_push = now;
-		if self.playing && before <= 0.0 {
+		if self.playing && before < DRY_MS {
 			// Ran dry: the device has been playing silence — a crackle. Buffer more (once per
 			// burst, see DRY_DEBOUNCE).
 			self.stats.dry += 1;

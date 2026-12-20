@@ -870,7 +870,7 @@
 	"settings.relayLocalNote": "Bu cihazda relay çalışırken kullanılmaz.",
 	"settings.connectPwBlocked": "Gözetimsiz erişim açıkken kullanılmaz: gözetimsiz bağlantılar kimlik doğrulamayı tamamen atlar, bu yüzden hiçbir şifre sorulmaz.",
 	"ds5.enabled": "DualSense özelliklerini kullan",
-	"ds5.enabledDesc": "Adaptif tetik, HD titreşim, kol hoparlörü ve ışık çubuğu karşıdaki oyuna iletilir. Kapalıyken kol sıradan bir oyun kolu gibi iletilir. Bir sonraki bağlantıda geçerli olur.",
+	"ds5.enabledDesc": "Adaptif tetik, HD titreşim, kol hoparlörü, ışık çubuğu ve kulaklık girişi karşıdaki oyuna iletilir. Kapalıyken kol sıradan bir oyun kolu gibi iletilir. Bir sonraki bağlantıda geçerli olur.",
 	"ds5.modesHint": "Otomatik: açık, bağlantı zayıflarsa kısılabilir · Açık: hep açık · Kapalı: kapalı.",
 	"ds5.triggers": "Adaptif tetik",
 	"ds5.haptics": "HD titreşim",

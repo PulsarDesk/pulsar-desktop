@@ -1035,6 +1035,23 @@ fn res_opts() -> [(&'static str, &'static str); 5] {
 		("4K", "4K"),
 	]
 }
+/// The resolution row's key for `cur`: the saved pick may be a preset ("1080p") while the row
+/// lists the host's modes ("1920x1080"), or the other way round.
+fn res_row_key<'a>(cur: &'a str, opts: &[(&'a str, &'a str)]) -> &'a str {
+	if opts.iter().any(|(v, _)| *v == cur) {
+		return cur;
+	}
+	const ALIAS: [(&str, &str); 4] =
+		[("720p", "1280x720"), ("1080p", "1920x1080"), ("1440p", "2560x1440"), ("4K", "3840x2160")];
+	ALIAS
+		.iter()
+		.find_map(|&(p, wh)| {
+			let other = if cur == p { wh } else if cur == wh { p } else { return None };
+			opts.iter().find(|(v, _)| *v == other).map(|(v, _)| *v)
+		})
+		.unwrap_or(cur)
+}
+
 fn fps_opts() -> [(&'static str, &'static str); 4] {
 	[("auto", t("auto")), ("30", "30"), ("60", "60"), ("120", "120")]
 }
@@ -2240,7 +2257,7 @@ fn draw_stream(
 	// "Otomatik" rows say what the automatic choice is right now: "Otomatik · 60 fps".
 	let codec_cur = staged(deferred, "codec", &st.codec);
 	let enc_cur = staged(deferred, "encoder", &st.encoder);
-	let res_cur = staged(deferred, "res", &st.res);
+	let res_cur = res_row_key(staged(deferred, "res", &st.res), res);
 	let fps_cur = staged(deferred, "fps", &st.fps_sel);
 	let target_mbit = host_parts(st).1.map(|v| format!("{v:.0} Mbit")).unwrap_or_default();
 	let codecs_l = auto_now(&codecs, codec_cur, &stream_codec(st));

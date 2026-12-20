@@ -58,7 +58,8 @@ pub enum Tap {
 	/// Send it to each pad that carries this session's audio.
 	Pads(Vec<SyncSender<Vec<f32>>>),
 	/// Drop it: headphones are in a pad but its route is shed (or a pad of another
-	/// session has them): no sound anywhere else.
+	/// session has them and this session plays on the same output, not on a split pane's
+	/// own one): no sound anywhere else.
 	Silent,
 }
 
@@ -101,9 +102,14 @@ fn with<R>(f: impl FnOnce(&mut Routes) -> R) -> R {
 
 /// The player's decision for one packet of play session `play_id`.
 pub fn tap(play_id: u64) -> Tap {
+	// Read before taking the route lock (it has its own lock).
+	let own_output = crate::audio_devices::play_speaker(play_id)
+		.is_some_and(|n| n != crate::audio_devices::MUTED);
 	with(|r| match r.claims.get(&play_id) {
 		Some(c) if !c.is_empty() => Tap::Pads(c.values().map(|c| c.tx.clone()).collect()),
 		_ if r.silencers.is_empty() => Tap::Local,
+		// Only another session's pad has headphones in: a pane with its own output keeps it.
+		_ if own_output && !r.silencers.iter().any(|(p, _)| *p == play_id) => Tap::Local,
 		_ => Tap::Silent,
 	})
 }
@@ -494,14 +500,24 @@ impl Drop for PadHeadset {
 	}
 }
 
-/// The user notice for a switch, if any: an i18n key and whether to name the pad.
-pub fn notice_key(s: Switch, was_routed: bool) -> Option<&'static str> {
-	match s {
-		Switch::RouteOn => Some("ds5.headset.on"),
-		// Shed: auto-degrade has its own notice. Plain unplug without a route: nothing.
-		Switch::RouteOff { restore: true } if was_routed => Some("ds5.headset.off"),
-		_ => None,
-	}
+/// The user notices for one tick's switches (i18n keys). `was_shed` = the route was shed
+/// by auto-degrade before this tick: its restore has its own notice.
+pub fn notice_keys(switches: &[Switch], was_routed: bool, was_shed: bool) -> Vec<&'static str> {
+	let unplugged = switches.contains(&Switch::Unplugged);
+	switches
+		.iter()
+		.filter_map(|s| match s {
+			Switch::RouteOn if !was_shed => Some("ds5.headset.on"),
+			// Shed: auto-degrade has its own notice. Plain unplug without a route: nothing.
+			// Still plugged (the jack setting was turned off): not "unplugged".
+			Switch::RouteOff { restore: true } if was_routed => Some(if unplugged {
+				"ds5.headset.off"
+			} else {
+				"ds5.headset.disabled"
+			}),
+			_ => None,
+		})
+		.collect()
 }
 
 /// The notice text; names the pad ("· Oyuncu 2") when the session drives more than one.
@@ -549,6 +565,10 @@ mod tests {
 		// Another session while a pad is silencing: dropped.
 		with(|r| r.silencers.insert((id, 0)));
 		assert!(matches!(tap(id + 1), Tap::Silent));
+		// ...unless that session's split pane has its own output.
+		crate::audio_devices::set_play_speaker(id + 1, "Pane 2 speakers");
+		assert!(matches!(tap(id + 1), Tap::Local));
+		crate::audio_devices::set_play_speaker(id + 1, "");
 		drop(rx);
 		assert!(!send(&t[0], &[0.0]), "pad thread gone");
 		with(|r| {
@@ -816,15 +836,23 @@ mod tests {
 
 	#[test]
 	fn notices() {
-		assert_eq!(notice_key(Switch::RouteOn, false), Some("ds5.headset.on"));
+		let off = Switch::RouteOff { restore: true };
+		assert_eq!(notice_keys(&[Switch::RouteOn], false, false), vec!["ds5.headset.on"]);
+		assert!(notice_keys(&[Switch::RouteOn], false, true).is_empty(), "restore has its own");
 		assert_eq!(
-			notice_key(Switch::RouteOff { restore: true }, true),
-			Some("ds5.headset.off")
+			notice_keys(&[Switch::Unplugged, off], true, false),
+			vec!["ds5.headset.off"]
 		);
-		assert_eq!(notice_key(Switch::RouteOff { restore: true }, false), None);
-		assert_eq!(notice_key(Switch::RouteOff { restore: false }, true), None);
-		assert_eq!(notice_key(Switch::Plugged, false), None);
-		for k in ["ds5.headset.on", "ds5.headset.off", "ds5.headset.player"] {
+		assert_eq!(notice_keys(&[off], true, false), vec!["ds5.headset.disabled"]);
+		assert!(notice_keys(&[off], false, false).is_empty());
+		assert!(notice_keys(&[Switch::RouteOff { restore: false }], true, false).is_empty());
+		assert!(notice_keys(&[Switch::Plugged], false, false).is_empty());
+		for k in [
+			"ds5.headset.on",
+			"ds5.headset.off",
+			"ds5.headset.disabled",
+			"ds5.headset.player",
+		] {
 			assert_ne!(crate::i18n::t_in(k, true), k, "{k} missing from lang/en.json");
 			assert_ne!(
 				crate::i18n::t_in(k, true),

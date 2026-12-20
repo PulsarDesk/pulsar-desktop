@@ -92,6 +92,8 @@ struct RumbleCmd {
     dur_ms: Option<u32>,
     /// Light-bar colour instead of a rumble (split-join player colours); motors untouched.
     led: Option<[u8; 3]>,
+    /// The user's vibration test pulse ([`SdlPads::test_rumble`]).
+    test: bool,
     /// A couch navigation tick: goes to the pad whose input changed last (`guid`/`slot`
     /// ignored), not to a slot.
     nav: bool,
@@ -168,7 +170,7 @@ impl SdlPads {
     /// Replay a host rumble command on the physical pad. `guid` = the slot's device key from
     /// the live controller order (preferred match); 0/0 stops the motors. Best-effort.
     pub fn rumble(&self, guid: Option<String>, slot: u8, large: u8, small: u8) {
-        let _ = self.rumble_tx.try_send(RumbleCmd { guid, slot, large, small, dur_ms: None, led: None, nav: false });
+        let _ = self.rumble_tx.try_send(RumbleCmd { guid, slot, large, small, dur_ms: None, led: None, nav: false, test: false });
     }
 
     /// Fire a one-shot rumble PULSE on a pad (by uuid) so the user can FEEL its vibration
@@ -183,6 +185,7 @@ impl SdlPads {
             dur_ms: Some(TEST_RUMBLE_MS),
             led: None,
             nav: false,
+            test: true,
         });
     }
 
@@ -197,12 +200,13 @@ impl SdlPads {
             dur_ms: Some(dur_ms),
             led: None,
             nav: true,
+            test: false,
         });
     }
 
     /// Set a pad's light bar (DualSense / DS4; a no-op on pads without one).
     pub fn led(&self, uuid: String, rgb: [u8; 3]) {
-        let _ = self.rumble_tx.try_send(RumbleCmd { guid: Some(uuid), slot: 0, large: 0, small: 0, dur_ms: None, led: Some(rgb), nav: false });
+        let _ = self.rumble_tx.try_send(RumbleCmd { guid: Some(uuid), slot: 0, large: 0, small: 0, dur_ms: None, led: Some(rgb), nav: false, test: false });
     }
 }
 
@@ -293,15 +297,28 @@ pub fn set_controller_rumble(map: HashMap<String, u8>) {
     *rumble_map().lock().unwrap() = map;
 }
 
-/// Per-controller DISABLED set (uuid hex). A disabled pad is not forwarded to the host and
-/// does not rumble — the user toggled it off in the controller settings.
+/// Per-controller DISABLED set (uuid hex). A disabled pad is forwarded to the host as
+/// released (neutral; it keeps its player slot) and does not rumble — the user toggled it
+/// off in the controller settings.
 static DISABLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 fn disabled_set() -> &'static Mutex<HashSet<String>> {
     DISABLED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 /// Replace the disabled-controller set (uuid hex). Takes effect live.
 pub fn set_disabled_controllers(set: HashSet<String>) {
-    *disabled_set().lock().unwrap() = set;
+    let newly: Vec<String> = {
+        let mut cur = disabled_set().lock().unwrap();
+        let newly = set.difference(&cur).cloned().collect();
+        *cur = set;
+        newly
+    };
+    // Stop the motors of a pad disabled mid-rumble now: the game may send no further
+    // rumble, and the last SDL command ran for up to RUMBLE_MS.
+    if let Some(Some(m)) = PADS.get() {
+        for uuid in newly {
+            m.rumble(Some(uuid), 0, 0, 0);
+        }
+    }
 }
 /// Whether a pad uuid is currently disabled (toggled off by the user).
 pub fn is_controller_disabled(uuid: &str) -> bool {
@@ -381,6 +398,12 @@ pub fn kbm_any_lock() -> bool {
 /// The vibration level (0..3) for a pad uuid, defaulting to medium (2) when unset.
 fn rumble_level_for(uuid: &str) -> u32 {
     rumble_map().lock().unwrap().get(uuid).copied().unwrap_or(2) as u32
+}
+
+/// The vibration level (0..3) for a pad uuid (medium = 2 when unset), for the DualSense
+/// passthrough (`ds5/client.rs`), which drives the motors itself.
+pub fn rumble_level(uuid: &str) -> u8 {
+    rumble_level_for(uuid) as u8
 }
 
 /// A pad's vibration level as a token ("off"/"weak"/"medium"/"strong") — the form the
@@ -699,19 +722,30 @@ fn apply_rumble(open: &HashMap<u32, OpenPad>, cmd: &RumbleCmd) {
         tracing::debug!(slot = cmd.slot, guid = ?cmd.guid, pads = open.len(), "rumble: no SDL pad for slot");
         return;
     };
+    // The DualSense passthrough (`ds5::client`) drives this pad over raw HID: a second
+    // writer fights it over the light bar and the Bluetooth sequence (`ds5/hid.rs`). Its
+    // vibration test goes through the passthrough instead.
+    if ds5_override(pad.path.as_ref()).is_some() {
+        if cmd.test {
+            crate::ds5::client::request_test_pulse(&pad.uuid);
+        }
+        return;
+    }
     if let Some([r, g, b]) = cmd.led {
         let ok = unsafe { SDL_SetGamepadLED(pad.ptr, r, g, b) };
         tracing::debug!(name = %pad.name, r, g, b, ok, "SDL_SetGamepadLED");
         return;
     }
-    // A disabled pad neither forwards input nor rumbles.
-    if is_controller_disabled(&pad.uuid) {
-        return;
-    }
     // SDL takes 16-bit magnitudes; our wire carries 8-bit per motor → scale up.
     // Apply THIS pad's vibration-strength setting (level/3: off=×0, weak=×1/3, medium=×2/3,
     // strong=×1). "off" stops the motors outright (×0 → SDL_RumbleGamepad(0,0)).
-    let lvl = rumble_level_for(&pad.uuid);
+    // A disabled pad neither forwards input nor rumbles: level 0, so the host's stop (and
+    // any later command) still reaches SDL and ends a rumble already running.
+    let lvl = if is_controller_disabled(&pad.uuid) {
+        0
+    } else {
+        rumble_level_for(&pad.uuid)
+    };
     let low = (((cmd.large as u32) << 8) * lvl / 3) as u16;
     let high = (((cmd.small as u32) << 8) * lvl / 3) as u16;
     let ok = unsafe { SDL_RumbleGamepad(pad.ptr, low, high, cmd.dur_ms.unwrap_or(RUMBLE_MS)) };

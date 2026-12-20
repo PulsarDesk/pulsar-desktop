@@ -70,7 +70,7 @@ fn spawn_rumble_forward(
 			tracing::info!(slot, "rumble: DS4 notifier thread ended (host)");
 		});
 	} else {
-		tracing::info!("rumble: pad has NO rumble_reader (not DS4 backend?)");
+		tracing::info!("rumble: pad has NO rumble_reader (not a ViGEm pad?)");
 	}
 }
 use pulsar_core::pipeline::{self, CaptureMethod, HwEncoder, StreamPlan};
@@ -1806,6 +1806,14 @@ pub(crate) async fn bring_online(
 					// Virtual pads the host can't create are reported (create_pad_or_tell).
 					let pad_app = app_h.clone();
 					let mut pad_told = false;
+					// Last plain-gamepad (Xbox/DS4) frame per slot. A slot the client forwards as a
+					// plain pad must not get a virtual DualSense too: when the client leaves the
+					// DualSense passthrough (emulation switched to Xbox), the passthrough thread's
+					// last released `Ds5Input` can arrive after its `GamepadDisconnect` and used to
+					// plug the DualSense back in — the game then saw both pads and rumbled the
+					// wrong one (Forza, 2026-12-21).
+					let mut plain_seen: std::collections::HashMap<u8, std::time::Instant> =
+						std::collections::HashMap::new();
 					// Input that cannot reach this desktop is reported (input_notice.rs).
 					let mut input_notice = crate::input_notice::SessionNotice::new(input_out, app_h.clone());
 					// Which monitor's geometry is currently applied to the desktop injector, so we
@@ -2019,6 +2027,10 @@ pub(crate) async fn bring_online(
 									Some((have, _)) => *have != want,
 									None => true,
 								};
+								if plain_seen.insert(slot, std::time::Instant::now()).is_none() || need_create {
+									// This slot is a plain pad now: no virtual DualSense next to it.
+									ds5_host.disconnect(slot);
+								}
 								if need_create {
 									if pads.len() >= MAX_PADS as usize && !pads.contains_key(&slot)
 									{
@@ -2039,7 +2051,7 @@ pub(crate) async fn bring_online(
 										&mut pad_told,
 									);
 									// Forward the game's rumble back to the client's physical pad
-									// (DS4 backend only; no-op for others). The thread ends when
+									// (ViGEm DS4 and Xbox 360 backends; no-op for others). The thread ends when
 									// this pad is dropped (its notification IOCTL aborts).
 									spawn_rumble_forward(pad.as_ref(), slot, rumble_out.clone());
 									pads.insert(slot, (want, pad));
@@ -2056,7 +2068,17 @@ pub(crate) async fn bring_online(
 							// A client controller went away: neutralize to all-zero but keep the
 							// Box alive so the emulated device stays registered on the host —
 							// avoids reconnect churn when the client briefly re-enumerates pads.
-							InputEvent::Ds5Input { slot, report } => ds5_host.on_input(slot, &report),
+							InputEvent::Ds5Input { slot, report } => {
+								// A straggler from a passthrough that just ended (see `plain_seen`).
+								// Plain frames repeat at least every second (keepalive), so 2 s
+								// after the last one the slot is free for a DualSense again.
+								let plain_now = plain_seen
+									.get(&slot)
+									.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+								if !plain_now {
+									ds5_host.on_input(slot, &report);
+								}
+							}
 							InputEvent::GamepadDisconnect { slot } => {
 								if slot >= MAX_PADS {
 									return;

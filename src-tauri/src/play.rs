@@ -94,6 +94,19 @@ pub(crate) fn audio_quality_for(
 /// `PULSAR_CURSOR_SC=1` while it's being proven on the Pi; default OFF preserves the
 /// embedded-cursor behavior. Only meaningful with the native renderer (the only client
 /// that can draw a side-channel cursor over the video).
+/// A saved resolution pick as the overlay's row key (`res_opts`: "720p" … "4K", else "WxH");
+/// None = automatic.
+fn overlay_res_key(w: Option<u32>, h: Option<u32>) -> Option<String> {
+	match (w?, h?) {
+		(0, _) | (_, 0) => None,
+		(1280, 720) => Some("720p".into()),
+		(1920, 1080) => Some("1080p".into()),
+		(2560, 1440) => Some("1440p".into()),
+		(3840, 2160) => Some("4K".into()),
+		(w, h) => Some(format!("{w}x{h}")),
+	}
+}
+
 fn cursor_external_enabled() -> bool {
 	matches!(
 		std::env::var("PULSAR_CURSOR_SC").as_deref(),
@@ -461,6 +474,8 @@ pub(crate) async fn start_remote_play(
 	// with a software-only AV1 decoder (the MF AV1 extension on a GPU without the DXVA
 	// profile) streams hardware HEVC instead of AV1 on the CPU — lower decode latency.
 	let hw_codecs = hw_decoded_codecs(&probed_decoders);
+	// The user's pick ("auto" or a codec) for the overlay's Codec row, not the resolved codec.
+	let codec_pick = if codec.is_empty() { "auto".to_string() } else { codec.clone() };
 	let codec = pick_codec(&codec, &allowed, &hw_codecs, &decode_yuv444, yuv444_wanted);
 	tracing::info!(%codec, ?allowed, ?hw_codecs, "stream codec resolved");
 
@@ -657,6 +672,22 @@ pub(crate) async fn start_remote_play(
 									let _ = writeln!(si, "{}", crate::call::seed_line(id));
 									if let Some(l) = crate::audio_apps::seed_line(id) {
 										let _ = writeln!(si, "{l}");
+									}
+									// The saved picks already drive the controller: show them on the
+									// overlay's rows too (they read "Auto" while a saved 10 Mbit limit
+									// capped the stream, and "Auto" could not be picked back).
+									let mut seed = render_seed.lock().unwrap();
+									if let Some(res) = overlay_res_key(init_width, init_height) {
+										let _ = writeln!(si, "res {res}");
+										seed.res = Some(res);
+									}
+									if let Some(fps) = init_fps.filter(|&f| f > 0) {
+										let _ = writeln!(si, "fps {fps}");
+										seed.fps_sel = Some(fps.to_string());
+									}
+									if let Some(mbit) = init_bitrate_kbps.filter(|&k| k > 0).map(|k| k / 1000) {
+										let _ = writeln!(si, "bitrate {mbit}");
+										seed.bitrate = Some(mbit.to_string());
 									}
 								}
 								*caps_line.lock().unwrap() = line;
@@ -944,7 +975,7 @@ pub(crate) async fn start_remote_play(
 										"caps codecs={} encoders={} codec={} encoder={} conn={} displays={} curlabel={} watch={}",
 										allowed.join(","),
 										host_caps.encoders.join(","),
-										codec,
+										codec_pick,
 										enc,
 										if transport == "relay" { "Relay" } else { "P2P" },
 										fmt_displays(&host_caps.displays),
@@ -1757,6 +1788,11 @@ pub(crate) async fn start_remote_play(
 				// poll doesn't flood the session while a pad sits idle.
 				let mut last_sent: std::collections::HashMap<String, pulsar_core::input::GamepadState> =
 					std::collections::HashMap::new();
+				// DualSenses the passthrough drove last tick: one that leaves it (its emulation
+				// switched to Xbox/DS4) gets its virtual DualSense unplugged before its first
+				// GamepadSlot.
+				let mut prev_ds5_driven: std::collections::HashSet<String> =
+					std::collections::HashSet::new();
 				// Client-side rumble engine (SDL3 HID drivers â€” actuates force-feedback
 				// where gilrs/evdev can't, e.g. a Bluetooth DualSense / the RK3588 kernel).
 				// None if SDL is unavailable; then host rumble is dropped (never fatal). It
@@ -1785,7 +1821,9 @@ pub(crate) async fn start_remote_play(
 				let order: Vec<String> = order_arc.lock().unwrap().clone();
 					// Resolve player-1 pad: first entry in the user-reordered `order` list,
 					// falling back to pads.first() when order is empty (default / single pad).
-					let p1 = order.first().and_then(|u0| pads.iter().find(|p| &p.uuid == u0)).or_else(|| pads.first());
+					// The first ORDER entry that is connected (stale entries of pads not plugged in are
+					// skipped, as the slot ranking below skips them).
+					let p1 = order.iter().find_map(|u| pads.iter().find(|p| &p.uuid == u)).or_else(|| pads.first());
 					let overlay_open = ov_open.lock().unwrap().contains(&play_id);
 					// Focus gate (focus_gate.rs): another app focused â†’ the pad UI below (combos,
 					// overlay nav) ignores the pad, and the host gets a released state unless
@@ -2038,7 +2076,13 @@ pub(crate) async fn start_remote_play(
 					Some(c) => {
 						let list: Vec<_> = fwd_records
 							.iter()
-							.filter(|r| r.route_here && r.kind == pulsar_core::input::GamepadKind::Ds5)
+							// Only an `Auto` target means passthrough: an explicit Xbox/DS4 choice
+							// is forwarded as that virtual pad (GamepadSlot below).
+							.filter(|r| {
+								r.route_here
+									&& r.kind == pulsar_core::input::GamepadKind::Ds5
+									&& r.target == EmulationTarget::Auto
+							})
 							.map(|r| {
 								let slot = fwd_slot_of.get(&r.uuid).copied().unwrap_or(r.orig_slot);
 								let path = pads.iter().find(|p| p.uuid == r.uuid).and_then(|p| p.path.clone());
@@ -2049,6 +2093,13 @@ pub(crate) async fn start_remote_play(
 					}
 					None => Vec::new(),
 				};
+				// Host-facing slots forwarded by this session this tick (a slot a pad left is
+				// unplugged only when no other pad took it over).
+				let fwd_slots_now: std::collections::HashSet<u8> = fwd_records
+					.iter()
+					.filter(|r| r.route_here)
+					.filter_map(|r| fwd_slot_of.get(&r.uuid).copied())
+					.collect();
 				// Second pass: forward each pad at its (possibly remapped) host-facing slot.
 				for r in &fwd_records {
 					let uuid = &r.uuid;
@@ -2070,6 +2121,23 @@ pub(crate) async fn start_remote_play(
 						.or(last_fwd_slot)
 						.unwrap_or(r.orig_slot);
 					prev_slot.insert(uuid.clone(), fwd_slot);
+					if r.route_here {
+						// The pad moved to another host slot (reordered): the old slot's virtual pad
+						// would keep this pad's last state (a held button stuck on a phantom player),
+						// so unplug it unless another pad uses it now, and send the new slot at once.
+						if let Some(old) = last_fwd_slot.filter(|&o| o != fwd_slot) {
+							last_sent.remove(uuid);
+							if !fwd_slots_now.contains(&old) {
+								let _ = gtx.blocking_send(InputEvent::GamepadDisconnect { slot: old });
+							}
+						}
+						// Left the passthrough (emulation switched to Xbox/DS4): the host still has a
+						// virtual DualSense at this slot; unplug it before the first GamepadSlot.
+						if prev_ds5_driven.contains(uuid) && !ds5_driven.contains(uuid) {
+							last_sent.remove(uuid);
+							let _ = gtx.blocking_send(InputEvent::GamepadDisconnect { slot: fwd_slot });
+						}
+					}
 					// Authoritative reverse map for rumble routing: keyed by the HOST-EMULATED
 					// (forwarded) slot, since host rumble comes back tagged with that slot.
 					if r.route_here {
@@ -2120,6 +2188,7 @@ pub(crate) async fn start_remote_play(
 					}
 				}
 				prev_uuids = cur_uuids;
+				prev_ds5_driven = ds5_driven.iter().cloned().collect();
 				// Replay any pending host rumble on the physical pads (force-feedback).
 				// Runs AFTER the forward loop so slot_to_uuid is fully and correctly
 				// populated â€” avoids first-tick collisions from the old pre-loop approach.

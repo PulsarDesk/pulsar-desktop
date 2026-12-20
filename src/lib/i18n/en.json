@@ -870,7 +870,7 @@
 	"settings.relayLocalNote": "Not used while this device runs its own relay.",
 	"settings.connectPwBlocked": "Unavailable while unattended access is on: unattended connections skip authentication entirely, so no password is ever asked for.",
 	"ds5.enabled": "Use DualSense features",
-	"ds5.enabledDesc": "Adaptive triggers, HD haptics, the controller speaker and the light bar reach the remote game. When off, the controller is forwarded as a plain gamepad. Applies from the next connection.",
+	"ds5.enabledDesc": "Adaptive triggers, HD haptics, the controller speaker, the light bar and the headphone jack reach the remote game. When off, the controller is forwarded as a plain gamepad. Applies from the next connection.",
 	"ds5.modesHint": "Auto: on, may be turned down on a weak link · On: always on · Off: off.",
 	"ds5.triggers": "Adaptive triggers",
 	"ds5.haptics": "HD haptics",

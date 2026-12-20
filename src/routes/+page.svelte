@@ -988,6 +988,16 @@
 		api.setPadBackground(ui.padBackground).catch(() => {});
 		api.setClientAwake(ui.clientAwake).catch(() => {});
 		api.setDs5Settings($state.snapshot(ui.ds5)).catch(() => {});
+		// The per-pad controller settings live in memory only on the Rust side: push the saved
+		// ones before any session (else they apply only once a Controllers panel is opened).
+		api.setControllerOrder($state.snapshot(ui.controllerOrder) as string[]).catch(() => {});
+		api.setControllerEmulation($state.snapshot(ui.controllerEmulation) as Record<string, string>).catch(() => {});
+		api.setControllerRumble($state.snapshot(ui.controllerRumble) as Record<string, string>).catch(() => {});
+		api.setDisabledControllers(Object.keys($state.snapshot(ui.controllerDisabled))).catch(() => {});
+		api.setDs5HeadsetVolume(
+			$state.snapshot(ui.headsetVolume) as Record<string, number>,
+			$state.snapshot(ui.headsetBoost ?? {}) as Record<string, boolean>
+		).catch(() => {});
 		api.setClipboardSync(ui.clipboardSync).catch(() => {});
 		await goOnline();
 		// Surface incoming connections on the host UI.
@@ -1049,6 +1059,8 @@
 		});
 		await onPadWake(() => {
 			if (isPopup) return;
+			// A PS press during a session belongs to the game (Rust skips the wake then too).
+			if (sm.sessions.length > 0) return;
 			if (mode !== 'game') toggleMode();
 		});
 		// Controller connected → toast (only when idle; in a session it's surfaced in-overlay).

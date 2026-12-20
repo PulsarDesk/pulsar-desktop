@@ -40,7 +40,8 @@ static WATCHING: AtomicBool = AtomicBool::new(false);
 pub fn set_enabled(on: bool) {
 	ENABLED.store(on, Ordering::SeqCst);
 	if !on {
-		TARGET.store(0, Ordering::SeqCst);
+		// TARGET is kept (`target` ignores it while off): a quick off→on resumes the route
+		// the still-running watcher found; the watcher clears it when it stops.
 		return;
 	}
 	if !WATCHING.swap(true, Ordering::SeqCst) {
@@ -54,6 +55,9 @@ pub fn set_enabled(on: bool) {
 /// The SDL playback device for the session audio: `Some(id)` = a DS4's jack, `None` = the
 /// default output.
 pub fn target() -> Option<u32> {
+	if !ENABLED.load(Ordering::SeqCst) {
+		return None;
+	}
 	match TARGET.load(Ordering::SeqCst) {
 		0 => None,
 		id => Some(id),
@@ -114,9 +118,19 @@ mod imp {
 		out
 	}
 
-	/// The first USB-connected DS4's HID path.
-	fn usb_ds4() -> Option<CString> {
-		usb_ds4_paths().into_iter().next()
+	/// The USB-connected DS4 to route to: one with headphones in, else the first one
+	/// (with its jack state).
+	fn usb_ds4_state() -> Option<(CString, bool)> {
+		let mut first = None;
+		for p in usb_ds4_paths() {
+			if let Some(j) = read_jack(&p) {
+				if j {
+					return Some((p, true));
+				}
+				first.get_or_insert((p, false));
+			}
+		}
+		first
 	}
 
 	/// Read the jack bit from the pad at `path` (one report, up to 100 ms).
@@ -154,9 +168,27 @@ mod imp {
 			tracing::warn!("ds4 headset: SDL audio init failed — feature inactive");
 		}
 		tracing::info!("ds4 headset: watcher up");
+		loop {
+			watch_until_off(audio);
+			WATCHING.store(false, Ordering::SeqCst);
+			// Turned back on between the loop's last check and the store above: that
+			// `set_enabled` saw the watcher running and started none, so keep watching.
+			if !(ENABLED.load(Ordering::SeqCst) && !WATCHING.swap(true, Ordering::SeqCst)) {
+				break;
+			}
+		}
+		if audio {
+			// SAFETY: balances the init above.
+			unsafe { SDL_QuitSubSystem(SDL_INIT_AUDIO) };
+		}
+		tracing::info!("ds4 headset: watcher stopped");
+	}
+
+	/// The watch loop, until the feature is turned off; clears TARGET at the end.
+	fn watch_until_off(audio: bool) {
 		let mut last: Option<(CString, bool)> = None;
 		while ENABLED.load(Ordering::SeqCst) {
-			let state = usb_ds4().and_then(|p| read_jack(&p).map(|j| (p, j)));
+			let state = usb_ds4_state();
 			if state != last {
 				let target = match &state {
 					Some((path, true)) if audio => crate::ds5::endpoint::find_family(
@@ -180,12 +212,6 @@ mod imp {
 			std::thread::sleep(Duration::from_millis(500));
 		}
 		TARGET.store(0, Ordering::SeqCst);
-		if audio {
-			// SAFETY: balances the init above.
-			unsafe { SDL_QuitSubSystem(SDL_INIT_AUDIO) };
-		}
-		WATCHING.store(false, Ordering::SeqCst);
-		tracing::info!("ds4 headset: watcher stopped");
 	}
 }
 

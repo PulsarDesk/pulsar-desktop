@@ -103,6 +103,8 @@ pub(super) struct RtpAudioSink {
 	epoch: crate::process::ProcEpoch,
 	born: u64,
 	pub(super) packets: u64,
+	/// Keeps the captured mix under full scale (see pulsar_core::audio::Limiter).
+	limiter: pulsar_core::audio::Limiter,
 }
 
 impl RtpAudioSink {
@@ -146,6 +148,7 @@ impl RtpAudioSink {
 			epoch,
 			born,
 			packets: 0,
+			limiter: pulsar_core::audio::Limiter::new(CHANNELS, RATE),
 		})
 	}
 
@@ -202,6 +205,7 @@ impl Write for RtpAudioSink {
 			{
 				*dst = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
 			}
+			self.limiter.process(&mut self.samples);
 			off += packet_bytes;
 			self.send_packet()?;
 		}
@@ -299,8 +303,14 @@ mod tests {
 		let n = rx.recv(&mut buf).unwrap();
 		assert_eq!(n, RTP_HEADER + frame * CHANNELS * 2, "960 B of PCM per packet");
 		assert_eq!(buf[1] & 0x7f, L16_PAYLOAD_TYPE);
-		// Sample 10 (left) comes back within one 16-bit step.
-		let want = f32::from_le_bytes(pcm[80..84].try_into().unwrap());
+		// The limiter delays the audio by its look-ahead: sample 10 of the SECOND packet
+		// (left) is input frame `frame + 10 - delay`, within one 16-bit step (the tone is
+		// under the limiter's ceiling).
+		let delay = pulsar_core::audio::Limiter::new(CHANNELS, RATE).latency_frames();
+		let n = rx.recv(&mut buf).unwrap();
+		assert_eq!(n, RTP_HEADER + frame * CHANNELS * 2);
+		let src = (frame + 10 - delay) * CHANNELS * 4;
+		let want = f32::from_le_bytes(pcm[src..src + 4].try_into().unwrap());
 		let off = RTP_HEADER + 10 * CHANNELS * 2;
 		let got = i16::from_be_bytes([buf[off], buf[off + 1]]) as f32 / 32767.0;
 		assert!((got - want).abs() < 1.0 / 32767.0 + 1e-6, "{got} vs {want}");

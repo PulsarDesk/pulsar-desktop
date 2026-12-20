@@ -49,6 +49,9 @@ const PLUG_DELAY: Duration = Duration::from_secs(3);
 const MIC_PREBUFFER_MS: u32 = 40;
 /// Lost mic packets in a row that Opus conceals; a longer gap is left silent.
 const MIC_MAX_CONCEAL: u64 = 3;
+/// Speaker Opus blocks the forwarder may hold while it waits for haptics frames (the slot
+/// clock) to pair them with: ~340 ms.
+const MAX_OPUS_QUEUE: usize = 32;
 
 /// Decoder side of one slot's pad mic.
 struct MicRx {
@@ -142,6 +145,17 @@ pub(crate) struct PadSlots<T> {
 	next_gen: u64,
 	/// The session ended: nothing is plugged in any more.
 	closed: bool,
+	/// `Ds5Caps` / `Ds5Feature` that came before the slot's pad was up (the client sends
+	/// them once, right before its first input; the pad is plugged seconds later).
+	early: HashMap<u8, Early>,
+}
+
+/// What the client sent for a slot whose pad is not live yet.
+#[derive(Default)]
+pub(crate) struct Early {
+	pub caps: Option<Ds5Features>,
+	/// Feature reports by id (the latest per id).
+	pub feats: Vec<(u8, Vec<u8>)>,
 }
 
 impl<T> Default for PadSlots<T> {
@@ -152,6 +166,7 @@ impl<T> Default for PadSlots<T> {
 			failed: Vec::new(),
 			next_gen: 0,
 			closed: false,
+			early: HashMap::new(),
 		}
 	}
 }
@@ -159,6 +174,28 @@ impl<T> Default for PadSlots<T> {
 impl<T> PadSlots<T> {
 	pub(crate) fn get(&self, slot: u8) -> Option<&T> {
 		self.live.get(&slot)
+	}
+
+	/// Keep the client's caps for a slot whose pad is not live yet.
+	pub(crate) fn stash_caps(&mut self, slot: u8, caps: Ds5Features) {
+		if !self.closed {
+			self.early.entry(slot).or_default().caps = Some(caps);
+		}
+	}
+
+	/// Keep a client feature report for a slot whose pad is not live yet.
+	pub(crate) fn stash_feature(&mut self, slot: u8, id: u8, data: Vec<u8>) {
+		if self.closed {
+			return;
+		}
+		let e = self.early.entry(slot).or_default();
+		e.feats.retain(|(i, _)| *i != id);
+		e.feats.push((id, data));
+	}
+
+	/// What was stashed for `slot` (taken: applied once, when its pad comes up).
+	pub(crate) fn take_early(&mut self, slot: u8) -> Early {
+		self.early.remove(&slot).unwrap_or_default()
 	}
 
 	/// A report for a slot without a pad: `Some(generation)` when the caller should plug
@@ -203,6 +240,7 @@ impl<T> PadSlots<T> {
 	/// The client's pad at `slot` went away: its pad (to drop outside the lock).
 	pub(crate) fn disconnect(&mut self, slot: u8) -> Option<T> {
 		self.pending.retain(|(s, _)| *s != slot);
+		self.early.remove(&slot);
 		self.live.remove(&slot)
 	}
 
@@ -211,6 +249,7 @@ impl<T> PadSlots<T> {
 	pub(crate) fn shutdown(&mut self) -> Vec<T> {
 		self.closed = true;
 		self.pending.clear();
+		self.early.clear();
 		self.live.drain().map(|(_, p)| p).collect()
 	}
 
@@ -227,6 +266,17 @@ struct Slot {
 	features: Arc<Mutex<Ds5Features>>,
 	mic: Mutex<MicRx>,
 	stop: Arc<AtomicBool>,
+}
+
+impl Slot {
+	fn apply_early(&self, early: Early) {
+		if let Some(c) = early.caps {
+			*self.features.lock().unwrap() = c;
+		}
+		for (id, data) in &early.feats {
+			self.vpad.set_feature(*id, data);
+		}
+	}
 }
 
 impl Drop for Slot {
@@ -303,7 +353,16 @@ impl Ds5Host {
 				};
 				// Re-checked after the (seconds-long) plug-in: a pad for a slot or session
 				// that went away meanwhile comes back here and is unplugged at once.
-				let unwanted = me.slots.lock().unwrap().finish(slot, generation, pad);
+				let unwanted = {
+					let mut slots = me.slots.lock().unwrap();
+					let unwanted = slots.finish(slot, generation, pad);
+					// Caps / feature reports that came while plugging in.
+					let early = slots.take_early(slot);
+					if let Some(s) = slots.get(slot) {
+						s.apply_early(early);
+					}
+					unwanted
+				};
 				if unwanted.is_some() {
 					drop(unwanted);
 					tracing::info!(slot, "ds5 host: slot gone while plugging in; unplugged");
@@ -330,8 +389,14 @@ impl Ds5Host {
 				}
 				vpad.set_input(&first.to_usb_input());
 				vpad.set_mic_prebuffer(MIC_PREBUFFER_MS);
+				// What the client sent before the pad was up: its caps (what it lets through)
+				// and its calibration / firmware feature reports.
+				let early = self.slots.lock().unwrap().take_early(slot);
+				for (id, data) in &early.feats {
+					vpad.set_feature(*id, data);
+				}
 				let vpad = Arc::new(vpad);
-				let features = Arc::new(Mutex::new(Ds5Features::all()));
+				let features = Arc::new(Mutex::new(early.caps.unwrap_or_else(Ds5Features::all)));
 				let stop = Arc::new(AtomicBool::new(false));
 				let f = Forwarder {
 					slot,
@@ -362,11 +427,13 @@ impl Ds5Host {
 
 	/// `Ds5Caps` / `Ds5Feature` from the client.
 	pub fn on_data(&self, m: DataMsg) {
-		let slots = self.slots.lock().unwrap();
+		let mut slots = self.slots.lock().unwrap();
 		match m {
 			DataMsg::Ds5Caps { slot, features, .. } => {
 				if let Some(s) = slots.get(slot) {
 					*s.features.lock().unwrap() = features;
+				} else {
+					slots.stash_caps(slot, features);
 				}
 			}
 			DataMsg::Ds5Feature { slot, id, data } => {
@@ -374,6 +441,8 @@ impl Ds5Host {
 				if id != 0x09 {
 					if let Some(s) = slots.get(slot) {
 						s.vpad.set_feature(id, &data);
+					} else {
+						slots.stash_feature(slot, id, data);
 					}
 				}
 			}
@@ -502,7 +571,10 @@ impl Forwarder {
 					have_state = true;
 				}
 				Ok(Ds5HostEvent::Haptics(f)) => {
-					if self.features.lock().unwrap().haptics {
+					// The haptics frames are the slot clock: the speaker needs them too, even
+					// when the client gets no haptics (they are left out of the slot below).
+					let feats = *self.features.lock().unwrap();
+					if feats.haptics || feats.speaker {
 						haptics.push_back(f);
 					}
 				}
@@ -510,6 +582,12 @@ impl Forwarder {
 					let on = self.features.lock().unwrap().speaker;
 					if let (true, true, Some(enc)) = (on, speaker_on, speaker.as_mut()) {
 						enc.push(&pcm, &mut opus_q);
+						// Safety net: never let speaker audio pile up (it would play late).
+						while opus_q.len() > MAX_OPUS_QUEUE {
+							opus_q.pop_front();
+						}
+					} else if !on {
+						opus_q.clear();
 					}
 				}
 				Ok(Ds5HostEvent::SpeakerOpen(on)) => {
@@ -536,12 +614,16 @@ impl Forwarder {
 				});
 			}
 			// One media datagram per 10.667 ms slot: haptics (or silence) + speaker Opus.
+			let send_haptics = self.features.lock().unwrap().haptics;
 			while let Some(h) = haptics.pop_front() {
 				let opus = opus_q.pop_front().flatten();
+				if !send_haptics && opus.is_none() {
+					continue;
+				}
 				let m = Ds5Media::Slot {
 					slot: self.slot,
 					seq,
-					haptics: Some(h),
+					haptics: send_haptics.then_some(h),
 					speaker: opus.map(|o| (SpeakerOut::Speaker, o)),
 				};
 				seq = seq.wrapping_add(1);
@@ -598,6 +680,27 @@ mod tests {
 		assert_eq!(t.live_count(), 0);
 		// The client's pad comes back: a new plug-in.
 		assert!(t.begin(0).is_some());
+	}
+
+	#[test]
+	fn caps_and_features_before_the_pad_is_up_are_kept_for_it() {
+		use pulsar_core::input::ds5::Ds5Features;
+		let mut t: PadSlots<Pad> = PadSlots::default();
+		let caps = Ds5Features {
+			mic: false,
+			..Ds5Features::all()
+		};
+		t.stash_caps(0, caps);
+		t.stash_feature(0, 0x05, vec![1]);
+		t.stash_feature(0, 0x05, vec![2]);
+		t.stash_feature(0, 0x20, vec![3]);
+		let e = t.take_early(0);
+		assert_eq!(e.caps, Some(caps));
+		assert_eq!(e.feats, vec![(0x05, vec![2]), (0x20, vec![3])], "latest per id");
+		assert!(t.take_early(0).caps.is_none(), "taken once");
+		t.stash_caps(1, caps);
+		drop(t.disconnect(1));
+		assert!(t.take_early(1).caps.is_none(), "dropped with the slot");
 	}
 
 	#[test]
