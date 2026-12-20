@@ -67,11 +67,7 @@ pub(crate) struct LocalCaps {
 }
 
 fn codec_id(c: pulsar_core::pipeline::VCodec) -> &'static str {
-	match c {
-		pulsar_core::pipeline::VCodec::H264 => "h264",
-		pulsar_core::pipeline::VCodec::H265 => "h265",
-		pulsar_core::pipeline::VCodec::Av1 => "av1",
-	}
+	c.wire_id()
 }
 
 /// Wayland wire capabilities from the very same validated GStreamer list used

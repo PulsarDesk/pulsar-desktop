@@ -4031,11 +4031,7 @@ pub(super) fn make_on_stream(
 		// 4:4:4 only when the client asked AND decodes it in the codec actually streamed (its
 		// renderer's probe really decoded a 4:4:4 keyframe — `StreamReq::decode_yuv444`). Every
 		// other client gets 4:2:0: a 4:4:4 stream on a 4:2:0-only decoder was a black screen.
-		let yuv444 = req.wants_yuv444(match codec {
-			pipeline::VCodec::H264 => "h264",
-			pipeline::VCodec::H265 => "h265",
-			pipeline::VCodec::Av1 => "av1",
-		});
+		let yuv444 = req.wants_yuv444(codec.wire_id());
 		if req.yuv444 && !yuv444 {
 			tracing::info!(?codec, decode_yuv444 = ?req.decode_yuv444, "4:4:4 asked for, but the client cannot show it in this codec: 4:2:0");
 		}
