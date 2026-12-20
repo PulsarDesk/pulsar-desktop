@@ -1307,20 +1307,17 @@ pub(crate) async fn bring_online(
 				// upgrade, overlay VPNs with private addresses).
 				let fec_policy = {
 					let relayed = !matches!(session.live_transport().await, pulsar_core::Transport::Direct);
-					let lan_peer = session
-						.peer_addr()
-						.await
-						.is_some_and(|a| pulsar_core::adapt::fec_policy::is_lan_ip(a.ip()));
-					pulsar_core::adapt::fec_policy::FecPolicy::new(relayed || !lan_peer)
+					let peer_ip = session.peer_addr().await.map(|a| a.ip());
+					pulsar_core::adapt::fec_policy::FecPolicy::new(pulsar_core::adapt::fec_policy::starts_on_wan(relayed, peer_ip))
 				};
 				let fec_n: Arc<std::sync::atomic::AtomicU16> =
-					Arc::new(std::sync::atomic::AtomicU16::new((fec_policy.ratio() * 1000.0).round() as u16));
+					Arc::new(std::sync::atomic::AtomicU16::new(pulsar_core::adapt::fec_policy::ratio_milli(fec_policy.ratio())));
 				// What the video forwarder put on the wire (first copies / parity / NACK
 				// retransmits): logged per client stats window, and the packet count the
 				// pre-repair loss is rebuilt from.
 				let media_sent: Arc<pulsar_core::service::media::MediaSendStats> = Arc::new(Default::default());
 				// The client's pre-repair loss per stats window for the video forwarder's pacer (see
-				// pacer::Pacer::on_loss_window): high 32 bits = window counter, low 32 = loss in ‰.
+				// pulsar_core::adapt::pacer::Pacer::on_loss_window): high 32 bits = window counter, low 32 = loss in ‰.
 				let pace_loss: Arc<std::sync::atomic::AtomicU64> = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
 				// Per-session: hold the screen capture so it can be stopped when this
@@ -2969,39 +2966,26 @@ pub(crate) async fn bring_online(
 					on_stats: {
 						let fec_n = fec_n.clone();
 						let pace_loss = pace_loss.clone();
-						let mut policy = fec_policy;
 						let media_sent = media_sent.clone();
-						let mut sent_prev = media_sent.snapshot();
-						let mut at_prev = std::time::Instant::now();
+						let mut control = pulsar_core::adapt::fec_policy::HostFecControl::new(
+							fec_policy,
+							&media_sent,
+							std::time::Instant::now(),
+						);
 						Box::new(move |cs| {
 							use std::sync::atomic::Ordering;
-							let now = std::time::Instant::now();
-							let sent_now = media_sent.snapshot();
-							let sent = sent_now.since(&sent_prev);
-							let window_ms = now.duration_since(at_prev).as_millis().min(u32::MAX as u128) as u32;
-							(sent_prev, at_prev) = (sent_now, now);
-							let w = pulsar_core::adapt::fec_policy::FecWindow {
-								loss: cs.loss,
-								nack_ok: cs.nack_ok,
-								fec_ok: cs.fec_ok,
-								sent_pkts: sent.video_pkts,
-								window_ms,
-								kbps: cs.kbps,
-								fps: pulsar_core::adapt::fec_policy::point_label_fps(&cs.point),
-								rtt_ms: cs.rtt_ms,
-								video_bytes: sent.video_bytes,
-								parity_pkts: sent.parity_pkts,
-								parity_bytes: sent.parity_bytes,
-								rtx_bytes: sent.rtx_bytes,
-							};
-							let ratio = policy.on_window(&w);
+							let step = control.on_stats(&cs, &media_sent, std::time::Instant::now());
+							let (sent, window_ms) = (step.sent, step.window_ms);
+							let policy = control.policy();
 								// The pacer learns from it whether its boosted drains are being dropped.
 								{
-									let permille = (policy.last_raw_loss() * 1000.0).round().clamp(0.0, 1000.0) as u64;
-									let gen = (pace_loss.load(Ordering::Relaxed) >> 32).wrapping_add(1) & 0xFFFF_FFFF;
-									pace_loss.store(gen << 32 | permille, Ordering::Relaxed);
+									let word = pulsar_core::adapt::pacer::next_loss_word(
+										pace_loss.load(Ordering::Relaxed),
+										step.raw_loss_permille,
+									);
+									pace_loss.store(word, Ordering::Relaxed);
 								}
-							let n = (ratio * 1000.0).round() as u16;
+							let n = step.ratio_milli;
 							if n != fec_n.load(Ordering::Relaxed) {
 								fec_n.store(n, Ordering::Relaxed);
 							}

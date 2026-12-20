@@ -137,9 +137,8 @@ fn yuv444_fits(max_px_s: u64, (w, h, fps): (u32, u32, u32)) -> bool {
 	w > 0 && h > 0 && u64::from(w) * u64::from(h) * u64::from(fps) <= max_px_s
 }
 
-/// The session codec: `resolve_codec`, except that with 4:4:4 wanted an "auto" pick is made
-/// among the codecs the renderer shows in 4:4:4 first — "auto" goes best-first (AV1 > HEVC >
-/// H.264), and an AV1 pick would stream 4:2:0 although HEVC 4:4:4 was there.
+/// The session codec (`pulsar_core::adapt::codec_pick::pick_codec`; `PULSAR_FORCE_CODEC`
+/// bypasses the negotiated-set clamp).
 fn pick_codec(
 	requested: &str,
 	allowed: &[String],
@@ -147,13 +146,8 @@ fn pick_codec(
 	decode_yuv444: &[String],
 	yuv444_wanted: bool,
 ) -> String {
-	if yuv444_wanted && (requested.is_empty() || requested == "auto") {
-		let both: Vec<String> = allowed.iter().filter(|c| decode_yuv444.contains(c)).cloned().collect();
-		if !both.is_empty() {
-			return resolve_codec("auto", &both, hw);
-		}
-	}
-	resolve_codec(requested, allowed, hw)
+	let forced = std::env::var("PULSAR_FORCE_CODEC").is_ok();
+	pulsar_core::adapt::codec_pick::pick_codec(requested, allowed, hw, decode_yuv444, yuv444_wanted, forced)
 }
 
 /// Format the host's monitors for the renderer's `caps` line `displays=` field, as
@@ -1401,7 +1395,7 @@ pub(crate) async fn start_remote_play(
 	// overflowed the AU queue — see stream/rtp.rs IR_MODE); their flip is the short GOP, which an
 	// RFI host absorbs, and only the mpv / ffplay fallback (no RFI) really gets one. On Linux the
 	// controller's intra-refresh flip becomes the short GOP while RFI reaches the current codec
-	// (`hold.rs` `flip_recovery`, re-derived on a codec switch): a flip to intra refresh turns
+	// (`pulsar_core::adapt::recovery::flip_recovery`, re-derived on a codec switch): a flip to intra refresh turns
 	// RFI off (`rfi 0`) while a host that cannot start a rolling intra wave mid-session keeps its
 	// long GOP — every loss then smeared until the next safety IDR. On AV1 (no recovery tag) the
 	// flip stays intra refresh.
@@ -2771,182 +2765,17 @@ pub(crate) fn hw_decoded_codecs(decoders: &[crate::caps::DecoderCap]) -> Vec<Str
 		.collect()
 }
 
-/// The codec to actually stream for a requested one against the negotiated set. "auto" (or
-/// empty) picks by quality (av1 > h265 > h264) among the codecs this client decodes in
-/// hardware (`hw`) first, then among the whole set: a software decode of a "better" codec
-/// costs more decode latency (and drops frames at high fps) than a hardware decode of an
-/// older one. An empty `hw` (software-only box, no probe) leaves the plain order. An explicit codec outside the set (the host
-/// can't encode it, or this client can't decode the host's bitstream for it) degrades to that
-/// pick: honoring it verbatim puts one codec in the renderer's SDP and another on the wire â†’
-/// the decoder consumes AUs forever without a frame (permanent black). `PULSAR_FORCE_CODEC`
-/// bypasses the clamp for testing. An EMPTY set means we learned nothing (caps timed out / old
-/// host), not "nothing is supported" â€” the request is honored and the host degrades it.
+/// The codec to actually stream for a requested one against the negotiated set
+/// (`pulsar_core::adapt::codec_pick::resolve_codec`: "auto" = av1 > h265 > h264, hardware-decoded
+/// first; an explicit codec outside the set degrades). `PULSAR_FORCE_CODEC` bypasses the clamp
+/// for testing.
 pub(crate) fn resolve_codec(requested: &str, allowed: &[String], hw: &[String]) -> String {
-	let auto_pick = || {
-		const ORDER: [&str; 3] = ["av1", "h265", "h264"];
-		let in_set = |c: &&str| allowed.iter().any(|a| a == *c);
-		ORDER
-			.iter()
-			.find(|c| in_set(c) && hw.iter().any(|h| h == **c))
-			.or_else(|| ORDER.iter().find(|c| in_set(c)))
-			.map(|c| c.to_string())
-			.unwrap_or_else(|| "h264".to_string())
-	};
 	let forced = std::env::var("PULSAR_FORCE_CODEC").is_ok();
-	if requested.is_empty() || requested == "auto" {
-		auto_pick()
-	} else if !forced && !allowed.is_empty() && !allowed.iter().any(|a| a == requested) {
-		let picked = auto_pick();
-		tracing::warn!(requested, ?allowed, %picked, "requested codec not in negotiated set â€” degraded");
-		picked
-	} else {
-		requested.to_string()
-	}
+	pulsar_core::adapt::codec_pick::resolve_codec(requested, allowed, hw, forced)
 }
 
-/// Can this session be HDR10 end to end? The host says it streams HDR (`FEAT_HDR`), the
-/// codec has a 10-bit profile the host encodes (HEVC Main10 / AV1 10-bit; NVENC has no H.264
-/// High 10) and this client's renderer decodes + shows that codec's 10-bit stream.
-pub(crate) fn hdr_possible(host_hdr: bool, codec: &str, client_ten_bit: bool) -> bool {
-	host_hdr && matches!(codec, "h265" | "av1") && client_ten_bit
-}
-/// What decides StreamReq::hdr10 for a session: the Settings preference, the host's
-/// FEAT_HDR, the codecs this client's renderer really decodes + shows at 10 bits, and the
-/// PULSAR_HDR debug override. Kept for the whole session so a codec change (session menu,
-/// fallback) re-decides HDR for the NEW codec instead of keeping the first codec's answer.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct HdrNeg {
-	/// "Otomatik HDR" (Settings): ask for HDR10 whenever it is possible.
-	pub pref: bool,
-	pub host: bool,
-	pub ten_bit: Vec<String>,
-	pub force: bool,
-	/// "HDR öner" (Settings): with `pref` off, offer the switch while the host monitor is HDR.
-	pub suggest: bool,
-	/// Each host monitor's HDR mode when the caps were taken `(idx, hdr)`; the hold loop
-	/// follows `DataMsg::Displays` from there.
-	pub mon_hdr: Vec<(u32, bool)>,
-}
-
-impl HdrNeg {
-	/// Ask the host for HDR10 on codec?
-	pub(crate) fn want(&self, codec: &str) -> bool {
-		self.force || (self.pref && self.possible(codec))
-	}
-
-	/// HDR10 can be carried end to end on codec (whatever the Settings say).
-	pub(crate) fn possible(&self, codec: &str) -> bool {
-		hdr_possible(self.host, codec, self.ten_bit.iter().any(|c| c == codec))
-	}
-}
-
-/// The lowest encoder rate the "HDR öner" card offers HDR at: 10-bit HDR asks a little more
-/// of the bitrate than 8-bit SDR at the same quality, and on a starved link the SDR picture
-/// is the better one.
-pub(crate) const HDR_SUGGEST_MIN_KBPS: u32 = 10_000;
-/// The loss the link may show (after repair) for the card to offer HDR.
-pub(crate) const HDR_SUGGEST_MAX_LOSS: f32 = 0.02;
-
-/// The "HDR öner" card's state for one session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HdrSuggest {
-	/// The card is on screen.
-	pub shown: bool,
-	/// ✗ was pressed: not again until the host monitor leaves HDR mode.
-	pub dismissed: bool,
-}
-
-impl HdrSuggest {
-	/// One evaluation. `host_hdr`: the streamed host monitor is in HDR mode now. `can`: the
-	/// switch is open to this session (suggest on, Otomatik HDR off, not streaming HDR10 already,
-	/// possible end to end, a monitor and not a window is streamed). `link_ok`: the link carries
-	/// it now. Returns `Some(show)` when the card must appear / go away.
-	///
-	/// A card on screen stays through a short link dip (it only goes when the offer itself is
-	/// gone), so it does not flicker in and out with the ABR.
-	pub(crate) fn update(&mut self, host_hdr: bool, can: bool, link_ok: bool) -> Option<bool> {
-		if !host_hdr {
-			self.dismissed = false;
-		}
-		let stay = host_hdr && can;
-		let want = if self.shown { stay } else { stay && link_ok && !self.dismissed };
-		if want == self.shown {
-			return None;
-		}
-		self.shown = want;
-		Some(want)
-	}
-
-	/// ✗: hide, and stay hidden until the host monitor leaves HDR.
-	pub(crate) fn dismiss(&mut self) {
-		self.shown = false;
-		self.dismissed = true;
-	}
-}
-
-#[cfg(test)]
-mod hdr_suggest_tests {
-	use super::HdrSuggest;
-
-	#[test]
-	fn the_card_shows_while_the_host_is_hdr_and_the_link_carries_it() {
-		let mut s = HdrSuggest::default();
-		assert_eq!(s.update(false, true, true), None, "host monitor SDR");
-		assert_eq!(s.update(true, true, false), None, "link too weak");
-		assert_eq!(s.update(true, true, true), Some(true));
-		assert_eq!(s.update(true, true, false), None, "a link dip keeps it");
-		assert_eq!(s.update(false, true, true), Some(false), "host left HDR");
-	}
-
-	#[test]
-	fn a_dismissed_card_returns_only_after_the_host_left_hdr() {
-		let mut s = HdrSuggest::default();
-		assert_eq!(s.update(true, true, true), Some(true));
-		s.dismiss();
-		assert_eq!(s.update(true, true, true), None);
-		assert_eq!(s.update(false, true, true), None);
-		assert_eq!(s.update(true, true, true), Some(true), "a new HDR episode");
-	}
-
-	#[test]
-	fn accepting_or_turning_hdr_on_takes_the_card_away() {
-		let mut s = HdrSuggest::default();
-		assert_eq!(s.update(true, true, true), Some(true));
-		// Streaming HDR10 now: the offer is gone.
-		assert_eq!(s.update(true, false, true), Some(false));
-		assert_eq!(s.update(true, false, true), None);
-	}
-}
-
-#[cfg(test)]
-mod hdr_tests {
-	use super::hdr_possible;
-
-	#[test]
-	fn hdr_is_asked_only_when_every_link_can_carry_it() {
-		assert!(hdr_possible(true, "h265", true));
-		assert!(hdr_possible(true, "av1", true));
-		assert!(!hdr_possible(false, "h265", true), "host without FEAT_HDR");
-		assert!(!hdr_possible(true, "h264", true), "no 10-bit H.264 on the host");
-		assert!(!hdr_possible(true, "h265", false), "client cannot decode 10-bit");
-	}
-	#[test]
-	fn a_codec_switch_re_decides_hdr() {
-		use super::HdrNeg;
-		// The client's AV1 decoder failed the 10-bit probe; HEVC passed.
-		let n = HdrNeg { pref: true, host: true, ten_bit: vec!["h265".into()], force: false, ..Default::default() };
-		assert!(n.want("h265"));
-		assert!(!n.want("av1"), "h265 -> av1 must drop HDR (8-bit-only AV1 decoder)");
-		assert!(!n.want("h264"));
-		// A session that started on h264 asks for HDR after a switch to h265.
-		assert!(!n.want("h264") && n.want("h265"));
-		// Settings off / host without FEAT_HDR: never, whatever the codec.
-		assert!(!HdrNeg { pref: false, ..n.clone() }.want("h265"));
-		assert!(!HdrNeg { host: false, ..n.clone() }.want("h265"));
-		// The debug override asks regardless.
-		assert!(HdrNeg { force: true, pref: false, ..n }.want("h264"));
-	}
-}
+// HDR10 negotiation and the "HDR öner" card's state moved to pulsar-core (adapt::hdr).
+pub(crate) use pulsar_core::adapt::hdr::{HdrNeg, HdrSuggest, HDR_SUGGEST_MAX_LOSS, HDR_SUGGEST_MIN_KBPS};
 
 /// Whether this client streams with reference-frame invalidation: the host can do it
 /// (`host_cap`: FEAT_RFI over the media-over-session NACK path) and the session's renderer takes
@@ -2954,7 +2783,7 @@ mod hdr_tests {
 /// resumes at the recovery tag), on Linux only through its Rust RTP path (`rust_rtp`: the app's
 /// Unix video socket; `PULSAR_LINUX_DEMUX=ffmpeg` = libavformat's demux, which does neither). An
 /// mpv / ffplay fallback never reports a hole, and the app skips the keyframe request on an
-/// unrepaired loss when RFI is on (`hold.rs` `rfi_reach`) — such a session must not ask for RFI.
+/// unrepaired loss when RFI is on (`pulsar_core::adapt::recovery::rfi_reach`) — such a session must not ask for RFI.
 /// `env` = `PULSAR_RFI` (`0` keeps the keyframe recovery, A/B).
 fn rfi_client(host_cap: bool, pulsar_render: bool, linux: bool, rust_rtp: bool, env: Option<&str>) -> bool {
 	host_cap && pulsar_render && (!linux || rust_rtp) && env != Some("0")
@@ -2984,25 +2813,8 @@ mod rfi_tests {
 
 #[cfg(test)]
 mod tests {
-	use super::resolve_codec;
-
 	fn set(v: &[&str]) -> Vec<String> {
 		v.iter().map(|s| s.to_string()).collect()
-	}
-
-	#[test]
-	fn yuv444_auto_prefers_a_444_codec() {
-		use super::pick_codec;
-		let all = set(&["h264", "h265", "av1"]);
-		// Not wanted: the normal best-first pick.
-		assert_eq!(pick_codec("auto", &all, &[], &set(&["h265"]), false), "av1");
-		// Wanted: HEVC 4:4:4 beats AV1 4:2:0.
-		assert_eq!(pick_codec("auto", &all, &[], &set(&["h265"]), true), "h265");
-		assert_eq!(pick_codec("", &all, &[], &set(&["h264", "h265"]), true), "h265");
-		// Nothing decodes 4:4:4: the normal order.
-		assert_eq!(pick_codec("auto", &all, &[], &[], true), "av1");
-		// A codec picked by name stays.
-		assert_eq!(pick_codec("h264", &all, &[], &set(&["h265"]), true), "h264");
 	}
 
 	#[test]
@@ -3030,41 +2842,6 @@ mod tests {
 		assert!(!yuv444_for(true, "h265", &[]));
 		// Another codec than the one it decodes in 4:4:4.
 		assert!(!yuv444_for(true, "h264", &set(&["h265"])));
-	}
-
-	#[test]
-	fn auto_picks_the_best_negotiated_codec() {
-		let none = set(&[]);
-		assert_eq!(resolve_codec("auto", &set(&["h264", "h265"]), &none), "h265");
-		assert_eq!(resolve_codec("", &set(&["h264"]), &none), "h264");
-		assert_eq!(resolve_codec("auto", &set(&[]), &none), "h264");
-	}
-
-	#[test]
-	fn auto_prefers_a_hardware_decoded_codec() {
-		// The gaming PC as client: AV1 decodes in software, H.264/HEVC in hardware.
-		let all = set(&["av1", "h265", "h264"]);
-		assert_eq!(resolve_codec("auto", &all, &set(&["h264", "h265"])), "h265");
-		assert_eq!(resolve_codec("auto", &all, &set(&["h264"])), "h264");
-		assert_eq!(resolve_codec("auto", &all, &set(&["av1", "h265", "h264"])), "av1");
-		// A hw codec the host cannot send does not count: the plain order applies.
-		assert_eq!(resolve_codec("auto", &set(&["h265", "h264"]), &set(&["av1"])), "h265");
-		// No hardware decoder at all: the plain quality order.
-		assert_eq!(resolve_codec("auto", &all, &set(&[])), "av1");
-		// An explicit pick in the set still wins over the hardware preference.
-		assert_eq!(resolve_codec("av1", &all, &set(&["h264", "h265"])), "av1");
-		// An explicit pick outside the set degrades to the hw-aware pick.
-		assert_eq!(resolve_codec("av1", &set(&["h265", "h264"]), &set(&["h264"])), "h264");
-	}
-
-	#[test]
-	fn a_codec_the_host_cannot_send_degrades_instead_of_going_black() {
-		let none = set(&[]);
-		// The 2026-10-29 session: an h264-only software host, h265 picked in the menu.
-		assert_eq!(resolve_codec("h265", &set(&["h264"]), &none), "h264");
-		assert_eq!(resolve_codec("h264", &set(&["h264", "h265"]), &none), "h264");
-		// Nothing learned (old host / caps timeout): honored, the host degrades it.
-		assert_eq!(resolve_codec("av1", &set(&[]), &none), "av1");
 	}
 }
 
