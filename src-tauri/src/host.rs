@@ -1320,7 +1320,7 @@ pub(crate) async fn bring_online(
 				// pre-repair loss is rebuilt from.
 				let media_sent: Arc<pulsar_core::service::media::MediaSendStats> = Arc::new(Default::default());
 				// The client's pre-repair loss per stats window for the video forwarder's pacer (see
-				// pacer::Pacer::on_loss_window): high 32 bits = window counter, low 32 = loss in ‰.
+				// pulsar_core::adapt::pacer::Pacer::on_loss_window): high 32 bits = window counter, low 32 = loss in ‰.
 				let pace_loss: Arc<std::sync::atomic::AtomicU64> = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
 				// Per-session: hold the screen capture so it can be stopped when this
@@ -2976,8 +2976,8 @@ pub(crate) async fn bring_online(
 								// The pacer learns from it whether its boosted drains are being dropped.
 								{
 									let permille = (policy.last_raw_loss() * 1000.0).round().clamp(0.0, 1000.0) as u64;
-									let gen = (pace_loss.load(Ordering::Relaxed) >> 32).wrapping_add(1) & 0xFFFF_FFFF;
-									pace_loss.store(gen << 32 | permille, Ordering::Relaxed);
+									let word = pulsar_core::adapt::pacer::next_loss_word(pace_loss.load(Ordering::Relaxed), permille);
+									pace_loss.store(word, Ordering::Relaxed);
 								}
 							let n = (ratio * 1000.0).round() as u16;
 							if n != fec_n.load(Ordering::Relaxed) {
