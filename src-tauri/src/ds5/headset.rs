@@ -44,12 +44,8 @@ use super::client_audio::PadAudio;
 const QUEUE: usize = 64;
 /// Volume of a pad nobody set yet (unity gain: what the route played before the bars).
 pub const DEFAULT_VOLUME: u8 = 100;
-/// Range of the volume bar: 1 % = -40 dB, 100 % = 0 dB, 0 % = mute.
-const RANGE_DB: f32 = 40.0;
 /// Highest level with boost on: 200 % = twice the amplitude (+6 dB), soft-limited.
-pub const MAX_BOOST_VOLUME: u8 = 200;
-/// Where the soft limiter of a boosted mix starts bending (below it a boost is a plain gain).
-const LIMIT_KNEE: f32 = 0.8;
+pub use pulsar_core::audio::MAX_BOOST_VOLUME;
 
 /// Where the client's player sends one decoded packet.
 pub enum Tap {
@@ -202,15 +198,8 @@ fn volume(uuid: &str) -> u8 {
 
 /// Linear gain for a volume level: 0 = mute, 1..=100 spans -40..0 dB (even steps for the
 /// ear, unlike a linear bar where the top half barely changes anything); boost levels
-/// 101..=200 go linearly from 1.0 to 2.0 (+6 dB), soft-limited in [`apply_gain`].
-pub fn gain(volume: u8) -> f32 {
-	match volume.min(MAX_BOOST_VOLUME) {
-		0 => 0.0,
-		100 => 1.0,
-		v if v > 100 => 1.0 + (v - 100) as f32 / 100.0,
-		v => 10f32.powf((v as f32 - 100.0) / 99.0 * RANGE_DB / 20.0),
-	}
-}
+/// 101..=200 go linearly from 1.0 to 2.0 (+6 dB), soft-limited in `pulsar_core::audio::ramp_gain`.
+pub use pulsar_core::audio::volume_gain as gain;
 
 /// The headset side of one driven pad (module docs). Lives on the pad thread.
 pub struct PadHeadset {
@@ -447,34 +436,9 @@ impl PadHeadset {
 	}
 }
 
-/// Scale an interleaved stereo block, ramping linearly from `from` to `to` across it.
-fn apply_gain(pcm: &mut [f32], from: f32, to: f32) {
-	let frames = pcm.len() / 2;
-	if frames == 0 || (from == 1.0 && to == 1.0) {
-		return;
-	}
-	let boosted = from > 1.0 || to > 1.0;
-	for (i, fr) in pcm.chunks_exact_mut(2).enumerate() {
-		let g = from + (to - from) * (i + 1) as f32 / frames as f32;
-		fr[0] *= g;
-		fr[1] *= g;
-		if boosted {
-			fr[0] = soft_limit(fr[0]);
-			fr[1] = soft_limit(fr[1]);
-		}
-	}
-}
-
-/// A boosted sample kept under full scale without a hard clip: unchanged up to
-/// [`LIMIT_KNEE`], then bent smoothly towards 1.0.
-fn soft_limit(x: f32) -> f32 {
-	let a = x.abs();
-	if a <= LIMIT_KNEE {
-		return x;
-	}
-	let room = 1.0 - LIMIT_KNEE;
-	(LIMIT_KNEE + room * ((a - LIMIT_KNEE) / room).tanh()).copysign(x)
-}
+// Scale an interleaved stereo block, ramping linearly from `from` to `to` across it (a
+// boosted block is soft-limited, `pulsar_core::audio::soft_limit`).
+use pulsar_core::audio::ramp_gain as apply_gain;
 
 /// The pad's speaker format (same as `audio::SpeakerEncoder`): 48 kHz stereo CELT low
 /// delay, 10 ms, CBR 160 kbit/s = 200 bytes.
@@ -556,33 +520,6 @@ mod tests {
 			r.silencers.remove(&(id, 0));
 		});
 		assert!(matches!(tap(id), Tap::Local));
-	}
-
-	#[test]
-	fn gain_curve_and_ramp() {
-		assert_eq!(gain(0), 0.0);
-		assert_eq!(gain(100), 1.0);
-		assert_eq!(gain(200), 2.0, "boost: twice the amplitude");
-		assert_eq!(gain(250), 2.0, "clamped");
-		assert!((100..200).all(|v| gain(v) < gain(v + 1)));
-		assert!((20.0 * gain(1).log10() + 40.0).abs() < 0.01, "1 % = -40 dB");
-		let mid = 20.0 * gain(50).log10();
-		assert!((-21.0..-19.0).contains(&mid), "50 % ≈ -20 dB ({mid})");
-		assert!((1..100).all(|v| gain(v) < gain(v + 1)));
-		let mut b = vec![1.0f32; 8];
-		apply_gain(&mut b, 1.0, 0.0);
-		assert_eq!(b[7], 0.0);
-		assert!(b[0] > 0.7, "ramped, not a step");
-		let mut u = vec![0.3f32; 4];
-		apply_gain(&mut u, 1.0, 1.0);
-		assert_eq!(u, vec![0.3; 4]);
-		// Boosted: quiet samples are a plain gain, loud ones are bent under full scale.
-		let mut q = vec![0.2f32, -0.2];
-		apply_gain(&mut q, 2.0, 2.0);
-		assert_eq!(q, vec![0.4, -0.4]);
-		let mut l = vec![0.9f32, -0.9];
-		apply_gain(&mut l, 2.0, 2.0);
-		assert!(l[0] > 0.8 && l[0] < 1.0 && l[1] == -l[0], "soft-limited: {l:?}");
 	}
 
 	#[test]

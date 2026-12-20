@@ -13,14 +13,7 @@ use pulsar_core::service::DataMsg;
 use crate::audio_devices::{self as devs, Kind};
 
 /// 48 kHz mono s16 = 96 bytes per ms.
-const BYTES_PER_MS: usize = 96;
-/// More than this queued (a burst after a network stall) → drop the backlog: a call must
-/// stay live, not drift behind.
-const MAX_QUEUED_MS: usize = 250;
-/// Jitter cushion of a live stream: when its queue is empty (the first frame, or frames came
-/// late and it ran dry) this much silence goes in ahead of the frame. Without it every frame
-/// played the moment it arrived, so any late one left a gap: the call stuttered on Wi-Fi.
-const CUSHION_MS: usize = 60;
+use pulsar_core::call::VOICE_BYTES_PER_MS as BYTES_PER_MS;
 
 /// An open SDL playback stream for s16le 48 kHz mono.
 pub struct PcmOut {
@@ -84,7 +77,8 @@ impl PcmOut {
 	}
 
 	/// Queue `pcm` (s16le mono). A live stream (`live`) drops its backlog first when it grew
-	/// past [`MAX_QUEUED_MS`].
+	/// past `pulsar_core::call::VOICE_MAX_QUEUED_MS`, and gets a jitter cushion when its queue
+	/// is empty (`pulsar_core::call::voice_push_plan`).
 	pub fn push(&mut self, pcm: &[u8], live: bool) {
 		if pcm.is_empty() {
 			return;
@@ -93,12 +87,16 @@ impl PcmOut {
 		// volume (`master_volume`) is the stream's gain.
 		unsafe {
 			sdl3_sys::audio::SDL_SetAudioStreamGain(self.stream, crate::master_volume::gain());
-			if live && self.queued_ms() > MAX_QUEUED_MS {
-				sdl3_sys::audio::SDL_ClearAudioStream(self.stream);
-			}
-			if live && sdl3_sys::audio::SDL_GetAudioStreamQueued(self.stream) <= 0 {
-				let pad = vec![0u8; CUSHION_MS * BYTES_PER_MS];
-				sdl3_sys::audio::SDL_PutAudioStreamData(self.stream, pad.as_ptr().cast(), pad.len() as i32);
+			if live {
+				let queued = sdl3_sys::audio::SDL_GetAudioStreamQueued(self.stream).max(0) as usize;
+				let plan = pulsar_core::call::voice_push_plan(queued);
+				if plan.flush {
+					sdl3_sys::audio::SDL_ClearAudioStream(self.stream);
+				}
+				if plan.pad_ms > 0 {
+					let pad = vec![0u8; plan.pad_ms * BYTES_PER_MS];
+					sdl3_sys::audio::SDL_PutAudioStreamData(self.stream, pad.as_ptr().cast(), pad.len() as i32);
+				}
 			}
 			sdl3_sys::audio::SDL_PutAudioStreamData(self.stream, pcm.as_ptr().cast(), pcm.len() as i32);
 		}
