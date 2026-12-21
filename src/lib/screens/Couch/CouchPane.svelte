@@ -235,7 +235,7 @@
 				{#if lib}<span class="count">{t('couch.updated', { when: ago(lib.at, i18n.lang) })}</span>{/if}
 				<button
 					class="rbtn"
-					class:spin={busy}
+					class:busy
 					use:navItem
 					aria-label={t('couch.refresh')}
 					title={t('couch.refresh')}
@@ -458,7 +458,7 @@
 		color: #fff;
 		cursor: pointer;
 	}
-	.rbtn.spin :global(svg) {
+	.rbtn.busy :global(svg) {
 		animation: spin 0.9s linear 12;
 	}
 	@keyframes spin {

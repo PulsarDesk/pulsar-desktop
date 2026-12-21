@@ -51,7 +51,7 @@
 				<span>{query || t('couch.search')}</span>
 			</button>
 			{#if onScan}
-				<button class="scan" class:spin={scanning} use:navItem disabled={scanning} onclick={onScan}>
+				<button class="scan" class:busy={scanning} use:navItem disabled={scanning} onclick={onScan}>
 					<Icon name="refresh" size={17} />{t('couch.libScan')}
 				</button>
 			{/if}
@@ -196,7 +196,7 @@
 		background: rgb(255 255 255 / 0.12);
 		color: #fff;
 	}
-	.scan.spin :global(svg) {
+	.scan.busy :global(svg) {
 		animation: spin 0.9s linear infinite;
 	}
 	@keyframes spin {
