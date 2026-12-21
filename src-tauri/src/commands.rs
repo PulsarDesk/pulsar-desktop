@@ -17,7 +17,7 @@ use crate::events::{AutoConnect, ConnInfo, ControllerInfo, LanDevice, ScannedApp
 use crate::process::no_window;
 use crate::process::{detect_encoders, ffmpeg_bin, HostGame};
 use crate::state::{AppState, StreamCfg};
-use crate::util::{config_path, connect_target, forget_peer_key, is_executable, AUTO_CONNECT};
+use crate::util::{config_path, connect_target, forget_peer_key, forget_peer_pq_key, is_executable, AUTO_CONNECT};
 
 /// Where the app log lives (Settings shows it next to the "open" button).
 #[tauri::command]
@@ -103,6 +103,7 @@ pub(crate) async fn forget_peer(
 		.ok_or_else(|| crate::i18n::t("err.badTarget").to_string())?;
 	let relay = state.config.lock().unwrap().relay.clone();
 	forget_peer_key(&app, &relay, &device_id);
+	forget_peer_pq_key(&app, &relay, &device_id);
 	Ok(())
 }
 
@@ -1018,20 +1019,19 @@ pub(crate) fn gamepad_nav_start(app: AppHandle, state: State<'_, AppState>) {
 				.map(|p| (p.kind, p.state))
 				.collect();
 			// `left_y` is up-positive (see input/hub.rs), so up = positive deflection.
-			let nav = pads
-				.first()
-				.map(|(_, st)| NavInput {
-					up: st.is_pressed(button::DPAD_UP) || st.left_y > T,
-					down: st.is_pressed(button::DPAD_DOWN) || st.left_y < -T,
-					left: st.is_pressed(button::DPAD_LEFT) || st.left_x < -T,
-					right: st.is_pressed(button::DPAD_RIGHT) || st.left_x > T,
-					a: st.is_pressed(button::A),
-					b: st.is_pressed(button::B),
-					x: st.is_pressed(button::X),
-					lb: st.is_pressed(button::LB),
-					rb: st.is_pressed(button::RB),
-				})
-				.unwrap_or_default();
+			// EVERY connected pad drives the menu (OR of all): reading only the first pad
+			// (sorted by uuid) left every other controller dead in gaming mode.
+			let nav = pads.iter().fold(NavInput::default(), |n, (_, st)| NavInput {
+				up: n.up || st.is_pressed(button::DPAD_UP) || st.left_y > T,
+				down: n.down || st.is_pressed(button::DPAD_DOWN) || st.left_y < -T,
+				left: n.left || st.is_pressed(button::DPAD_LEFT) || st.left_x < -T,
+				right: n.right || st.is_pressed(button::DPAD_RIGHT) || st.left_x > T,
+				a: n.a || st.is_pressed(button::A),
+				b: n.b || st.is_pressed(button::B),
+				x: n.x || st.is_pressed(button::X),
+				lb: n.lb || st.is_pressed(button::LB),
+				rb: n.rb || st.is_pressed(button::RB),
+			});
 			// Another app is focused: the menu ignores the pad (all released), and after
 			// refocus only once everything was let go (a held A must not click in Pulsar).
 			let any = nav != NavInput::default();

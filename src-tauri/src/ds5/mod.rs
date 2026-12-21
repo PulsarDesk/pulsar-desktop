@@ -6,6 +6,7 @@ pub mod audio;
 pub mod bridge;
 pub mod client;
 pub mod client_audio;
+pub mod default_keeper;
 pub mod endpoint;
 pub mod headset;
 pub mod hid;

@@ -167,6 +167,14 @@ impl PadAudio {
 		}
 	}
 
+	/// The user's jitter buffer (`Ds5Prefs::jitter_ms`) for a USB pad's audio stream; a BT
+	/// pad uses `Pad::set_jitter_buffer` instead.
+	pub fn set_jitter_ms(&mut self, ms: u32) {
+		if let Some(u) = self.usb.as_mut() {
+			u.set_jitter_ms(ms);
+		}
+	}
+
 	/// Drop the USB pad's queued audio (the headset route ended: what is queued was meant
 	/// for the headphones only).
 	pub fn flush_usb(&mut self) {
@@ -219,9 +227,16 @@ impl PadAudio {
 }
 
 /// Jitter buffer of a USB pad's audio stream: start after ~64 ms, flush past ~256 ms
-/// (the same 6 / 24 slots as the BT pad's FIFO).
+/// (the same 6 / 24 slots as the BT pad's FIFO). The default; the user's
+/// `Ds5Prefs::jitter_ms` replaces it ([`UsbAudio::set_jitter_ms`]).
 const PREBUFFER_MS: f32 = 64.0;
 const MAX_MS: f32 = 256.0;
+
+/// `(prebuffer, max)` in ms for a jitter setting, clamped like `Ds5Prefs::jitter_slots`.
+fn jitter_pacer_ms(ms: u32) -> (f32, f32) {
+	let pre = ms.clamp(11, 500) as f32;
+	(pre, pre * 4.0)
+}
 /// No slot for this long → the host stream stopped: pause and prebuffer next time.
 const IDLE: Duration = Duration::from_millis(200);
 /// Retry opening a missing endpoint at most this often (the pad's audio device can show
@@ -348,6 +363,8 @@ pub struct UsbAudio {
 	mic: Option<UsbMic>,
 	mic_tried: Option<Instant>,
 	last_slot: Option<Instant>,
+	/// Pacer `(prebuffer, max)` in ms.
+	jitter: (f32, f32),
 	// Last: SDL's AUDIO subsystem must outlive the streams above.
 	_sdl: Option<SdlAudio>,
 }
@@ -361,7 +378,18 @@ impl UsbAudio {
 			mic: None,
 			mic_tried: None,
 			last_slot: None,
+			jitter: (PREBUFFER_MS, MAX_MS),
 			_sdl: SdlAudio::init(),
+		}
+	}
+
+	pub fn set_jitter_ms(&mut self, ms: u32) {
+		let j = jitter_pacer_ms(ms);
+		if j != self.jitter {
+			self.jitter = j;
+			if let Some(o) = self.out.as_mut() {
+				o.pacer = UsbPacer::new(j.0, j.1);
+			}
 		}
 	}
 
@@ -372,6 +400,7 @@ impl UsbAudio {
 	fn open_out(&mut self) -> Option<&mut UsbOut> {
 		if self.out.is_none() && self._sdl.is_some() && Self::due(self.out_tried) {
 			self.out_tried = Some(Instant::now());
+			let (pre, max) = self.jitter;
 			self.out = endpoint::find(&self.hid_path, Kind::Playback).and_then(|ep| {
 				let stream = Stream::open(ep.id, sdl3_sys::audio::SDL_AUDIO_F32, USB_CHANNELS as i32)?;
 				let ch = stream.device_channels();
@@ -385,7 +414,7 @@ impl UsbAudio {
 					stream,
 					haptics_ok,
 					mixer: UsbSlotMixer::default(),
-					pacer: UsbPacer::new(PREBUFFER_MS, MAX_MS),
+					pacer: UsbPacer::new(pre, max),
 					ratio: 1.0,
 					playing: false,
 					dec,
@@ -563,6 +592,14 @@ impl UsbAudio {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn usb_jitter_follows_the_setting() {
+		assert_eq!(jitter_pacer_ms(64), (PREBUFFER_MS, MAX_MS), "default unchanged");
+		assert_eq!(jitter_pacer_ms(200), (200.0, 800.0));
+		assert_eq!(jitter_pacer_ms(0), (11.0, 44.0));
+		assert_eq!(jitter_pacer_ms(9999), (500.0, 2000.0));
+	}
 
 	#[test]
 	fn mic_ctl_follows_host_and_setting() {

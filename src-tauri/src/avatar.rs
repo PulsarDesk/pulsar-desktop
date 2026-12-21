@@ -382,6 +382,27 @@ pub(crate) async fn avatar_preview(app: tauri::AppHandle, mode: String) -> Optio
 		.unwrap_or(None)
 }
 
+/// The desktop wallpaper as a 16:9 JPEG `data:` URL (cover-cropped to 960×540), the art of
+/// the built-in Desktop entry on the Games screen. `None` when it can't be read (or macOS).
+#[tauri::command]
+pub(crate) async fn desktop_wallpaper() -> Option<String> {
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	{
+		tokio::task::spawn_blocking(|| {
+			let img = wallpaper_image()?.resize_to_fill(960, 540, image::imageops::FilterType::Triangle);
+			let mut out = std::io::Cursor::new(Vec::new());
+			image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82)
+				.encode_image(&img.to_rgb8())
+				.ok()?;
+			Some(data_url(&out.into_inner()))
+		})
+		.await
+		.unwrap_or(None)
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+	None
+}
+
 /// The OS user's display name (e.g. "Jane Doe") for the sidebar identity
 /// chip — replaces the generic "Bu cihaz" label with who is actually here.
 #[tauri::command]

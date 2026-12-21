@@ -122,6 +122,7 @@ export {
 	readClipboard,
 	windowControl,
 	isWindowMaximized,
-	startWindowResize
+	startWindowResize,
+	onFileDrop
 } from './api.dom';
 export type { ResizeEdge } from './api.dom';

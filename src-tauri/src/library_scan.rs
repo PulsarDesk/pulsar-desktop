@@ -79,7 +79,7 @@ pub(crate) async fn scan_libraries(app: AppHandle) -> Result<Vec<FoundGame>, Str
 
 /// Open a launcher URI (`steam://…`, `com.epicgames.launcher://…`, `heroic://…`) as a
 /// program + args, with no shell in between (the URIs hold `&` and `%`).
-fn uri_launch(uri: &str) -> (String, String) {
+pub(crate) fn uri_launch(uri: &str) -> (String, String) {
 	if cfg!(windows) {
 		("explorer.exe".into(), uri.into())
 	} else if cfg!(target_os = "macos") {

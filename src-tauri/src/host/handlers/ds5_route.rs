@@ -277,18 +277,13 @@ fn run_endpoint_capture(id: &str, mux: &SharedMux, state: &Arc<EndpointState>, p
 /// Drain the jitter buffer into the mux at a steady 48 kHz of wall clock, 5 ms per block,
 /// until the capture stops or ends.
 fn pace(rs: &Mutex<DriftResampler>, mux: &SharedMux, state: &EndpointState) {
-	let start = Instant::now();
-	let mut sent: u64 = 0;
+	// The thread stalled (> 200 ms): don't burst the backlog out; resume from now.
+	let mut clock = pulsar_core::audio::BlockClock::new(Instant::now(), RATE, PACE_FRAMES, Duration::from_millis(200));
 	let mut block = Vec::with_capacity(PACE_FRAMES * 2);
 	let mut bytes = Vec::with_capacity(PACE_FRAMES * 8);
 	let mut next_log = Instant::now() + Duration::from_secs(10);
 	while !state.stop.load(Ordering::SeqCst) && !state.ended.load(Ordering::SeqCst) {
-		let due = (start.elapsed().as_secs_f64() * RATE as f64) as u64;
-		if due > sent + RATE as u64 / 5 {
-			// The thread stalled (> 200 ms): don't burst the backlog out; resume from now.
-			sent = due - due % PACE_FRAMES as u64;
-		}
-		while sent + PACE_FRAMES as u64 <= due {
+		for _ in 0..clock.blocks_due(Instant::now()) {
 			block.clear();
 			rs.lock().unwrap().pull(PACE_FRAMES, &mut block);
 			bytes.clear();
@@ -301,7 +296,6 @@ fn pace(rs: &Mutex<DriftResampler>, mux: &SharedMux, state: &EndpointState) {
 			{
 				return; // stream retired
 			}
-			sent += PACE_FRAMES as u64;
 		}
 		if Instant::now() >= next_log {
 			let r = rs.lock().unwrap();

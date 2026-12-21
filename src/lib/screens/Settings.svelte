@@ -12,12 +12,13 @@
 	import NetworkTab from './Settings/NetworkTab.svelte';
 	import SecurityTab from './Settings/SecurityTab.svelte';
 	import GeneralTab from './Settings/GeneralTab.svelte';
+	import Controllers from '#lib/Controllers.svelte';
 
 	// `onReconnect` re-registers after relay/network changes. `padNav` = make every control
 	// here controller-navigable (set when Settings is shown inside the gaming-mode shell).
 	let { onReconnect, padNav = false }: { onReconnect?: () => void; padNav?: boolean } = $props();
 
-	let tab = $state<'display' | 'network' | 'security' | 'general'>('display');
+	let tab = $state<'display' | 'network' | 'security' | 'controllers' | 'general'>('display');
 
 	// Search across every tab (issue #6): while a query is set, all tabs render stacked and
 	// settingsSearch.ts hides what doesn't match. Ctrl/Cmd+F focuses the box, Esc clears it.
@@ -90,6 +91,7 @@
 		{ id: 'display', icon: 'monitor' },
 		{ id: 'network', icon: 'wifi' },
 		{ id: 'security', icon: 'shield' },
+		{ id: 'controllers', icon: 'gaming' },
 		{ id: 'general', icon: 'settings' }
 	] as const;
 	// Gaming mode is a pure client (it never hosts), so its Settings show only client
@@ -235,6 +237,8 @@
 						<NetworkTab bind:config {saveConfig} {setMode} {onReconnect} />
 					{:else if tb.id === 'security'}
 						<SecurityTab bind:config {toggleUnattended} {saveConfig} />
+					{:else if tb.id === 'controllers'}
+						<Controllers />
 					{:else}
 						<GeneralTab bind:config {saveConfig} {setAvatar} />
 					{/if}
@@ -256,6 +260,8 @@
 			<NetworkTab bind:config {saveConfig} {setMode} {onReconnect} />
 		{:else if tab === 'security'}
 			<SecurityTab bind:config {toggleUnattended} {saveConfig} />
+		{:else if tab === 'controllers'}
+			<Controllers />
 		{:else}
 			<GeneralTab bind:config {saveConfig} {setAvatar} />
 		{/if}

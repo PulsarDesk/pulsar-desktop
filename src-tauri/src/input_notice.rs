@@ -13,7 +13,7 @@
 //!   metadata-only connections (the mobile game-library fetch). A view-only session, or one
 //!   whose input all goes to a captured window, never gets here.
 //! * The desktop injector failing to open ([`SessionNotice::open_failed`]). It is retried at
-//!   most every [`OPEN_RETRY`] ([`SessionNotice::open_due`]), so a fix (the uinput rule) also
+//!   most every [`OPEN_RETRY`](pulsar_core::input::notice::OPEN_RETRY) ([`SessionNotice::open_due`]), so a fix (the uinput rule) also
 //!   heals the running session.
 //! * Windows, live: the target window belongs to an elevated process while the host is not
 //!   elevated and the SYSTEM helper is not connected (UIPI drops the input, `SendInput` still
@@ -21,7 +21,7 @@
 //!   under the cursor — and the secure desktop (UAC prompt, lock screen)
 //!   ([`SessionNotice::check_window`]). No elevation flow is offered for it.
 //!
-//! Rate limits: the client hears one cause at most every [`NOTICE_REPEAT`] (another cause at
+//! Rate limits: the client hears one cause at most every [`NOTICE_REPEAT`](pulsar_core::input::notice::NOTICE_REPEAT) (another cause at
 //! once), and the Windows window notice once per newly blocked window, at most every
 //! [`WINDOW_REPEAT`]. The host toast is shown at most once per cause every [`TOAST_EVERY`]
 //! across all sessions.
@@ -33,17 +33,15 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use pulsar_core::input::notice::NoticeGate;
 use pulsar_core::input::InputFailure;
 use pulsar_core::service::DataMsg;
 use tauri::{AppHandle, Manager};
 
 /// The host toast for one cause at most this often (all sessions together).
 const TOAST_EVERY: Duration = Duration::from_secs(10 * 60);
-/// The client hears the same cause at most this often (a still-failing preflight, a failed
-/// injector open).
-const NOTICE_REPEAT: Duration = Duration::from_secs(60);
-/// A desktop injector that failed to open is retried at most this often (on input).
-const OPEN_RETRY: Duration = Duration::from_secs(5);
+// The client's notice cadence (`NOTICE_REPEAT`, `OPEN_RETRY`) lives in pulsar-core
+// `input::notice`.
 /// Windows: the same blocked window is re-announced to the client at most this often.
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOW_REPEAT: Duration = Duration::from_secs(60);
@@ -52,22 +50,7 @@ const WINDOW_REPEAT: Duration = Duration::from_secs(60);
 const WINDOW_POLL: Duration = Duration::from_millis(500);
 
 fn reason_key(f: InputFailure, host: bool) -> &'static str {
-	match (f, host) {
-		(InputFailure::UinputDenied, false) => "input.client.uinput_denied",
-		(InputFailure::MacAccessibility, false) => "input.client.mac_accessibility",
-		(InputFailure::WinElevatedWindow, false) => "input.client.win_elevated",
-		(InputFailure::WinSecureDesktop, false) => "input.client.win_secure_desktop",
-		(InputFailure::AndroidControlOff, false) => "input.client.android_control_off",
-		(InputFailure::AndroidControlMissing, false) => "input.client.android_control_missing",
-		(InputFailure::Other, false) => "input.client.unavailable",
-		(InputFailure::UinputDenied, true) => "input.host.uinput_denied",
-		(InputFailure::MacAccessibility, true) => "input.host.mac_accessibility",
-		(InputFailure::WinElevatedWindow, true) => "input.host.win_elevated",
-		(InputFailure::WinSecureDesktop, true) => "input.host.win_secure_desktop",
-		(InputFailure::AndroidControlOff, true) => "input.host.android_control_off",
-		(InputFailure::AndroidControlMissing, true) => "input.host.android_control_missing",
-		(InputFailure::Other, true) => "input.host.unavailable",
-	}
+	f.notice_key(host)
 }
 
 /// The host's toast line (active language). Linux: when the uinput rule is already
@@ -118,18 +101,6 @@ fn tell_client(out: &tokio::sync::mpsc::Sender<DataMsg>, f: InputFailure) {
 	});
 }
 
-/// Whether the client may hear about `f` now, given `told` (the last cause it heard, and
-/// when); records it if so. Another cause at once, the same one after [`NOTICE_REPEAT`].
-fn notice_due(told: &mut Option<(InputFailure, Instant)>, f: InputFailure, now: Instant) -> bool {
-	match *told {
-		Some((g, t)) if g == f && now.duration_since(t) < NOTICE_REPEAT => false,
-		_ => {
-			*told = Some((f, now));
-			true
-		}
-	}
-}
-
 /// The host went online: with unattended access on (a machine meant to be reached while
 /// nobody sits at it), run the preflight off the caller's thread and toast a problem, so it
 /// can be fixed before anyone connects. Once per process: every Pulsar goes online as a host
@@ -163,13 +134,9 @@ pub(crate) fn host_started(app: &AppHandle) {
 pub(crate) struct SessionNotice {
 	out: tokio::sync::mpsc::Sender<DataMsg>,
 	app: AppHandle,
-	/// The last cause the client heard, and when ([`notice_due`]).
-	told: Option<(InputFailure, Instant)>,
-	/// The preflight passed in this session (it is not run again).
-	preflight_ok: bool,
-	preflight_at: Option<Instant>,
-	/// The desktop injector's last failed open (retried after [`OPEN_RETRY`]).
-	open_failed_at: Option<Instant>,
+	/// When the client hears a cause, and when the preflight / a failed injector open is
+	/// retried (pulsar-core `input::notice`).
+	gate: NoticeGate,
 	#[cfg(windows)]
 	window: WindowWatch,
 }
@@ -179,44 +146,37 @@ impl SessionNotice {
 		Self {
 			out,
 			app,
-			told: None,
-			preflight_ok: false,
-			preflight_at: None,
-			open_failed_at: None,
+			gate: NoticeGate::new(),
 			#[cfg(windows)]
 			window: WindowWatch::default(),
 		}
 	}
 
 	/// Tell the client (and toast the host) about `f`, unless the client heard the same cause
-	/// less than [`NOTICE_REPEAT`] ago.
+	/// less than [`NOTICE_REPEAT`](pulsar_core::input::notice::NOTICE_REPEAT) ago.
 	fn notify(&mut self, f: InputFailure, now: Instant) {
-		if notice_due(&mut self.told, f, now) {
+		if self.gate.notice_due(f, now) {
 			tell_client(&self.out, f);
 			toast(&self.app, f);
 		}
 	}
 
 	/// Whether to (re)try opening the desktop injector now: never tried, or the last failure
-	/// is [`OPEN_RETRY`] old (a fixed permission then heals the running session).
+	/// is [`OPEN_RETRY`](pulsar_core::input::notice::OPEN_RETRY) old (a fixed permission then heals the running session).
 	pub(crate) fn open_due(&self, now: Instant) -> bool {
-		self.open_failed_at
-			.is_none_or(|t| now.duration_since(t) >= OPEN_RETRY)
+		self.gate.open_due(now)
 	}
 
 	/// The desktop injector opened; after a failure the cause was fixed meanwhile.
 	pub(crate) fn opened(&mut self) {
-		if self.open_failed_at.take().is_some() {
+		if self.gate.opened() {
 			tracing::info!("desktop input available again");
-			self.told = None;
-			self.preflight_ok = false;
-			self.preflight_at = None;
 		}
 	}
 
 	/// The desktop injector could not be created.
 	pub(crate) fn open_failed(&mut self, e: &std::io::Error, now: Instant) {
-		self.open_failed_at = Some(now);
+		self.gate.open_failed(now);
 		let f = if cfg!(target_os = "linux")
 			&& matches!(
 				e.kind(),
@@ -232,18 +192,13 @@ impl SessionNotice {
 	/// Input is about to go to the desktop injector with control granted: run the preflight
 	/// (Linux `/dev/uinput`; macOS Accessibility, where `DesktopInput::new` succeeds without the
 	/// grant and every event is dropped). Once it passes it is not run again; while it fails it
-	/// runs at most every [`NOTICE_REPEAT`].
+	/// runs at most every [`NOTICE_REPEAT`](pulsar_core::input::notice::NOTICE_REPEAT).
 	pub(crate) fn preflight(&mut self, now: Instant) {
-		if self.preflight_ok
-			|| self
-				.preflight_at
-				.is_some_and(|t| now.duration_since(t) < NOTICE_REPEAT)
-		{
+		if !self.gate.preflight_due(now) {
 			return;
 		}
-		self.preflight_at = Some(now);
 		match pulsar_core::input::permission::preflight() {
-			None => self.preflight_ok = true,
+			None => self.gate.preflight_passed(),
 			Some(f) => self.notify(f, now),
 		}
 	}
@@ -514,34 +469,6 @@ mod tests {
 		assert!(toast_due(
 			InputFailure::AndroidControlOff,
 			t0 + TOAST_EVERY + Duration::from_secs(1)
-		));
-	}
-
-	#[test]
-	fn client_hears_a_cause_once_a_minute_and_another_cause_at_once() {
-		let mut told = None;
-		let t0 = Instant::now();
-		assert!(notice_due(&mut told, InputFailure::UinputDenied, t0));
-		// The failed injector open right after the preflight (same cause): not twice.
-		assert!(!notice_due(
-			&mut told,
-			InputFailure::UinputDenied,
-			t0 + Duration::from_secs(5)
-		));
-		assert!(notice_due(
-			&mut told,
-			InputFailure::Other,
-			t0 + Duration::from_secs(6)
-		));
-		assert!(notice_due(
-			&mut told,
-			InputFailure::UinputDenied,
-			t0 + Duration::from_secs(7)
-		));
-		assert!(notice_due(
-			&mut told,
-			InputFailure::UinputDenied,
-			t0 + Duration::from_secs(7) + NOTICE_REPEAT
 		));
 	}
 

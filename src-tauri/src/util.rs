@@ -250,12 +250,69 @@ pub(crate) async fn connect_target(
 	relay: &str,
 ) -> Result<(pulsar_core::Session, String), String> {
 	let res = connect_target_inner(app, node, discovery, target, network_mode, relay).await;
+	let res = match res {
+		Ok((s, label)) => check_pq_pin(app, relay, &s).await.map(|()| (s, label)),
+		Err(e) => Err(e),
+	};
 	if let Err(e) = &res {
 		// Every failed connect lands in the log with the path that produced it — the UI only
 		// shows the friendly mapping, which can't tell the paths apart.
 		tracing::warn!(target, ?network_mode, error = %e, "connect failed");
 	}
 	res
+}
+
+/// Post-quantum TOFU, next to the X25519 pin: the hash of the ML-DSA-87 identity a relay
+/// device id first showed (`known_peers_pq.json`, same `(relay, id)` keys). A later
+/// connect to that id must show the same key AND still be post-quantum: a different key is
+/// `IDENTITY_CHANGED`, a missing one (an attacker stripping the upgrade, or a downgrade to
+/// an old build) is `PQ_DOWNGRADE`. Typed-IP targets have no id to pin (as for X25519).
+async fn check_pq_pin(app: &AppHandle, relay: &str, s: &pulsar_core::Session) -> Result<(), String> {
+	let id = s.peer();
+	if id.0 == 0 {
+		return Ok(());
+	}
+	let got = s.peer_pq_key().await.map(|k| k.iter().map(|b| format!("{b:02x}")).collect::<String>());
+	let path = data_dir(app).join("known_peers_pq.json");
+	let entry = peer_key_entry(relay, &id);
+	let _guard = PEERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let mut map: std::collections::HashMap<String, String> = std::fs::read_to_string(&path)
+		.ok()
+		.and_then(|raw| serde_json::from_str(&raw).ok())
+		.unwrap_or_default();
+	match (map.get(&entry), got) {
+		(Some(pinned), Some(got)) if *pinned != got => {
+			tracing::warn!(id = %id.grouped(), "post-quantum identity changed — refused");
+			Err(format!("IDENTITY_CHANGED:{}", id.grouped()))
+		}
+		(Some(_), None) => {
+			tracing::warn!(id = %id.grouped(), "device was post-quantum before, not now — refused");
+			Err(format!("PQ_DOWNGRADE:{}", id.grouped()))
+		}
+		(None, Some(got)) => {
+			map.insert(entry, got);
+			if let Ok(json) = serde_json::to_string(&map) {
+				atomic_write_json(&path, &json);
+			}
+			Ok(())
+		}
+		_ => Ok(()),
+	}
+}
+
+/// Forget the post-quantum pin too (with `forget_peer_key`).
+pub(crate) fn forget_peer_pq_key(app: &AppHandle, relay: &str, id: &DeviceId) {
+	let path = data_dir(app).join("known_peers_pq.json");
+	let _guard = PEERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let mut map: std::collections::HashMap<String, String> = std::fs::read_to_string(&path)
+		.ok()
+		.and_then(|raw| serde_json::from_str(&raw).ok())
+		.unwrap_or_default();
+	if map.remove(&peer_key_entry(relay, id)).is_some() {
+		if let Ok(json) = serde_json::to_string(&map) {
+			atomic_write_json(&path, &json);
+		}
+	}
 }
 
 /// `ConnError::P2pFailed` reads "direct P2P connection failed and relay fallback is
@@ -355,14 +412,45 @@ async fn connect_target_inner(
 			}
 		}
 	}
-	// Path choice when the host is ALSO reachable over a VPN overlay: direct internet P2P wins
-	// (no tunnel in the way); a relayed internet path loses to the overlay's direct one (the
-	// relay is an extra hop — measured 2026-11-08: ~125 ms relayed vs ~38 ms over ZeroTier).
+	// Path choice when the host is ALSO reachable over a VPN overlay: a relayed internet path
+	// loses to the overlay's direct one (the relay is an extra hop — measured 2026-11-08:
+	// ~125 ms relayed vs ~38 ms over ZeroTier). A direct internet path is timed against the
+	// overlay and the clearly faster one wins: the two routes can differ a lot (an ISP peering
+	// detour vs an overlay routed through a nearby node), and near-ties stay on the internet
+	// path (no tunnel in the way).
 	if let Some(addr) = overlay_addr {
 		let internet = node.connect_pinned(id, pinned).await;
 		let relayed = matches!(&internet, Ok(s) if s.transport() == pulsar_core::Transport::Relay);
-		if internet.is_ok() && !relayed {
-			tracing::info!(overlay = %addr, "path choice: direct internet P2P (preferred over the VPN overlay)");
+		if let Some(inet) = internet.as_ref().ok().filter(|_| !relayed) {
+			let direct_ms = inet.path_latency().await.and_then(|(d, _)| d);
+			let t0 = std::time::Instant::now();
+			let overlay = tokio::time::timeout(
+				std::time::Duration::from_millis(1500),
+				node.connect_direct(addr, pinned),
+			)
+			.await;
+			// The handshake is one round trip (Hello → HelloAck) plus key derivation: a slight
+			// over-estimate of the overlay's RTT, against the internet path's best probe.
+			let overlay_ms = t0.elapsed().as_secs_f32() * 1000.0;
+			match (overlay, direct_ms) {
+				(Ok(Ok(sess)), Some(d)) if overlay_ms + OVERLAY_MARGIN_MS < d => {
+					tracing::info!(%addr, overlay_ms, direct_ms = d, "path choice: VPN overlay (faster than direct internet P2P)");
+					if let Ok(mut other) = internet {
+						let _ = pulsar_core::service::send_bye(&mut other).await;
+					}
+					if let Some(k) = sess.peer_pubkey().await {
+						pin_peer_key(app, relay, &id, &k);
+					}
+					return Ok((sess, id.grouped()));
+				}
+				(Ok(Ok(mut sess)), d) => {
+					tracing::info!(overlay = %addr, overlay_ms, direct_ms = ?d, "path choice: direct internet P2P (the VPN overlay isn't clearly faster)");
+					let _ = pulsar_core::service::send_bye(&mut sess).await;
+				}
+				_ => {
+					tracing::info!(overlay = %addr, "path choice: direct internet P2P (the VPN overlay didn't answer)");
+				}
+			}
 		} else if let Ok(Ok(sess)) = tokio::time::timeout(
 			std::time::Duration::from_millis(1500),
 			node.connect_direct(addr, pinned),
@@ -413,6 +501,10 @@ async fn connect_target_inner(
 	}
 	Ok((sess, id.grouped()))
 }
+
+/// The VPN overlay must beat a direct internet path by this much to be chosen (its RTT comes
+/// from one handshake, the internet path's from the best of several probes).
+const OVERLAY_MARGIN_MS: f32 = 15.0;
 
 /// Look up a play session's side-channel sender (clipboard/chat/file/audio).
 pub(crate) fn data_sender(

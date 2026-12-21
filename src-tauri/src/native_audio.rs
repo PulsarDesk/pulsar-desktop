@@ -45,15 +45,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::audio_devices::{self as devs, Kind, Opened, Retry};
-use pulsar_core::audio::Repaired;
+use pulsar_core::audio::{fade, halve_f32, l16_to_f32, ConcealPlan, Repaired, MAX_CONCEAL};
 
 /// The host's Opus rate (`pulsar_core::audio::SAMPLE_RATE`).
 const RATE: u32 = 48_000;
 /// Stereo: the client always asks for it, and the host clamps the stream to the request.
 const CHANNELS: usize = 2;
-/// Lost packets in a row that libopus conceals (≈50 ms at the host's 10 ms frames). A longer
-/// gap is an outage: concealing it would only add latency, so the decoder restarts instead.
-const MAX_CONCEAL: u16 = 5;
 /// Largest Opus frame, per channel (120 ms).
 const MAX_FRAME: usize = 5760;
 /// Packets buffered between the network task and the player thread before they are dropped.
@@ -109,34 +106,7 @@ pub(crate) fn rtp_opus(pkt: &[u8]) -> Option<(u16, &[u8])> {
 
 /// [`rtp_opus`] plus the payload type: 97 = Opus, 98 = uncompressed L16
 /// (`pulsar_core::audio::{OPUS,L16}_PAYLOAD_TYPE`).
-pub(crate) fn rtp_audio(pkt: &[u8]) -> Option<(u8, u16, &[u8])> {
-	if pkt.len() < 12 || pkt[0] >> 6 != 2 {
-		return None;
-	}
-	let pt = pkt[1] & 0x7f;
-	let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
-	let mut off = 12 + (pkt[0] & 0x0f) as usize * 4;
-	if pkt[0] & 0x10 != 0 {
-		let ext = pkt.get(off + 2..off + 4)?;
-		off += 4 + u16::from_be_bytes([ext[0], ext[1]]) as usize * 4;
-	}
-	let mut end = pkt.len();
-	if pkt[0] & 0x20 != 0 {
-		// Padding: the last byte counts the padding bytes.
-		end = end.checked_sub(*pkt.last()? as usize)?;
-	}
-	let payload = pkt.get(off..end)?;
-	(!payload.is_empty()).then_some((pt, seq, payload))
-}
-
-/// Decode an L16 payload (16-bit big-endian, interleaved stereo) into `out`; returns frames.
-fn decode_l16(payload: &[u8], out: &mut [f32]) -> usize {
-	let n = (payload.len() / 2).min(out.len()) / CHANNELS * CHANNELS;
-	for (o, b) in out[..n].iter_mut().zip(payload.chunks_exact(2)) {
-		*o = i16::from_be_bytes([b[0], b[1]]) as f32 / 32768.0;
-	}
-	n / CHANNELS
-}
+pub(crate) use pulsar_core::service::media::rtp_audio;
 
 /// Where decoded audio goes: the client output or a DualSense's headset jack (module docs).
 struct Route {
@@ -170,31 +140,6 @@ fn want_output(id: u64) -> (Option<u32>, Option<Vec<devs::Dev>>) {
 		.or_else(crate::ds4_headset::target)
 		.or_else(|| list.as_deref().and_then(|l| devs::resolve(&devs::pref(Kind::Speaker), l)));
 	(w, list)
-}
-
-/// Fade length on a switch, frames (5 ms).
-const FADE_FRAMES: usize = 240;
-
-/// Scale the first `FADE_FRAMES` frames up from 0 (`up`) or the whole packet's tail down.
-fn fade(pcm: &mut [f32], up: bool) {
-	let frames = pcm.len() / CHANNELS;
-	let n = FADE_FRAMES.min(frames);
-	if up {
-		for i in 0..n {
-			let g = i as f32 / n as f32;
-			for c in 0..CHANNELS {
-				pcm[i * CHANNELS + c] *= g;
-			}
-		}
-	} else {
-		let start = frames - n;
-		for i in 0..n {
-			let g = 1.0 - (i + 1) as f32 / n as f32;
-			for c in 0..CHANNELS {
-				pcm[(start + i) * CHANNELS + c] *= g;
-			}
-		}
-	}
 }
 
 impl Route {
@@ -304,7 +249,7 @@ impl Route {
 				}
 				if self.fade_in && out.is_some() {
 					self.fade_in = false;
-					fade(pcm, true);
+					fade(pcm, CHANNELS, true);
 				}
 				if let Some(s) = out.as_mut() {
 					s.push(pcm);
@@ -319,7 +264,7 @@ impl Route {
 					tracing::info!("audio: client output silenced (DualSense headset jack)");
 					// The last local packet fades out; the pad's route fades in on its own.
 					if let Some(s) = out.as_mut() {
-						fade(pcm, false);
+						fade(pcm, CHANNELS, false);
 						s.push(pcm);
 						return;
 					}
@@ -409,28 +354,32 @@ fn run(packets: mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>, play_id: u64, la
 					let _ = decoder.reset_state();
 					continue;
 				}
-				Repaired::Lost(n) if n > MAX_CONCEAL => {
-					// An outage: concealing it would only add latency.
-					stats!().restarts += 1;
-					let _ = decoder.reset_state();
-					continue;
-				}
 				Repaired::Lost(n) => {
-					for _ in 0..n {
-						if last_pt == pulsar_core::audio::L16_PAYLOAD_TYPE {
-							// Uncompressed: no codec PLC — replay the last packet, halved each time,
-							// so a lost one is a dip rather than a hard gap.
-							for x in last_l16.iter_mut() {
-								*x *= 0.5;
+					match ConcealPlan::for_loss(n, last_pt, MAX_CONCEAL) {
+						ConcealPlan::Reset => {
+							// An outage: concealing it would only add latency.
+							stats!().restarts += 1;
+							let _ = decoder.reset_state();
+						}
+						ConcealPlan::ReplayL16(n) => {
+							for _ in 0..n {
+								// Uncompressed: no codec PLC — replay the last packet, halved each time,
+								// so a lost one is a dip rather than a hard gap.
+								halve_f32(&mut last_l16);
+								let mut l = last_l16.clone();
+								route.emit(&mut out, &mut l);
+								concealed += 1;
+								stats!().concealed += 1;
 							}
-							let mut l = last_l16.clone();
-							route.emit(&mut out, &mut l);
-							concealed += 1;
-							stats!().concealed += 1;
-						} else if let Ok(got) = decoder.decode_float(&[], &mut pcm[..frame * CHANNELS], false) {
-							route.emit(&mut out, &mut pcm[..got * CHANNELS]);
-							concealed += 1;
-							stats!().concealed += 1;
+						}
+						ConcealPlan::Conceal(n) => {
+							for _ in 0..n {
+								if let Ok(got) = decoder.decode_float(&[], &mut pcm[..frame * CHANNELS], false) {
+									route.emit(&mut out, &mut pcm[..got * CHANNELS]);
+									concealed += 1;
+									stats!().concealed += 1;
+								}
+							}
 						}
 					}
 					continue;
@@ -441,7 +390,7 @@ fn run(packets: mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>, play_id: u64, la
 			last_pt = pt;
 			if pt == pulsar_core::audio::L16_PAYLOAD_TYPE {
 				stats!().raw = true;
-				let got = decode_l16(payload, &mut pcm);
+				let got = l16_to_f32(payload, &mut pcm, CHANNELS);
 				if got > 0 {
 					frame = got.min(MAX_FRAME);
 					last_l16.clear();
@@ -546,6 +495,11 @@ const GAIN_PER_MS: f32 = 0.0005;
 /// repeat inside `EASE_QUIET` keep the raise. A wired LAN session never goes past
 /// `LAN_MAX_TARGET_MS` (a Wi-Fi client keeps `MAX_TARGET_MS`, see `start`).
 const DRY_STEP_MS: f32 = 10.0;
+/// A queue below this is a dry one. Not 0: while the rate correction is active (ratio ≠ 1.0)
+/// SDL's resampler keeps a few input frames back, so the queued count never reaches 0 and an
+/// empty queue read as 0.1–0.9 ms — the device played silence (crackle) and `dry` stayed 0,
+/// so the target never grew (measured 2026-12-20: q_ms "0-50" every window, dry=0).
+const DRY_MS: f32 = 1.0;
 const DRY_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_TARGET_MS: f32 = 120.0;
 const LAN_MAX_TARGET_MS: f32 = 60.0;
@@ -759,7 +713,7 @@ impl SdlOut {
 			self.last_drain = now;
 		}
 		self.last_push = now;
-		if self.playing && before <= 0.0 {
+		if self.playing && before < DRY_MS {
 			// Ran dry: the device has been playing silence — a crackle. Buffer more (once per
 			// burst, see DRY_DEBOUNCE).
 			self.stats.dry += 1;
@@ -900,58 +854,6 @@ mod tests {
 				amp * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
 			})
 			.collect()
-	}
-
-	#[test]
-	fn fades_ramp_in_and_out() {
-		let mut a = vec![1.0f32; 480 * CHANNELS];
-		fade(&mut a, true);
-		assert_eq!((a[0], a[1]), (0.0, 0.0));
-		assert!(a[(FADE_FRAMES / 2) * CHANNELS] > 0.4 && a[(FADE_FRAMES / 2) * CHANNELS] < 0.6);
-		assert_eq!(a[FADE_FRAMES * CHANNELS], 1.0);
-		let mut b = vec![1.0f32; 480 * CHANNELS];
-		fade(&mut b, false);
-		assert_eq!(b[0], 1.0);
-		assert_eq!(*b.last().unwrap(), 0.0);
-		// Shorter than the fade: the whole packet ramps.
-		let mut c = vec![1.0f32; 10 * CHANNELS];
-		fade(&mut c, false);
-		assert_eq!(c[c.len() - 1], 0.0);
-		assert!(c[0] > 0.8);
-	}
-
-	#[test]
-	fn the_payload_skips_the_rtp_header_csrcs_extension_and_padding() {
-		assert_eq!(rtp_opus(&rtp(7, &[1, 2, 3])), Some((7, &[1u8, 2, 3][..])));
-		// 1 CSRC + a 1-word extension + 2 padding bytes.
-		let mut p = vec![0xB1, 97, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1];
-		p.extend_from_slice(&[0, 0, 0, 2]); // CSRC
-		p.extend_from_slice(&[0xBE, 0xDE, 0, 1, 1, 2, 3, 4]); // extension header + 1 word
-		p.extend_from_slice(&[5, 6]); // payload
-		p.extend_from_slice(&[0, 2]); // padding (count = 2)
-		assert_eq!(rtp_opus(&p), Some((9, &[5u8, 6][..])));
-	}
-
-	#[test]
-	fn non_rtp_and_empty_payloads_are_ignored() {
-		assert_eq!(rtp_opus(&[0x80, 97, 0]), None);
-		assert_eq!(rtp_opus(&rtp(1, &[])), None);
-		let mut v1 = rtp(1, &[1]);
-		v1[0] = 0x40; // RTP version 1
-		assert_eq!(rtp_opus(&v1), None);
-	}
-
-	#[test]
-	fn l16_packets_carry_their_payload_type_and_decode_to_floats() {
-		let mut pkt = rtp(7, &[0x40, 0x00, 0xc0, 0x00, 0x7f, 0xff, 0x80, 0x00]);
-		pkt[1] = pulsar_core::audio::L16_PAYLOAD_TYPE;
-		let (pt, seq, payload) = rtp_audio(&pkt).unwrap();
-		assert_eq!((pt, seq), (pulsar_core::audio::L16_PAYLOAD_TYPE, 7));
-		let mut out = [0f32; 8];
-		assert_eq!(decode_l16(payload, &mut out), 2, "two stereo frames");
-		assert_eq!(&out[..4], &[0.5, -0.5, 32767.0 / 32768.0, -1.0]);
-		// A trailing odd byte or half frame is dropped, never read past.
-		assert_eq!(decode_l16(&payload[..5], &mut out), 1);
 	}
 
 	#[test]

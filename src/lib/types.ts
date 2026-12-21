@@ -143,6 +143,7 @@ export type PulsarToast = {
 		| 'file-mod'
 		| 'kbd-perm'
 		| 'pad-off'
+		| 'pq-off'
 		| 'input-off'
 		| 'input-on'
 		| 'chat-in'

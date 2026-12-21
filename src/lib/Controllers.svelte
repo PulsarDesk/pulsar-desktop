@@ -9,7 +9,7 @@
 	import { api } from '#lib/api.js';
 	import type { ControllerInfo } from '#lib/types.js';
 	import { t } from '#lib/i18n.svelte.js';
-	import { ui, saveUi, slotOf } from '#lib/settings.svelte.js';
+	import { ui, saveUi, rankAmong, moveAmong } from '#lib/settings.svelte.js';
 	import type { Action } from 'svelte/action';
 
 	// Seg-button options (dark-mode styled, pad-operable) — replaces the native <select>s,
@@ -74,10 +74,9 @@
 				changed = true;
 			}
 		}
-		if (changed) {
-			saveUi();
-			api.setControllerOrder($state.snapshot(ui.controllerOrder) as string[]);
-		}
+		if (changed) saveUi();
+		// Always: a restored order whose pads are all known already must reach Rust too.
+		api.setControllerOrder($state.snapshot(ui.controllerOrder) as string[]);
 		// Push emulation + per-pad rumble maps once on every refresh so the Arcs are
 		// populated before a session starts (no extra IPC if unchanged — same values).
 		api.setControllerEmulation($state.snapshot(ui.controllerEmulation) as Record<string, string>);
@@ -129,11 +128,13 @@
 	}
 
 	// Build display rows ordered by current player slot (non-compact only).
-	// Uses slotOf(p.uuid) to compute each pad's slot index.
+	// Ranked among the pads this app knows (stale order entries skipped), as the play
+	// reader numbers the host slots.
 	const slotRows = $derived.by(() => {
+		const known = pads.map((p) => p.uuid);
 		return pads
 			.filter((p) => !only || p.uuid === only)
-			.map((p) => ({ slot: slotOf(p.uuid), pad: p }))
+			.map((p) => ({ slot: rankAmong(ui.controllerOrder, known, p.uuid), pad: p }))
 			.sort((a, b) => a.slot - b.slot);
 	});
 
@@ -147,28 +148,24 @@
 		}
 	}
 
-	function moveUp(uuid: string) {
+	// Swap with the nearest pad this app knows: a stale entry (a pad never plugged in
+	// here) in between would otherwise eat the press without changing the host order.
+	function move(uuid: string, dir: -1 | 1) {
 		ensureSeeded();
-		const idx = ui.controllerOrder.indexOf(uuid);
-		if (idx <= 0) return;
 		const order = $state.snapshot(ui.controllerOrder) as string[];
-		[order[idx - 1], order[idx]] = [order[idx], order[idx - 1]];
+		if (!moveAmong(order, pads.map((p) => p.uuid), uuid, dir)) return;
 		ui.controllerOrder.length = 0;
 		ui.controllerOrder.push(...order);
 		saveUi();
 		api.setControllerOrder($state.snapshot(ui.controllerOrder) as string[]);
 	}
 
+	function moveUp(uuid: string) {
+		move(uuid, -1);
+	}
+
 	function moveDown(uuid: string) {
-		ensureSeeded();
-		const idx = ui.controllerOrder.indexOf(uuid);
-		if (idx < 0 || idx >= ui.controllerOrder.length - 1) return;
-		const order = $state.snapshot(ui.controllerOrder) as string[];
-		[order[idx], order[idx + 1]] = [order[idx + 1], order[idx]];
-		ui.controllerOrder.length = 0;
-		ui.controllerOrder.push(...order);
-		saveUi();
-		api.setControllerOrder($state.snapshot(ui.controllerOrder) as string[]);
+		move(uuid, 1);
 	}
 
 	function setEmulation(uuid: string, value: 'auto' | 'xbox' | 'ds4') {
@@ -245,8 +242,9 @@
 								onclick={() => api.testControllerRumble(pad.uuid).catch(() => {})}
 							>{t('controllers.testBtn')}</button>
 						</div>
-						{#if pad.kind === 'Ds5'}
-							<!-- DualSense: level of the session audio on headphones in the pad's jack. -->
+						{#if pad.kind === 'Ds5' && ui.ds5.enabled}
+							<!-- DualSense: level of the session audio on headphones in the pad's jack
+							     (played by the passthrough: hidden while it is off). -->
 							<div class="seg-row">
 								<label class="seg-lab" for={`hpvol-${pad.uuid}`}>{t('controllers.headsetVolume')}</label>
 								<input

@@ -173,103 +173,105 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="chrome" class:mac={isMacWindow} data-tauri-drag-region onmousedown={onBarDown}>
 	<!-- The version sits on the left: the right group grows with every new button. -->
-	<span class="mono ver">{ver ? `Pulsar v${ver}` : 'Pulsar'}</span>
+	<span class="ver"><span class="vname">Pulsar</span>{#if ver}<span class="mono vnum">v{ver}</span>{/if}</span>
 	<div class="ctitle">{title}</div>
 	<div class="cright">
-		{#if update.available}
-			<!-- Update badge: sits LEFT of the split button; pulses until the user opens
-			     the modal. Shown even when this install can't self-update (the modal then
-			     explains how to update manually). -->
-			<button
-				class="game-btn upd"
-				use:navItem={gaming}
-				title={t('update.available')}
-				aria-label={t('update.available')}
-				onclick={() => (onUpdate ? onUpdate() : (update.open = true))}
-			>
-				<Icon name="download" size={16} />
-				<span class="upd-dot"></span>
-			</button>
-		{/if}
-		{#if onSplit}
-			<button
-				class="game-btn"
-				class:on={splitMode !== 'off'}
-				use:navItem={gaming}
-				title={t('chrome.split')}
-				aria-label={t('chrome.splitToggle')}
-				aria-pressed={splitMode !== 'off'}
-				onclick={onSplit}
-			>
-				<Icon name="split" size={16} />
-			</button>
-		{/if}
-		{#if splitMode !== 'off' && onOpenControllers}
-			<button
-				class="game-btn"
-				use:navItem={gaming}
-				title={t('controllers.title')}
-				aria-label={t('controllers.title')}
-				onclick={onOpenControllers}
-			>
-				<Icon name="gaming" size={16} />
-			</button>
-		{/if}
-		{#if splitMode !== 'off' && onOpenSettings}
-			<button
-				class="game-btn"
-				use:navItem={gaming}
-				title={t('nav.settings')}
-				aria-label={t('nav.settings')}
-				onclick={onOpenSettings}
-			>
-				<Icon name="settings" size={16} />
-			</button>
-		{/if}
-		{#if onTogglePin && !fullscreen}
-			<!-- "Keep on top" (issue #18): the window, with all its tabs. Hidden in fullscreen
-			     (the pin survives it and comes back on leaving). -->
-			<button
-				class="game-btn"
-				class:on={pinned}
-				use:navItem={gaming}
-				title={pinTitle}
-				aria-label={t('chrome.pin')}
-				aria-pressed={pinned}
-				onclick={() => onTogglePin()}
-			>
-				<Icon name="pin" size={16} />
-			</button>
-		{/if}
-		{#if onToggleFullscreen}
-			<button
-				class="game-btn"
-				class:on={fullscreen}
-				use:navItem={gaming}
-				title={fullscreenTitle}
-				aria-label={t('gaming.fullscreen')}
-				aria-pressed={fullscreen}
-				onclick={() => onToggleFullscreen()}
-			>
-				<Icon name="expand" size={16} />
-			</button>
-		{/if}
-		{#if showMode}
-			<button
-			class="game-btn"
-			class:on={gaming}
-			use:navItem={gaming}
-			title={modeLocked ? t('chrome.gamingLocked') : t('chrome.gamingMode')}
-			aria-label={t('chrome.gamingToggle')}
-			aria-pressed={gaming}
-			disabled={modeLocked}
-			onclick={() => {
-				if (!modeLocked) onToggleMode();
-			}}
-		>
-			<Icon name="gaming" size={16} />
-		</button>
-		{/if}
+		<div class="tools">
+			{#if update.available}
+				<!-- Update badge: sits LEFT of the split button; pulses until the user opens
+				     the modal. Shown even when this install can't self-update (the modal then
+				     explains how to update manually). -->
+				<button
+					class="game-btn upd"
+					use:navItem={gaming}
+					title={t('update.available')}
+					aria-label={t('update.available')}
+					onclick={() => (onUpdate ? onUpdate() : (update.open = true))}
+				>
+					<Icon name="download" size={16} />
+					<span class="upd-dot"></span>
+				</button>
+			{/if}
+			{#if onSplit}
+				<button
+					class="game-btn"
+					class:on={splitMode !== 'off'}
+					use:navItem={gaming}
+					title={t('chrome.split')}
+					aria-label={t('chrome.splitToggle')}
+					aria-pressed={splitMode !== 'off'}
+					onclick={onSplit}
+				>
+					<Icon name="split" size={16} />
+				</button>
+			{/if}
+			{#if splitMode !== 'off' && onOpenControllers}
+				<button
+					class="game-btn"
+					use:navItem={gaming}
+					title={t('controllers.title')}
+					aria-label={t('controllers.title')}
+					onclick={onOpenControllers}
+				>
+					<Icon name="gaming" size={16} />
+				</button>
+			{/if}
+			{#if splitMode !== 'off' && onOpenSettings}
+				<button
+					class="game-btn"
+					use:navItem={gaming}
+					title={t('nav.settings')}
+					aria-label={t('nav.settings')}
+					onclick={onOpenSettings}
+				>
+					<Icon name="settings" size={16} />
+				</button>
+			{/if}
+			{#if onTogglePin && !fullscreen}
+				<!-- "Keep on top" (issue #18): the window, with all its tabs. Hidden in fullscreen
+				     (the pin survives it and comes back on leaving). -->
+				<button
+					class="game-btn"
+					class:on={pinned}
+					use:navItem={gaming}
+					title={pinTitle}
+					aria-label={t('chrome.pin')}
+					aria-pressed={pinned}
+					onclick={() => onTogglePin()}
+				>
+					<Icon name="pin" size={16} />
+				</button>
+			{/if}
+			{#if onToggleFullscreen}
+				<button
+					class="game-btn"
+					class:on={fullscreen}
+					use:navItem={gaming}
+					title={fullscreenTitle}
+					aria-label={t('gaming.fullscreen')}
+					aria-pressed={fullscreen}
+					onclick={() => onToggleFullscreen()}
+				>
+					<Icon name="expand" size={16} />
+				</button>
+			{/if}
+			{#if showMode}
+				<button
+					class="game-btn"
+					class:on={gaming}
+					use:navItem={gaming}
+					title={modeLocked ? t('chrome.gamingLocked') : t('chrome.gamingMode')}
+					aria-label={t('chrome.gamingToggle')}
+					aria-pressed={gaming}
+					disabled={modeLocked}
+					onclick={() => {
+						if (!modeLocked) onToggleMode();
+					}}
+				>
+					<Icon name="gaming" size={16} />
+				</button>
+			{/if}
+		</div>
 		{#if isTauri && !isMacWindow}
 			<div class="winctl">
 				<button class="wc" onclick={() => winCtl('min')} title={t('chrome.minimize')} aria-label={t('chrome.minimize')}>
@@ -287,14 +289,15 @@
 </div>
 
 <style>
+	/* The title bar is part of the app frame: the same colour as the sidebar and tab strip,
+	   no rule under it (the content canvas below draws its own edge). */
 	.chrome {
 		height: 44px;
 		flex: none;
 		display: flex;
 		align-items: center;
 		padding: 0 14px;
-		border-bottom: 1px solid var(--border);
-		background: var(--surface);
+		background: var(--frame);
 		user-select: none;
 		position: relative;
 	}
@@ -307,8 +310,10 @@
 		left: 0;
 		right: 0;
 		text-align: center;
+		font-family: var(--font-display);
 		font-size: 13px;
 		font-weight: 600;
+		letter-spacing: -0.01em;
 		color: var(--text-muted);
 		pointer-events: none;
 	}
@@ -316,19 +321,45 @@
 		margin-left: auto;
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: 8px;
 		z-index: 1;
 	}
+	/* The window's tools on one pill-shaped rail. */
+	.tools {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+		padding: 2px;
+		border: 1px solid var(--border);
+		border-radius: var(--r-pill);
+		background: var(--surface-2);
+	}
+	.tools:empty {
+		display: none;
+	}
 	.ver {
-		font-size: 11.5px;
-		color: var(--text-faint);
+		display: inline-flex;
+		align-items: baseline;
+		gap: 6px;
 		/* Over the drag region: never steal the title-bar drag. */
 		pointer-events: none;
 		z-index: 1;
 		white-space: nowrap;
 		overflow: hidden;
-		text-overflow: ellipsis;
 		max-width: 22%;
+	}
+	.vname {
+		font-family: var(--font-display);
+		font-size: 13px;
+		font-weight: 600;
+		letter-spacing: -0.02em;
+		color: var(--text-muted);
+	}
+	.vnum {
+		font-size: 11px;
+		color: var(--text-faint);
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 	.upd {
 		position: relative;
@@ -336,12 +367,13 @@
 	}
 	.upd-dot {
 		position: absolute;
-		top: 3px;
-		right: 3px;
+		top: 4px;
+		right: 5px;
 		width: 7px;
 		height: 7px;
 		border-radius: 50%;
 		background: var(--accent);
+		box-shadow: 0 0 0 2px var(--surface-2);
 		animation: upd-pulse 1.6s ease-in-out infinite;
 	}
 	@keyframes upd-pulse {
@@ -359,40 +391,43 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 30px;
+		width: 32px;
 		height: 28px;
-		border: 1px solid var(--border);
-		border-radius: var(--r-sm);
-		background: var(--surface-2);
+		border: 1px solid transparent;
+		border-radius: var(--r-pill);
+		background: transparent;
 		color: var(--text-muted);
 		cursor: pointer;
 		transition:
-			background var(--dur) var(--ease),
-			color var(--dur) var(--ease),
-			border-color var(--dur) var(--ease);
+			background 140ms var(--ease),
+			color 140ms var(--ease),
+			border-color 140ms var(--ease),
+			box-shadow 140ms var(--ease);
 	}
 	.game-btn:hover:not(:disabled) {
-		background: var(--surface-3);
+		background: var(--surface);
 		color: var(--text);
+		box-shadow: var(--shadow-xs);
 	}
 	.game-btn:disabled {
 		opacity: 0.45;
 		cursor: not-allowed;
 	}
-	/* Active = gaming mode on: cyan accent (the accent family is already cyan via
-	   data-gaming, so this reads as the lit-up gaming control). */
+	/* Active = the toggle is on (gaming mode, split, pin, fullscreen): accent tint + ring
+	   (in gaming mode the accent family is cyan via data-gaming). */
 	.game-btn.on {
 		background: var(--accent-soft);
-		border-color: var(--accent);
-		color: var(--accent-ink);
+		border-color: var(--accent-ring);
+		color: var(--accent-fg);
 	}
 	/* An active toggle stays lit under the pointer (the plain hover rule outranks `.on`: right
 	   after the click the pointer is still on it and the button looked switched off). */
 	.game-btn.on:hover:not(:disabled) {
 		background: var(--accent-soft);
 		border-color: var(--accent);
-		color: var(--accent-ink);
-		filter: brightness(1.12);
+		color: var(--accent-fg);
+		box-shadow: none;
+		filter: brightness(1.08);
 	}
 	/* Frameless window controls: flush to the top-right corner, full bar height, no border —
 	   the standard custom-title-bar look. `margin-right` cancels the bar's right padding so they
@@ -405,7 +440,7 @@
 		margin-right: -14px;
 	}
 	.wc {
-		width: 44px;
+		width: 46px;
 		border: none;
 		background: transparent;
 		color: var(--text-muted);
@@ -413,15 +448,24 @@
 		display: grid;
 		place-items: center;
 		transition:
-			background var(--dur) var(--ease),
-			color var(--dur) var(--ease);
+			background 140ms var(--ease),
+			color 140ms var(--ease);
 	}
 	.wc:hover {
-		background: var(--surface-3);
+		background: color-mix(in oklch, var(--text) 8%, transparent);
 		color: var(--text);
 	}
 	.wc.close:hover {
 		background: #e81123;
 		color: #fff;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.game-btn,
+		.wc {
+			transition: none;
+		}
+		.upd-dot {
+			animation: none;
+		}
 	}
 </style>

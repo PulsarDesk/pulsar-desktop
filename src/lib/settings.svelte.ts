@@ -52,16 +52,25 @@ export const DS5_DEFAULTS: Ds5Settings = {
 	jitterMs: 64
 };
 
-/** The DualSense features in UI order, with their i18n label keys. */
+/** The DualSense features in UI order, with their i18n label keys. `sheddable` = auto-degrade
+ * can turn it off on a weak link (pulsar-core `SHED_ORDER`); the others only offer On / Off
+ * (their Auto behaves as On; a stored 'auto' is shown as On). */
 export const DS5_FEATURES = [
-	{ key: 'triggers', label: 'ds5.triggers' },
-	{ key: 'haptics', label: 'ds5.haptics' },
-	{ key: 'speaker', label: 'ds5.speaker' },
-	{ key: 'mic', label: 'ds5.mic' },
-	{ key: 'leds', label: 'ds5.leds' },
-	{ key: 'rumble', label: 'ds5.rumble' },
-	{ key: 'headset', label: 'ds5.headset' }
-] as const satisfies readonly { key: keyof Ds5Settings; label: string }[];
+	{ key: 'triggers', label: 'ds5.triggers', sheddable: false },
+	{ key: 'haptics', label: 'ds5.haptics', sheddable: true },
+	{ key: 'speaker', label: 'ds5.speaker', sheddable: true },
+	{ key: 'mic', label: 'ds5.mic', sheddable: true },
+	{ key: 'leds', label: 'ds5.leds', sheddable: false },
+	{ key: 'rumble', label: 'ds5.rumble', sheddable: false },
+	{ key: 'headset', label: 'ds5.headset', sheddable: true }
+] as const satisfies readonly { key: keyof Ds5Settings; label: string; sheddable: boolean }[];
+
+/** Whether a mode button shows as selected: for a feature that is never shed, a stored
+ * 'auto' is the same as 'on'. */
+export function ds5ModeSelected(sheddable: boolean, value: Ds5Mode, button: Ds5Mode): boolean {
+	if (sheddable) return value === button;
+	return button === 'off' ? value === 'off' : value !== 'off';
+}
 
 const DS5_MODES: readonly Ds5Mode[] = ['auto', 'on', 'off'];
 
@@ -475,39 +484,52 @@ export function saveUi() {
 	saveTick.n++;
 }
 
-/** Return the player-slot index (0-based) for the given controller UUID.
- * Reads the live `ui.controllerOrder` permutation so reorders apply without a
- * page reload. Returns `ui.controllerOrder.length` (i.e. "append") for UUIDs
- * not yet in the list — callers should treat that as "last slot + 1". */
-export function slotOf(uuid: string): number {
-	const i = ui.controllerOrder.indexOf(uuid);
-	return i >= 0 ? i : ui.controllerOrder.length;
+/**
+ * The player ranking of `uuid` among the pads in `known` (the pads this app has seen),
+ * in `order` (stale entries of pads never seen are skipped, as the play reader skips them
+ * when it numbers the host slots); pads missing from `order` rank after it. Pure helper.
+ */
+export function rankAmong(order: string[], known: string[], uuid: string): number {
+	const k = new Set(known);
+	const ranked = order.filter((u) => k.has(u));
+	for (const u of known) if (!ranked.includes(u)) ranked.push(u);
+	const i = ranked.indexOf(uuid);
+	return i >= 0 ? i : ranked.length;
 }
 
 /**
- * Swap two slot indices in a controller order array. Pure helper — no side effects.
- * Used by the overlay `ctrlswap` handler (Session.svelte) so the logic can be
- * unit-tested without a DOM or Tauri context.
- *
- * @param order  - Current order array (UUIDs at each slot position). Mutated in place.
- * @param seedFn - Called for each slot index that is missing from `order`; should
- *                 return the UUID of the pad that currently occupies that slot, or ''
- *                 if unknown. Called once per missing slot, in ascending slot order.
- * @param i      - First slot index to swap.
- * @param j      - Second slot index to swap.
- * @returns true if the swap was applied, false if i === j or indices are invalid.
+ * Move `uuid` one place up (`dir` = -1) or down (+1) among the pads in `known`: it swaps
+ * places in `order` with the nearest such pad, so stale entries in between never eat a
+ * press. Mutates `order`; false when there is nothing to swap with. Pure helper.
  */
-export function applyCtrlSwap(
-	order: string[],
-	seedFn: (slot: number) => string,
-	i: number,
-	j: number
-): boolean {
-	if (!Number.isFinite(i) || !Number.isFinite(j) || i === j || i < 0 || j < 0) return false;
-	const maxSlot = Math.max(i, j);
-	while (order.length <= maxSlot) {
-		order.push(seedFn(order.length));
+export function moveAmong(order: string[], known: string[], uuid: string, dir: -1 | 1): boolean {
+	const idx = order.indexOf(uuid);
+	if (idx < 0) return false;
+	const k = new Set(known);
+	for (let j = idx + dir; j >= 0 && j < order.length; j += dir) {
+		if (k.has(order[j])) {
+			[order[idx], order[j]] = [order[j], order[idx]];
+			return true;
+		}
 	}
-	[order[i], order[j]] = [order[j], order[i]];
+	return false;
+}
+
+/**
+ * The overlay's `ctrlswap i,j`: `i`/`j` are rows of the CONNECTED pads, ranked by `order`
+ * (pads not in it yet are appended first). Swaps those two pads' places in `order`, leaving
+ * stale entries (pads not plugged in) where they are. Mutates `order`; false when the rows
+ * don't map to two pads. Used by Session.svelte. Pure helper.
+ */
+export function swapLivePads(order: string[], connected: string[], i: number, j: number): boolean {
+	if (!Number.isFinite(i) || !Number.isFinite(j) || i === j || i < 0 || j < 0) return false;
+	for (const u of connected) if (u && !order.includes(u)) order.push(u);
+	const live = order.filter((u) => connected.includes(u));
+	const a = live[i];
+	const b = live[j];
+	if (!a || !b) return false;
+	const ia = order.indexOf(a);
+	const ib = order.indexOf(b);
+	[order[ia], order[ib]] = [order[ib], order[ia]];
 	return true;
 }

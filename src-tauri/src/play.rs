@@ -47,46 +47,9 @@ pub(crate) struct ResidentRender {
 	pub(crate) game_mode: bool,
 }
 
-/// "Otomatik" audio quality: the highest the path carries. Raw (~1.6 Mbit/s, no concealment to
-/// speak of) only on a LAN the probe measured with plenty of room and a host that can send it;
-/// High Opus (320 kb/s) once the probe saw a few Mbit/s â€” or on a LAN without a probe (older
-/// host); Standard (128 kb/s) otherwise.
-///
-/// Never Raw when this client reaches the host over Wi-Fi (`wifi`): L16 has no codec
-/// concealment, and Wi-Fi loses and reorders in bursts (hidden-gaps 1.11a). The user can still
-/// pick "raw" by hand.
-pub(crate) fn auto_audio_quality(
-	probe_kbps: Option<u32>,
-	path: crate::adapt_memory::PathClass,
-	host_raw: bool,
-	wifi: bool,
-) -> pulsar_core::audio::AudioQuality {
-	use crate::adapt_memory::PathClass;
-	use pulsar_core::audio::AudioQuality;
-	match probe_kbps {
-		Some(k) if host_raw && !wifi && path == PathClass::Lan && k >= 15_000 => AudioQuality::Raw,
-		Some(k) if k >= 3_000 => AudioQuality::High,
-		None if path == PathClass::Lan => AudioQuality::High,
-		_ => AudioQuality::Standard,
-	}
-}
-
-/// A Settings / session-menu preference â†’ what to ask the host for. `raw` falls back to High on
-/// a host that can't send it; anything else (incl. `auto`) takes the [`auto_audio_quality`] pick.
-pub(crate) fn audio_quality_for(
-	pref: &str,
-	auto: pulsar_core::audio::AudioQuality,
-	host_raw: bool,
-) -> pulsar_core::audio::AudioQuality {
-	use pulsar_core::audio::AudioQuality;
-	match pref {
-		"standard" => AudioQuality::Standard,
-		"high" => AudioQuality::High,
-		"raw" if host_raw => AudioQuality::Raw,
-		"raw" => AudioQuality::High,
-		_ => auto,
-	}
-}
+/// "Auto" audio quality and a Settings pick → what to ask the host for (shared with the mobile
+/// and PS5 clients; see `pulsar_core::audio::{auto_quality, quality_for}`).
+pub(crate) use pulsar_core::audio::{auto_quality as auto_audio_quality, quality_for as audio_quality_for};
 
 /// Whether this client advertises the cursor side-channel ([`StreamReq::cursor_external`]):
 /// it tells the host the client can draw the host pointer itself, so the host may use the
@@ -94,6 +57,19 @@ pub(crate) fn audio_quality_for(
 /// `PULSAR_CURSOR_SC=1` while it's being proven on the Pi; default OFF preserves the
 /// embedded-cursor behavior. Only meaningful with the native renderer (the only client
 /// that can draw a side-channel cursor over the video).
+/// A saved resolution pick as the overlay's row key (`res_opts`: "720p" … "4K", else "WxH");
+/// None = automatic.
+fn overlay_res_key(w: Option<u32>, h: Option<u32>) -> Option<String> {
+	match (w?, h?) {
+		(0, _) | (_, 0) => None,
+		(1280, 720) => Some("720p".into()),
+		(1920, 1080) => Some("1080p".into()),
+		(2560, 1440) => Some("1440p".into()),
+		(3840, 2160) => Some("4K".into()),
+		(w, h) => Some(format!("{w}x{h}")),
+	}
+}
+
 fn cursor_external_enabled() -> bool {
 	matches!(
 		std::env::var("PULSAR_CURSOR_SC").as_deref(),
@@ -124,9 +100,8 @@ fn yuv444_fits(max_px_s: u64, (w, h, fps): (u32, u32, u32)) -> bool {
 	w > 0 && h > 0 && u64::from(w) * u64::from(h) * u64::from(fps) <= max_px_s
 }
 
-/// The session codec: `resolve_codec`, except that with 4:4:4 wanted an "auto" pick is made
-/// among the codecs the renderer shows in 4:4:4 first — "auto" goes best-first (AV1 > HEVC >
-/// H.264), and an AV1 pick would stream 4:2:0 although HEVC 4:4:4 was there.
+/// The session codec (`pulsar_core::adapt::codec_pick::pick_codec`; `PULSAR_FORCE_CODEC`
+/// bypasses the negotiated-set clamp).
 fn pick_codec(
 	requested: &str,
 	allowed: &[String],
@@ -134,13 +109,8 @@ fn pick_codec(
 	decode_yuv444: &[String],
 	yuv444_wanted: bool,
 ) -> String {
-	if yuv444_wanted && (requested.is_empty() || requested == "auto") {
-		let both: Vec<String> = allowed.iter().filter(|c| decode_yuv444.contains(c)).cloned().collect();
-		if !both.is_empty() {
-			return resolve_codec("auto", &both, hw);
-		}
-	}
-	resolve_codec(requested, allowed, hw)
+	let forced = std::env::var("PULSAR_FORCE_CODEC").is_ok();
+	pulsar_core::adapt::codec_pick::pick_codec(requested, allowed, hw, decode_yuv444, yuv444_wanted, forced)
 }
 
 /// Format the host's monitors for the renderer's `caps` line `displays=` field, as
@@ -461,6 +431,8 @@ pub(crate) async fn start_remote_play(
 	// with a software-only AV1 decoder (the MF AV1 extension on a GPU without the DXVA
 	// profile) streams hardware HEVC instead of AV1 on the CPU — lower decode latency.
 	let hw_codecs = hw_decoded_codecs(&probed_decoders);
+	// The user's pick ("auto" or a codec) for the overlay's Codec row, not the resolved codec.
+	let codec_pick = if codec.is_empty() { "auto".to_string() } else { codec.clone() };
 	let codec = pick_codec(&codec, &allowed, &hw_codecs, &decode_yuv444, yuv444_wanted);
 	tracing::info!(%codec, ?allowed, ?hw_codecs, "stream codec resolved");
 
@@ -492,6 +464,12 @@ pub(crate) async fn start_remote_play(
 	// Falls back to the webview on any spawn failure.
 	// Allocate the play id early â€” the Linux single-surface renderer keys its GL state by it.
 	let id = state.next_play.fetch_add(1, Ordering::SeqCst);
+	// An older Pulsar on the host skips the post-quantum upgrade: say so in-session
+	// (drained on the play loop's 2 s tick).
+	if !sess.is_pq().await {
+		tracing::warn!("session is not post-quantum: the host runs an older Pulsar");
+		crate::play_notice::push(id, crate::i18n::t("warn.notPqHost"));
+	}
 	// Settings â†’ "Optimize the stream before showing it" (Windows native renderer).
 	let pre_optimize = cfg!(windows) && state.config.lock().unwrap().pre_optimize_stream;
 	let mut native_child: Option<Child> = None;
@@ -618,7 +596,7 @@ pub(crate) async fn start_remote_play(
 									"caps codecs={} encoders={} codec={} encoder={} conn={} displays={} curlabel={} watch={}",
 									allowed.join(","),
 									host_caps.encoders.join(","),
-									codec,
+									codec_pick,
 									enc,
 									if transport == "relay" { "Relay" } else { "P2P" },
 									fmt_displays(&host_caps.displays),
@@ -651,6 +629,22 @@ pub(crate) async fn start_remote_play(
 									let _ = writeln!(si, "{}", crate::call::seed_line(id));
 									if let Some(l) = crate::audio_apps::seed_line(id) {
 										let _ = writeln!(si, "{l}");
+									}
+									// The saved picks already drive the controller: show them on the
+									// overlay's rows too (they read "Auto" while a saved 10 Mbit limit
+									// capped the stream, and "Auto" could not be picked back).
+									let mut seed = render_seed.lock().unwrap();
+									if let Some(res) = overlay_res_key(init_width, init_height) {
+										let _ = writeln!(si, "res {res}");
+										seed.res = Some(res);
+									}
+									if let Some(fps) = init_fps.filter(|&f| f > 0) {
+										let _ = writeln!(si, "fps {fps}");
+										seed.fps_sel = Some(fps.to_string());
+									}
+									if let Some(mbit) = init_bitrate_kbps.filter(|&k| k > 0).map(|k| k / 1000) {
+										let _ = writeln!(si, "bitrate {mbit}");
+										seed.bitrate = Some(mbit.to_string());
 									}
 								}
 								*caps_line.lock().unwrap() = line;
@@ -938,7 +932,7 @@ pub(crate) async fn start_remote_play(
 										"caps codecs={} encoders={} codec={} encoder={} conn={} displays={} curlabel={} watch={}",
 										allowed.join(","),
 										host_caps.encoders.join(","),
-										codec,
+										codec_pick,
 										enc,
 										if transport == "relay" { "Relay" } else { "P2P" },
 										fmt_displays(&host_caps.displays),
@@ -1364,7 +1358,7 @@ pub(crate) async fn start_remote_play(
 	// overflowed the AU queue — see stream/rtp.rs IR_MODE); their flip is the short GOP, which an
 	// RFI host absorbs, and only the mpv / ffplay fallback (no RFI) really gets one. On Linux the
 	// controller's intra-refresh flip becomes the short GOP while RFI reaches the current codec
-	// (`hold.rs` `flip_recovery`, re-derived on a codec switch): a flip to intra refresh turns
+	// (`pulsar_core::adapt::recovery::flip_recovery`, re-derived on a codec switch): a flip to intra refresh turns
 	// RFI off (`rfi 0`) while a host that cannot start a rolling intra wave mid-session keeps its
 	// long GOP — every loss then smeared until the next safety IDR. On AV1 (no recovery tag) the
 	// flip stays intra refresh.
@@ -1751,6 +1745,11 @@ pub(crate) async fn start_remote_play(
 				// poll doesn't flood the session while a pad sits idle.
 				let mut last_sent: std::collections::HashMap<String, pulsar_core::input::GamepadState> =
 					std::collections::HashMap::new();
+				// DualSenses the passthrough drove last tick: one that leaves it (its emulation
+				// switched to Xbox/DS4) gets its virtual DualSense unplugged before its first
+				// GamepadSlot.
+				let mut prev_ds5_driven: std::collections::HashSet<String> =
+					std::collections::HashSet::new();
 				// Client-side rumble engine (SDL3 HID drivers â€” actuates force-feedback
 				// where gilrs/evdev can't, e.g. a Bluetooth DualSense / the RK3588 kernel).
 				// None if SDL is unavailable; then host rumble is dropped (never fatal). It
@@ -1779,7 +1778,9 @@ pub(crate) async fn start_remote_play(
 				let order: Vec<String> = order_arc.lock().unwrap().clone();
 					// Resolve player-1 pad: first entry in the user-reordered `order` list,
 					// falling back to pads.first() when order is empty (default / single pad).
-					let p1 = order.first().and_then(|u0| pads.iter().find(|p| &p.uuid == u0)).or_else(|| pads.first());
+					// The first ORDER entry that is connected (stale entries of pads not plugged in are
+					// skipped, as the slot ranking below skips them).
+					let p1 = order.iter().find_map(|u| pads.iter().find(|p| &p.uuid == u)).or_else(|| pads.first());
 					let overlay_open = ov_open.lock().unwrap().contains(&play_id);
 					// Focus gate (focus_gate.rs): another app focused â†’ the pad UI below (combos,
 					// overlay nav) ignores the pad, and the host gets a released state unless
@@ -2032,7 +2033,13 @@ pub(crate) async fn start_remote_play(
 					Some(c) => {
 						let list: Vec<_> = fwd_records
 							.iter()
-							.filter(|r| r.route_here && r.kind == pulsar_core::input::GamepadKind::Ds5)
+							// Only an `Auto` target means passthrough: an explicit Xbox/DS4 choice
+							// is forwarded as that virtual pad (GamepadSlot below).
+							.filter(|r| {
+								r.route_here
+									&& r.kind == pulsar_core::input::GamepadKind::Ds5
+									&& r.target == EmulationTarget::Auto
+							})
 							.map(|r| {
 								let slot = fwd_slot_of.get(&r.uuid).copied().unwrap_or(r.orig_slot);
 								let path = pads.iter().find(|p| p.uuid == r.uuid).and_then(|p| p.path.clone());
@@ -2043,6 +2050,13 @@ pub(crate) async fn start_remote_play(
 					}
 					None => Vec::new(),
 				};
+				// Host-facing slots forwarded by this session this tick (a slot a pad left is
+				// unplugged only when no other pad took it over).
+				let fwd_slots_now: std::collections::HashSet<u8> = fwd_records
+					.iter()
+					.filter(|r| r.route_here)
+					.filter_map(|r| fwd_slot_of.get(&r.uuid).copied())
+					.collect();
 				// Second pass: forward each pad at its (possibly remapped) host-facing slot.
 				for r in &fwd_records {
 					let uuid = &r.uuid;
@@ -2064,6 +2078,23 @@ pub(crate) async fn start_remote_play(
 						.or(last_fwd_slot)
 						.unwrap_or(r.orig_slot);
 					prev_slot.insert(uuid.clone(), fwd_slot);
+					if r.route_here {
+						// The pad moved to another host slot (reordered): the old slot's virtual pad
+						// would keep this pad's last state (a held button stuck on a phantom player),
+						// so unplug it unless another pad uses it now, and send the new slot at once.
+						if let Some(old) = last_fwd_slot.filter(|&o| o != fwd_slot) {
+							last_sent.remove(uuid);
+							if !fwd_slots_now.contains(&old) {
+								let _ = gtx.blocking_send(InputEvent::GamepadDisconnect { slot: old });
+							}
+						}
+						// Left the passthrough (emulation switched to Xbox/DS4): the host still has a
+						// virtual DualSense at this slot; unplug it before the first GamepadSlot.
+						if prev_ds5_driven.contains(uuid) && !ds5_driven.contains(uuid) {
+							last_sent.remove(uuid);
+							let _ = gtx.blocking_send(InputEvent::GamepadDisconnect { slot: fwd_slot });
+						}
+					}
 					// Authoritative reverse map for rumble routing: keyed by the HOST-EMULATED
 					// (forwarded) slot, since host rumble comes back tagged with that slot.
 					if r.route_here {
@@ -2114,6 +2145,7 @@ pub(crate) async fn start_remote_play(
 					}
 				}
 				prev_uuids = cur_uuids;
+				prev_ds5_driven = ds5_driven.iter().cloned().collect();
 				// Replay any pending host rumble on the physical pads (force-feedback).
 				// Runs AFTER the forward loop so slot_to_uuid is fully and correctly
 				// populated â€” avoids first-tick collisions from the old pre-loop approach.
@@ -2696,182 +2728,17 @@ pub(crate) fn hw_decoded_codecs(decoders: &[crate::caps::DecoderCap]) -> Vec<Str
 		.collect()
 }
 
-/// The codec to actually stream for a requested one against the negotiated set. "auto" (or
-/// empty) picks by quality (av1 > h265 > h264) among the codecs this client decodes in
-/// hardware (`hw`) first, then among the whole set: a software decode of a "better" codec
-/// costs more decode latency (and drops frames at high fps) than a hardware decode of an
-/// older one. An empty `hw` (software-only box, no probe) leaves the plain order. An explicit codec outside the set (the host
-/// can't encode it, or this client can't decode the host's bitstream for it) degrades to that
-/// pick: honoring it verbatim puts one codec in the renderer's SDP and another on the wire â†’
-/// the decoder consumes AUs forever without a frame (permanent black). `PULSAR_FORCE_CODEC`
-/// bypasses the clamp for testing. An EMPTY set means we learned nothing (caps timed out / old
-/// host), not "nothing is supported" â€” the request is honored and the host degrades it.
+/// The codec to actually stream for a requested one against the negotiated set
+/// (`pulsar_core::adapt::codec_pick::resolve_codec`: "auto" = av1 > h265 > h264, hardware-decoded
+/// first; an explicit codec outside the set degrades). `PULSAR_FORCE_CODEC` bypasses the clamp
+/// for testing.
 pub(crate) fn resolve_codec(requested: &str, allowed: &[String], hw: &[String]) -> String {
-	let auto_pick = || {
-		const ORDER: [&str; 3] = ["av1", "h265", "h264"];
-		let in_set = |c: &&str| allowed.iter().any(|a| a == *c);
-		ORDER
-			.iter()
-			.find(|c| in_set(c) && hw.iter().any(|h| h == **c))
-			.or_else(|| ORDER.iter().find(|c| in_set(c)))
-			.map(|c| c.to_string())
-			.unwrap_or_else(|| "h264".to_string())
-	};
 	let forced = std::env::var("PULSAR_FORCE_CODEC").is_ok();
-	if requested.is_empty() || requested == "auto" {
-		auto_pick()
-	} else if !forced && !allowed.is_empty() && !allowed.iter().any(|a| a == requested) {
-		let picked = auto_pick();
-		tracing::warn!(requested, ?allowed, %picked, "requested codec not in negotiated set â€” degraded");
-		picked
-	} else {
-		requested.to_string()
-	}
+	pulsar_core::adapt::codec_pick::resolve_codec(requested, allowed, hw, forced)
 }
 
-/// Can this session be HDR10 end to end? The host says it streams HDR (`FEAT_HDR`), the
-/// codec has a 10-bit profile the host encodes (HEVC Main10 / AV1 10-bit; NVENC has no H.264
-/// High 10) and this client's renderer decodes + shows that codec's 10-bit stream.
-pub(crate) fn hdr_possible(host_hdr: bool, codec: &str, client_ten_bit: bool) -> bool {
-	host_hdr && matches!(codec, "h265" | "av1") && client_ten_bit
-}
-/// What decides StreamReq::hdr10 for a session: the Settings preference, the host's
-/// FEAT_HDR, the codecs this client's renderer really decodes + shows at 10 bits, and the
-/// PULSAR_HDR debug override. Kept for the whole session so a codec change (session menu,
-/// fallback) re-decides HDR for the NEW codec instead of keeping the first codec's answer.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct HdrNeg {
-	/// "Otomatik HDR" (Settings): ask for HDR10 whenever it is possible.
-	pub pref: bool,
-	pub host: bool,
-	pub ten_bit: Vec<String>,
-	pub force: bool,
-	/// "HDR öner" (Settings): with `pref` off, offer the switch while the host monitor is HDR.
-	pub suggest: bool,
-	/// Each host monitor's HDR mode when the caps were taken `(idx, hdr)`; the hold loop
-	/// follows `DataMsg::Displays` from there.
-	pub mon_hdr: Vec<(u32, bool)>,
-}
-
-impl HdrNeg {
-	/// Ask the host for HDR10 on codec?
-	pub(crate) fn want(&self, codec: &str) -> bool {
-		self.force || (self.pref && self.possible(codec))
-	}
-
-	/// HDR10 can be carried end to end on codec (whatever the Settings say).
-	pub(crate) fn possible(&self, codec: &str) -> bool {
-		hdr_possible(self.host, codec, self.ten_bit.iter().any(|c| c == codec))
-	}
-}
-
-/// The lowest encoder rate the "HDR öner" card offers HDR at: 10-bit HDR asks a little more
-/// of the bitrate than 8-bit SDR at the same quality, and on a starved link the SDR picture
-/// is the better one.
-pub(crate) const HDR_SUGGEST_MIN_KBPS: u32 = 10_000;
-/// The loss the link may show (after repair) for the card to offer HDR.
-pub(crate) const HDR_SUGGEST_MAX_LOSS: f32 = 0.02;
-
-/// The "HDR öner" card's state for one session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HdrSuggest {
-	/// The card is on screen.
-	pub shown: bool,
-	/// ✗ was pressed: not again until the host monitor leaves HDR mode.
-	pub dismissed: bool,
-}
-
-impl HdrSuggest {
-	/// One evaluation. `host_hdr`: the streamed host monitor is in HDR mode now. `can`: the
-	/// switch is open to this session (suggest on, Otomatik HDR off, not streaming HDR10 already,
-	/// possible end to end, a monitor and not a window is streamed). `link_ok`: the link carries
-	/// it now. Returns `Some(show)` when the card must appear / go away.
-	///
-	/// A card on screen stays through a short link dip (it only goes when the offer itself is
-	/// gone), so it does not flicker in and out with the ABR.
-	pub(crate) fn update(&mut self, host_hdr: bool, can: bool, link_ok: bool) -> Option<bool> {
-		if !host_hdr {
-			self.dismissed = false;
-		}
-		let stay = host_hdr && can;
-		let want = if self.shown { stay } else { stay && link_ok && !self.dismissed };
-		if want == self.shown {
-			return None;
-		}
-		self.shown = want;
-		Some(want)
-	}
-
-	/// ✗: hide, and stay hidden until the host monitor leaves HDR.
-	pub(crate) fn dismiss(&mut self) {
-		self.shown = false;
-		self.dismissed = true;
-	}
-}
-
-#[cfg(test)]
-mod hdr_suggest_tests {
-	use super::HdrSuggest;
-
-	#[test]
-	fn the_card_shows_while_the_host_is_hdr_and_the_link_carries_it() {
-		let mut s = HdrSuggest::default();
-		assert_eq!(s.update(false, true, true), None, "host monitor SDR");
-		assert_eq!(s.update(true, true, false), None, "link too weak");
-		assert_eq!(s.update(true, true, true), Some(true));
-		assert_eq!(s.update(true, true, false), None, "a link dip keeps it");
-		assert_eq!(s.update(false, true, true), Some(false), "host left HDR");
-	}
-
-	#[test]
-	fn a_dismissed_card_returns_only_after_the_host_left_hdr() {
-		let mut s = HdrSuggest::default();
-		assert_eq!(s.update(true, true, true), Some(true));
-		s.dismiss();
-		assert_eq!(s.update(true, true, true), None);
-		assert_eq!(s.update(false, true, true), None);
-		assert_eq!(s.update(true, true, true), Some(true), "a new HDR episode");
-	}
-
-	#[test]
-	fn accepting_or_turning_hdr_on_takes_the_card_away() {
-		let mut s = HdrSuggest::default();
-		assert_eq!(s.update(true, true, true), Some(true));
-		// Streaming HDR10 now: the offer is gone.
-		assert_eq!(s.update(true, false, true), Some(false));
-		assert_eq!(s.update(true, false, true), None);
-	}
-}
-
-#[cfg(test)]
-mod hdr_tests {
-	use super::hdr_possible;
-
-	#[test]
-	fn hdr_is_asked_only_when_every_link_can_carry_it() {
-		assert!(hdr_possible(true, "h265", true));
-		assert!(hdr_possible(true, "av1", true));
-		assert!(!hdr_possible(false, "h265", true), "host without FEAT_HDR");
-		assert!(!hdr_possible(true, "h264", true), "no 10-bit H.264 on the host");
-		assert!(!hdr_possible(true, "h265", false), "client cannot decode 10-bit");
-	}
-	#[test]
-	fn a_codec_switch_re_decides_hdr() {
-		use super::HdrNeg;
-		// The client's AV1 decoder failed the 10-bit probe; HEVC passed.
-		let n = HdrNeg { pref: true, host: true, ten_bit: vec!["h265".into()], force: false, ..Default::default() };
-		assert!(n.want("h265"));
-		assert!(!n.want("av1"), "h265 -> av1 must drop HDR (8-bit-only AV1 decoder)");
-		assert!(!n.want("h264"));
-		// A session that started on h264 asks for HDR after a switch to h265.
-		assert!(!n.want("h264") && n.want("h265"));
-		// Settings off / host without FEAT_HDR: never, whatever the codec.
-		assert!(!HdrNeg { pref: false, ..n.clone() }.want("h265"));
-		assert!(!HdrNeg { host: false, ..n.clone() }.want("h265"));
-		// The debug override asks regardless.
-		assert!(HdrNeg { force: true, pref: false, ..n }.want("h264"));
-	}
-}
+// HDR10 negotiation and the "HDR öner" card's state moved to pulsar-core (adapt::hdr).
+pub(crate) use pulsar_core::adapt::hdr::{HdrNeg, HdrSuggest, HDR_SUGGEST_MAX_LOSS, HDR_SUGGEST_MIN_KBPS};
 
 /// Whether this client streams with reference-frame invalidation: the host can do it
 /// (`host_cap`: FEAT_RFI over the media-over-session NACK path) and the session's renderer takes
@@ -2879,7 +2746,7 @@ mod hdr_tests {
 /// resumes at the recovery tag), on Linux only through its Rust RTP path (`rust_rtp`: the app's
 /// Unix video socket; `PULSAR_LINUX_DEMUX=ffmpeg` = libavformat's demux, which does neither). An
 /// mpv / ffplay fallback never reports a hole, and the app skips the keyframe request on an
-/// unrepaired loss when RFI is on (`hold.rs` `rfi_reach`) — such a session must not ask for RFI.
+/// unrepaired loss when RFI is on (`pulsar_core::adapt::recovery::rfi_reach`) — such a session must not ask for RFI.
 /// `env` = `PULSAR_RFI` (`0` keeps the keyframe recovery, A/B).
 fn rfi_client(host_cap: bool, pulsar_render: bool, linux: bool, rust_rtp: bool, env: Option<&str>) -> bool {
 	host_cap && pulsar_render && (!linux || rust_rtp) && env != Some("0")
@@ -2909,25 +2776,8 @@ mod rfi_tests {
 
 #[cfg(test)]
 mod tests {
-	use super::resolve_codec;
-
 	fn set(v: &[&str]) -> Vec<String> {
 		v.iter().map(|s| s.to_string()).collect()
-	}
-
-	#[test]
-	fn yuv444_auto_prefers_a_444_codec() {
-		use super::pick_codec;
-		let all = set(&["h264", "h265", "av1"]);
-		// Not wanted: the normal best-first pick.
-		assert_eq!(pick_codec("auto", &all, &[], &set(&["h265"]), false), "av1");
-		// Wanted: HEVC 4:4:4 beats AV1 4:2:0.
-		assert_eq!(pick_codec("auto", &all, &[], &set(&["h265"]), true), "h265");
-		assert_eq!(pick_codec("", &all, &[], &set(&["h264", "h265"]), true), "h265");
-		// Nothing decodes 4:4:4: the normal order.
-		assert_eq!(pick_codec("auto", &all, &[], &[], true), "av1");
-		// A codec picked by name stays.
-		assert_eq!(pick_codec("h264", &all, &[], &set(&["h265"]), true), "h264");
 	}
 
 	#[test]
@@ -2956,75 +2806,8 @@ mod tests {
 		// Another codec than the one it decodes in 4:4:4.
 		assert!(!yuv444_for(true, "h264", &set(&["h265"])));
 	}
-
-	#[test]
-	fn auto_picks_the_best_negotiated_codec() {
-		let none = set(&[]);
-		assert_eq!(resolve_codec("auto", &set(&["h264", "h265"]), &none), "h265");
-		assert_eq!(resolve_codec("", &set(&["h264"]), &none), "h264");
-		assert_eq!(resolve_codec("auto", &set(&[]), &none), "h264");
-	}
-
-	#[test]
-	fn auto_prefers_a_hardware_decoded_codec() {
-		// The gaming PC as client: AV1 decodes in software, H.264/HEVC in hardware.
-		let all = set(&["av1", "h265", "h264"]);
-		assert_eq!(resolve_codec("auto", &all, &set(&["h264", "h265"])), "h265");
-		assert_eq!(resolve_codec("auto", &all, &set(&["h264"])), "h264");
-		assert_eq!(resolve_codec("auto", &all, &set(&["av1", "h265", "h264"])), "av1");
-		// A hw codec the host cannot send does not count: the plain order applies.
-		assert_eq!(resolve_codec("auto", &set(&["h265", "h264"]), &set(&["av1"])), "h265");
-		// No hardware decoder at all: the plain quality order.
-		assert_eq!(resolve_codec("auto", &all, &set(&[])), "av1");
-		// An explicit pick in the set still wins over the hardware preference.
-		assert_eq!(resolve_codec("av1", &all, &set(&["h264", "h265"])), "av1");
-		// An explicit pick outside the set degrades to the hw-aware pick.
-		assert_eq!(resolve_codec("av1", &set(&["h265", "h264"]), &set(&["h264"])), "h264");
-	}
-
-	#[test]
-	fn a_codec_the_host_cannot_send_degrades_instead_of_going_black() {
-		let none = set(&[]);
-		// The 2026-10-29 session: an h264-only software host, h265 picked in the menu.
-		assert_eq!(resolve_codec("h265", &set(&["h264"]), &none), "h264");
-		assert_eq!(resolve_codec("h264", &set(&["h264", "h265"]), &none), "h264");
-		// Nothing learned (old host / caps timeout): honored, the host degrades it.
-		assert_eq!(resolve_codec("av1", &set(&[]), &none), "av1");
-	}
 }
 
 /// The adaptive controller's ceiling when neither the user nor the transport set one (shared
 /// with the mobile client; see `pulsar_core::adapt::caps`).
 pub(crate) use pulsar_core::adapt::caps::auto_cap_kbps;
-
-#[cfg(test)]
-mod audio_quality_tests {
-	use super::{audio_quality_for, auto_audio_quality};
-	use crate::adapt_memory::PathClass;
-	use pulsar_core::audio::AudioQuality::{High, Raw, Standard};
-
-	#[test]
-	fn auto_takes_the_highest_the_path_carries() {
-		assert_eq!(auto_audio_quality(Some(18_920), PathClass::Lan, true, false), Raw);
-		// The same LAN over this client's Wi-Fi: High Opus, never L16.
-		assert_eq!(auto_audio_quality(Some(18_920), PathClass::Lan, true, true), High);
-		// No raw-capable host, or not a LAN, or a thin LAN: Opus.
-		assert_eq!(auto_audio_quality(Some(18_920), PathClass::Lan, false, false), High);
-		assert_eq!(auto_audio_quality(Some(18_920), PathClass::Wan, true, false), High);
-		assert_eq!(auto_audio_quality(Some(9_000), PathClass::Lan, true, false), High);
-		assert_eq!(auto_audio_quality(Some(2_000), PathClass::Relay, true, false), Standard);
-		// An older host has no probe: a LAN still gets High, anything else Standard.
-		assert_eq!(auto_audio_quality(None, PathClass::Lan, false, false), High);
-		assert_eq!(auto_audio_quality(None, PathClass::Relay, false, false), Standard);
-	}
-
-	#[test]
-	fn a_pick_wins_over_auto_and_raw_needs_the_host() {
-		assert_eq!(audio_quality_for("auto", Raw, true), Raw);
-		assert_eq!(audio_quality_for("standard", Raw, true), Standard);
-		assert_eq!(audio_quality_for("high", Standard, true), High);
-		assert_eq!(audio_quality_for("raw", Standard, true), Raw);
-		assert_eq!(audio_quality_for("raw", Standard, false), High);
-		assert_eq!(audio_quality_for("???", High, true), High);
-	}
-}

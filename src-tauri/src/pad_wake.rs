@@ -23,12 +23,24 @@ pub fn on_guide_press(app: &AppHandle) {
 	let Some(w) = app.get_webview_window("main") else { return };
 	let visible = w.is_visible().unwrap_or(false);
 	let minimized = w.is_minimized().unwrap_or(false);
-	if visible && !minimized && w.is_focused().unwrap_or(false) {
+	// The session's video (the renderer's own window / child window) counts as Pulsar
+	// focused: the main window alone reports unfocused then.
+	let focused = w.is_focused().unwrap_or(false) || crate::focus_gate::app_focused();
+	if visible && !minimized && focused {
 		let _ = app.emit("guide-toggle", ());
-	} else if ENABLED.load(Ordering::Relaxed) {
+	} else if ENABLED.load(Ordering::Relaxed) && !in_session(app) {
 		tracing::info!(visible, minimized, "pad wake: Guide pressed — bringing Pulsar forward in gaming mode");
 		wake(app, &w);
 	}
+}
+
+/// A session is live (this device plays, or hosts one): a PS press then belongs to the
+/// game (the remote player's press reaches this host's virtual pad too), never wakes.
+fn in_session(app: &AppHandle) -> bool {
+	let st = app.state::<crate::state::AppState>();
+	let plays = st.plays.lock().map(|p| !p.is_empty()).unwrap_or(false);
+	let hosting = st.incoming.lock().map(|i| !i.is_empty()).unwrap_or(false);
+	plays || hosting
 }
 
 /// Bring the main window to the front (shown, restored, focused) — e.g. a reverse-direction

@@ -37,7 +37,7 @@
 	"host.screenPermission": "Ekran yakalanamıyor: host'taki Mac, Pulsar'a Ekran Kaydı izni vermemiş (Sistem Ayarları → Gizlilik ve Güvenlik → Ekran ve Sistem Sesi Kaydı). İzin verilip Pulsar yeniden başlatılmalı.",
 	"host.plaintextRefused": "Bu istemci şifreli görüntü aktarımı istemedi (eski sürüm). Şifresiz akış başlatılmadı; istemciyi güncelle.",
 	"host.mediaForwarderFailed": "Host şifreli görüntü kanalını açamadı; akış başlatılmadı. Bağlantıyı yeniden dene.",
-	"err.identityChanged": "Bu cihazın kimliği değişti. Yeni kimliği kabul edip yeniden bağlanmak ister misiniz?",
+	"err.identityChanged": "Bu cihazın kimliği son bağlantıdan beri değişti. Güvenlik için bağlantı reddedildi.",
 	"err.localRelayBind": "Yerel relay başlatılamadı (port kullanımda olabilir)",
 	"splash.start": "Başlatılıyor…",
 	"splash.ui": "Arayüz hazırlanıyor…",
@@ -55,6 +55,7 @@
 	"ds5.restore.headset": "Bluetooth düzeldi: ses yeniden kolun kulaklık girişinde",
 	"ds5.headset.on": "Ses kolun kulaklık girişine aktarıldı",
 	"ds5.headset.off": "Kulaklık çıkarıldı: ses yeniden bu cihazdan çalıyor",
+	"ds5.headset.disabled": "Ses yeniden bu cihazdan çalıyor",
 	"ds5.headset.player": "Oyuncu",
 	"hint.wifi24": "Wi-Fi 2,4 GHz bandında: gecikme artabilir ve Bluetooth kolu etkilenir. Mümkünse 5/6 GHz ağa bağlan",
 	"hint.wlanPowerSave": "Pilde Wi-Fi güç tasarrufu açık: yayında takılmalar olabilir. Şarja tak ya da güç planında kablosuz bağdaştırıcıyı \"En yüksek performans\" yap",
@@ -100,5 +101,8 @@
 	"call.call-declined": "Arama reddedildi",
 	"call.call-noanswer": "Yanıt yok",
 	"call.call-missed": "Cevapsız arama",
-	"call.call-ended": "Görüşme bitti"
+	"call.call-ended": "Görüşme bitti",
+	"warn.notPqHost": "Bu bağlantı kuantuma dayanıklı değil: karşı cihazda eski bir Pulsar sürümü var. Oradaki Pulsar'ı güncelleyin.",
+	"warn.notPqClient": "{peer} eski bir Pulsar sürümüyle bağlandı: bağlantı kuantuma dayanıklı değil. O cihazdaki Pulsar'ı güncelleyin.",
+	"err.pqDowngrade": "Bu cihaz daha önce kuantuma dayanıklı şifreleme kullanıyordu, şimdi kullanmıyor. Güvenlik için bağlantı reddedildi; bilerek eski sürüme döndüyse cihazı unutup yeniden bağlanın."
 }

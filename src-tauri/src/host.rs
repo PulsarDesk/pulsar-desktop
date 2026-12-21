@@ -70,7 +70,7 @@ fn spawn_rumble_forward(
 			tracing::info!(slot, "rumble: DS4 notifier thread ended (host)");
 		});
 	} else {
-		tracing::info!("rumble: pad has NO rumble_reader (not DS4 backend?)");
+		tracing::info!("rumble: pad has NO rumble_reader (not a ViGEm pad?)");
 	}
 }
 use pulsar_core::pipeline::{self, CaptureMethod, HwEncoder, StreamPlan};
@@ -939,6 +939,8 @@ pub(crate) async fn bring_online(
 			// the session is still owned; `None` only if the session state was already torn
 			// down (then pre-auth simply doesn't apply and normal auth runs).
 			let peer_pubkey = session.peer_pubkey().await;
+			// The client's verified post-quantum identity (pairing binds it, see pairing.rs).
+			let peer_pq = session.peer_pq_key().await;
 			let session_handle = tokio::spawn(async move {
 				let mut session = session;
 				// The client's first message is its access request (password may be
@@ -1047,7 +1049,7 @@ pub(crate) async fn bring_online(
 				// as the pre-auth above. 2FA still applies (see `pairing::needs_totp`).
 				let paired = require_auth
 					&& !preauthorized
-					&& peer_pubkey.as_ref().is_some_and(|k| crate::pairing::is_paired(&app_h, k));
+					&& peer_pubkey.as_ref().is_some_and(|k| crate::pairing::is_paired(&app_h, k, peer_pq.as_ref()));
 				let gate = crate::pairing::gate(
 					require_auth,
 					preauthorized,
@@ -1155,7 +1157,7 @@ pub(crate) async fn bring_online(
 				};
 				if approved && auth_via == crate::pairing::AuthVia::Paired {
 					if let Some(pk) = peer_pubkey.as_ref() {
-						crate::pairing::touch(&app_h, pk);
+						crate::pairing::touch(&app_h, pk, peer_pq.as_ref());
 					}
 				}
 				if approved {
@@ -1186,6 +1188,11 @@ pub(crate) async fn bring_online(
 				}
 				let _ = accept(&mut session).await;
 				tracing::info!(%peer, "incoming session connected");
+				// An older Pulsar on the client skips the post-quantum upgrade: tell the host.
+				if !session.is_pq().await {
+					tracing::warn!(%peer, "incoming session is not post-quantum (older Pulsar)");
+					crate::toast::not_pq(&app_h, crate::i18n::t("warn.notPqClient").replace("{peer}", &peer));
+				}
 				hosting_priority(true);
 				let _ = app_h.emit(
 					"session",
@@ -1300,20 +1307,17 @@ pub(crate) async fn bring_online(
 				// upgrade, overlay VPNs with private addresses).
 				let fec_policy = {
 					let relayed = !matches!(session.live_transport().await, pulsar_core::Transport::Direct);
-					let lan_peer = session
-						.peer_addr()
-						.await
-						.is_some_and(|a| pulsar_core::adapt::fec_policy::is_lan_ip(a.ip()));
-					pulsar_core::adapt::fec_policy::FecPolicy::new(relayed || !lan_peer)
+					let peer_ip = session.peer_addr().await.map(|a| a.ip());
+					pulsar_core::adapt::fec_policy::FecPolicy::new(pulsar_core::adapt::fec_policy::starts_on_wan(relayed, peer_ip))
 				};
 				let fec_n: Arc<std::sync::atomic::AtomicU16> =
-					Arc::new(std::sync::atomic::AtomicU16::new((fec_policy.ratio() * 1000.0).round() as u16));
+					Arc::new(std::sync::atomic::AtomicU16::new(pulsar_core::adapt::fec_policy::ratio_milli(fec_policy.ratio())));
 				// What the video forwarder put on the wire (first copies / parity / NACK
 				// retransmits): logged per client stats window, and the packet count the
 				// pre-repair loss is rebuilt from.
 				let media_sent: Arc<pulsar_core::service::media::MediaSendStats> = Arc::new(Default::default());
 				// The client's pre-repair loss per stats window for the video forwarder's pacer (see
-				// pacer::Pacer::on_loss_window): high 32 bits = window counter, low 32 = loss in ‰.
+				// pulsar_core::adapt::pacer::Pacer::on_loss_window): high 32 bits = window counter, low 32 = loss in ‰.
 				let pace_loss: Arc<std::sync::atomic::AtomicU64> = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
 				// Per-session: hold the screen capture so it can be stopped when this
@@ -1799,6 +1803,14 @@ pub(crate) async fn bring_online(
 					// Virtual pads the host can't create are reported (create_pad_or_tell).
 					let pad_app = app_h.clone();
 					let mut pad_told = false;
+					// Last plain-gamepad (Xbox/DS4) frame per slot. A slot the client forwards as a
+					// plain pad must not get a virtual DualSense too: when the client leaves the
+					// DualSense passthrough (emulation switched to Xbox), the passthrough thread's
+					// last released `Ds5Input` can arrive after its `GamepadDisconnect` and used to
+					// plug the DualSense back in — the game then saw both pads and rumbled the
+					// wrong one (Forza, 2026-12-21).
+					let mut plain_seen: std::collections::HashMap<u8, std::time::Instant> =
+						std::collections::HashMap::new();
 					// Input that cannot reach this desktop is reported (input_notice.rs).
 					let mut input_notice = crate::input_notice::SessionNotice::new(input_out, app_h.clone());
 					// Which monitor's geometry is currently applied to the desktop injector, so we
@@ -2012,6 +2024,10 @@ pub(crate) async fn bring_online(
 									Some((have, _)) => *have != want,
 									None => true,
 								};
+								if plain_seen.insert(slot, std::time::Instant::now()).is_none() || need_create {
+									// This slot is a plain pad now: no virtual DualSense next to it.
+									ds5_host.disconnect(slot);
+								}
 								if need_create {
 									if pads.len() >= MAX_PADS as usize && !pads.contains_key(&slot)
 									{
@@ -2032,7 +2048,7 @@ pub(crate) async fn bring_online(
 										&mut pad_told,
 									);
 									// Forward the game's rumble back to the client's physical pad
-									// (DS4 backend only; no-op for others). The thread ends when
+									// (ViGEm DS4 and Xbox 360 backends; no-op for others). The thread ends when
 									// this pad is dropped (its notification IOCTL aborts).
 									spawn_rumble_forward(pad.as_ref(), slot, rumble_out.clone());
 									pads.insert(slot, (want, pad));
@@ -2049,7 +2065,17 @@ pub(crate) async fn bring_online(
 							// A client controller went away: neutralize to all-zero but keep the
 							// Box alive so the emulated device stays registered on the host —
 							// avoids reconnect churn when the client briefly re-enumerates pads.
-							InputEvent::Ds5Input { slot, report } => ds5_host.on_input(slot, &report),
+							InputEvent::Ds5Input { slot, report } => {
+								// A straggler from a passthrough that just ended (see `plain_seen`).
+								// Plain frames repeat at least every second (keepalive), so 2 s
+								// after the last one the slot is free for a DualSense again.
+								let plain_now = plain_seen
+									.get(&slot)
+									.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+								if !plain_now {
+									ds5_host.on_input(slot, &report);
+								}
+							}
 							InputEvent::GamepadDisconnect { slot } => {
 								if slot >= MAX_PADS {
 									return;
@@ -2940,39 +2966,26 @@ pub(crate) async fn bring_online(
 					on_stats: {
 						let fec_n = fec_n.clone();
 						let pace_loss = pace_loss.clone();
-						let mut policy = fec_policy;
 						let media_sent = media_sent.clone();
-						let mut sent_prev = media_sent.snapshot();
-						let mut at_prev = std::time::Instant::now();
+						let mut control = pulsar_core::adapt::fec_policy::HostFecControl::new(
+							fec_policy,
+							&media_sent,
+							std::time::Instant::now(),
+						);
 						Box::new(move |cs| {
 							use std::sync::atomic::Ordering;
-							let now = std::time::Instant::now();
-							let sent_now = media_sent.snapshot();
-							let sent = sent_now.since(&sent_prev);
-							let window_ms = now.duration_since(at_prev).as_millis().min(u32::MAX as u128) as u32;
-							(sent_prev, at_prev) = (sent_now, now);
-							let w = pulsar_core::adapt::fec_policy::FecWindow {
-								loss: cs.loss,
-								nack_ok: cs.nack_ok,
-								fec_ok: cs.fec_ok,
-								sent_pkts: sent.video_pkts,
-								window_ms,
-								kbps: cs.kbps,
-								fps: pulsar_core::adapt::fec_policy::point_label_fps(&cs.point),
-								rtt_ms: cs.rtt_ms,
-								video_bytes: sent.video_bytes,
-								parity_pkts: sent.parity_pkts,
-								parity_bytes: sent.parity_bytes,
-								rtx_bytes: sent.rtx_bytes,
-							};
-							let ratio = policy.on_window(&w);
+							let step = control.on_stats(&cs, &media_sent, std::time::Instant::now());
+							let (sent, window_ms) = (step.sent, step.window_ms);
+							let policy = control.policy();
 								// The pacer learns from it whether its boosted drains are being dropped.
 								{
-									let permille = (policy.last_raw_loss() * 1000.0).round().clamp(0.0, 1000.0) as u64;
-									let gen = (pace_loss.load(Ordering::Relaxed) >> 32).wrapping_add(1) & 0xFFFF_FFFF;
-									pace_loss.store(gen << 32 | permille, Ordering::Relaxed);
+									let word = pulsar_core::adapt::pacer::next_loss_word(
+										pace_loss.load(Ordering::Relaxed),
+										step.raw_loss_permille,
+									);
+									pace_loss.store(word, Ordering::Relaxed);
 								}
-							let n = (ratio * 1000.0).round() as u16;
+							let n = step.ratio_milli;
 							if n != fec_n.load(Ordering::Relaxed) {
 								fec_n.store(n, Ordering::Relaxed);
 							}

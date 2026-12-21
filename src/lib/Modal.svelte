@@ -61,7 +61,8 @@
 		transform: translate(-50%, -50%);
 		width: min(520px, 90%);
 		max-height: 84%;
-		overflow: auto;
+		overflow-x: hidden;
+		overflow-y: auto;
 		background: var(--surface);
 		border: 1px solid var(--border);
 		border-radius: var(--r-lg);

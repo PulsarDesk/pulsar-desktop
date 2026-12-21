@@ -25,6 +25,8 @@ use std::time::Duration;
 use pulsar_core::input::touchpad_mouse::{
     ds5_usb_touch, finger_from_normalized, TouchFrame, SDL_DS4_Y_SCALE, SDL_DS5_Y_SCALE,
 };
+use pulsar_core::input::ds5::report::usb_report_to_gamepad_state;
+use pulsar_core::input::rumble_strength;
 use pulsar_core::input::{button, vid_pid_from_sdl_guid, GamepadKind, GamepadState};
 use sdl3_sys::events::{
     SDL_PollEvent, SDL_WaitEventTimeout, SDL_Event, SDL_EVENT_GAMEPAD_ADDED,
@@ -92,6 +94,8 @@ struct RumbleCmd {
     dur_ms: Option<u32>,
     /// Light-bar colour instead of a rumble (split-join player colours); motors untouched.
     led: Option<[u8; 3]>,
+    /// The user's vibration test pulse ([`SdlPads::test_rumble`]).
+    test: bool,
     /// A couch navigation tick: goes to the pad whose input changed last (`guid`/`slot`
     /// ignored), not to a slot.
     nav: bool,
@@ -168,7 +172,7 @@ impl SdlPads {
     /// Replay a host rumble command on the physical pad. `guid` = the slot's device key from
     /// the live controller order (preferred match); 0/0 stops the motors. Best-effort.
     pub fn rumble(&self, guid: Option<String>, slot: u8, large: u8, small: u8) {
-        let _ = self.rumble_tx.try_send(RumbleCmd { guid, slot, large, small, dur_ms: None, led: None, nav: false });
+        let _ = self.rumble_tx.try_send(RumbleCmd { guid, slot, large, small, dur_ms: None, led: None, nav: false, test: false });
     }
 
     /// Fire a one-shot rumble PULSE on a pad (by uuid) so the user can FEEL its vibration
@@ -183,6 +187,7 @@ impl SdlPads {
             dur_ms: Some(TEST_RUMBLE_MS),
             led: None,
             nav: false,
+            test: true,
         });
     }
 
@@ -197,12 +202,13 @@ impl SdlPads {
             dur_ms: Some(dur_ms),
             led: None,
             nav: true,
+            test: false,
         });
     }
 
     /// Set a pad's light bar (DualSense / DS4; a no-op on pads without one).
     pub fn led(&self, uuid: String, rgb: [u8; 3]) {
-        let _ = self.rumble_tx.try_send(RumbleCmd { guid: Some(uuid), slot: 0, large: 0, small: 0, dur_ms: None, led: Some(rgb), nav: false });
+        let _ = self.rumble_tx.try_send(RumbleCmd { guid: Some(uuid), slot: 0, large: 0, small: 0, dur_ms: None, led: Some(rgb), nav: false, test: false });
     }
 }
 
@@ -227,7 +233,7 @@ pub fn set_ds5_input(path: &CStr, usb_input: &[u8; 64]) {
     ds5_override_map()
         .lock()
         .unwrap()
-        .insert(path_key(path), (ds5_usb_to_state(usb_input), ds5_usb_touch(usb_input)));
+        .insert(path_key(path), (usb_report_to_gamepad_state(usb_input), ds5_usb_touch(usb_input)));
 }
 
 /// The passthrough let go of the pad: SDL's own reading applies again.
@@ -242,37 +248,6 @@ fn ds5_override(path: Option<&std::ffi::CString>) -> Option<(GamepadState, Touch
         return None;
     }
     m.get(&path_key(p)).copied()
-}
-
-/// A DualSense USB input report (0x01) as [`GamepadState`], with SDL's mapping (cross = A,
-/// circle = B, square = X, triangle = Y, create = BACK, options = START, PS = GUIDE).
-pub fn ds5_usb_to_state(r: &[u8; 64]) -> GamepadState {
-    let mut st = GamepadState::default();
-    let axis = |v: u8| ((v as i32 - 128) * 256).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-    st.left_x = axis(r[1]);
-    st.left_y = axis(r[2]).saturating_neg();
-    st.right_x = axis(r[3]);
-    st.right_y = axis(r[4]).saturating_neg();
-    st.left_trigger = r[5];
-    st.right_trigger = r[6];
-    let (b0, b1, b2) = (r[8], r[9], r[10]);
-    let hat = b0 & 0x0F;
-    st.set(button::DPAD_UP, matches!(hat, 7 | 0 | 1));
-    st.set(button::DPAD_RIGHT, matches!(hat, 1..=3));
-    st.set(button::DPAD_DOWN, matches!(hat, 3..=5));
-    st.set(button::DPAD_LEFT, matches!(hat, 5..=7));
-    st.set(button::X, b0 & 0x10 != 0);
-    st.set(button::A, b0 & 0x20 != 0);
-    st.set(button::B, b0 & 0x40 != 0);
-    st.set(button::Y, b0 & 0x80 != 0);
-    st.set(button::LB, b1 & 0x01 != 0);
-    st.set(button::RB, b1 & 0x02 != 0);
-    st.set(button::BACK, b1 & 0x10 != 0);
-    st.set(button::START, b1 & 0x20 != 0);
-    st.set(button::L3, b1 & 0x40 != 0);
-    st.set(button::R3, b1 & 0x80 != 0);
-    st.set(button::GUIDE, b2 & 0x01 != 0);
-    st
 }
 
 /// PER-CONTROLLER vibration strength, keyed by pad uuid (SDL GUID hex): 0 = off, 1 = weak,
@@ -293,15 +268,28 @@ pub fn set_controller_rumble(map: HashMap<String, u8>) {
     *rumble_map().lock().unwrap() = map;
 }
 
-/// Per-controller DISABLED set (uuid hex). A disabled pad is not forwarded to the host and
-/// does not rumble — the user toggled it off in the controller settings.
+/// Per-controller DISABLED set (uuid hex). A disabled pad is forwarded to the host as
+/// released (neutral; it keeps its player slot) and does not rumble — the user toggled it
+/// off in the controller settings.
 static DISABLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 fn disabled_set() -> &'static Mutex<HashSet<String>> {
     DISABLED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 /// Replace the disabled-controller set (uuid hex). Takes effect live.
 pub fn set_disabled_controllers(set: HashSet<String>) {
-    *disabled_set().lock().unwrap() = set;
+    let newly: Vec<String> = {
+        let mut cur = disabled_set().lock().unwrap();
+        let newly = set.difference(&cur).cloned().collect();
+        *cur = set;
+        newly
+    };
+    // Stop the motors of a pad disabled mid-rumble now: the game may send no further
+    // rumble, and the last SDL command ran for up to RUMBLE_MS.
+    if let Some(Some(m)) = PADS.get() {
+        for uuid in newly {
+            m.rumble(Some(uuid), 0, 0, 0);
+        }
+    }
 }
 /// Whether a pad uuid is currently disabled (toggled off by the user).
 pub fn is_controller_disabled(uuid: &str) -> bool {
@@ -379,19 +367,20 @@ pub fn kbm_any_lock() -> bool {
 }
 
 /// The vibration level (0..3) for a pad uuid, defaulting to medium (2) when unset.
-fn rumble_level_for(uuid: &str) -> u32 {
-    rumble_map().lock().unwrap().get(uuid).copied().unwrap_or(2) as u32
+fn rumble_level_for(uuid: &str) -> u8 {
+    rumble_map().lock().unwrap().get(uuid).copied().unwrap_or(rumble_strength::DEFAULT_LEVEL)
+}
+
+/// The vibration level (0..3) for a pad uuid (medium = 2 when unset), for the DualSense
+/// passthrough (`ds5/client.rs`), which drives the motors itself.
+pub fn rumble_level(uuid: &str) -> u8 {
+    rumble_level_for(uuid) as u8
 }
 
 /// A pad's vibration level as a token ("off"/"weak"/"medium"/"strong") — the form the
 /// overlay's `ctrls` line carries per pad and its seg-button highlight uses.
 pub fn rumble_token_for(uuid: &str) -> &'static str {
-    match rumble_map().lock().unwrap().get(uuid).copied().unwrap_or(2) {
-        0 => "off",
-        1 => "weak",
-        3 => "strong",
-        _ => "medium",
-    }
+    rumble_strength::token(rumble_level_for(uuid))
 }
 
 /// The process-global SDL controller manager, started on first call. `None` if SDL's
@@ -604,6 +593,16 @@ fn refresh(open: &mut HashMap<u32, OpenPad>) {
                     } else {
                         None
                     };
+                    // Two identical pads (two DualSenses over Bluetooth, …) share one SDL
+                    // GUID. Everything downstream keys pads by uuid (slot map, rumble, DS5
+                    // client), so a shared key merged them into ONE forwarded pad. Give the
+                    // later one a distinct, stable-ish key; the first keeps the bare GUID so
+                    // its saved settings still apply.
+                    let uuid = if open.values().any(|p| p.uuid == uuid) {
+                        unique_uuid(&uuid, bt_addr, path.as_deref(), id.0, open)
+                    } else {
+                        uuid
+                    };
                     open.insert(id.0, OpenPad { ptr, uuid, kind, name, path, wireless, bt_addr, pad_height });
                 }
             }
@@ -689,55 +688,68 @@ fn apply_rumble(open: &HashMap<u32, OpenPad>, cmd: &RumbleCmd) {
         tracing::debug!(slot = cmd.slot, guid = ?cmd.guid, pads = open.len(), "rumble: no SDL pad for slot");
         return;
     };
+    // The DualSense passthrough (`ds5::client`) drives this pad over raw HID: a second
+    // writer fights it over the light bar and the Bluetooth sequence (`ds5/hid.rs`). Its
+    // vibration test goes through the passthrough instead.
+    if ds5_override(pad.path.as_ref()).is_some() {
+        if cmd.test {
+            crate::ds5::client::request_test_pulse(&pad.uuid);
+        }
+        return;
+    }
     if let Some([r, g, b]) = cmd.led {
         let ok = unsafe { SDL_SetGamepadLED(pad.ptr, r, g, b) };
         tracing::debug!(name = %pad.name, r, g, b, ok, "SDL_SetGamepadLED");
         return;
     }
-    // A disabled pad neither forwards input nor rumbles.
-    if is_controller_disabled(&pad.uuid) {
-        return;
-    }
     // SDL takes 16-bit magnitudes; our wire carries 8-bit per motor → scale up.
     // Apply THIS pad's vibration-strength setting (level/3: off=×0, weak=×1/3, medium=×2/3,
     // strong=×1). "off" stops the motors outright (×0 → SDL_RumbleGamepad(0,0)).
-    let lvl = rumble_level_for(&pad.uuid);
-    let low = (((cmd.large as u32) << 8) * lvl / 3) as u16;
-    let high = (((cmd.small as u32) << 8) * lvl / 3) as u16;
+    // A disabled pad neither forwards input nor rumbles: level 0, so the host's stop (and
+    // any later command) still reaches SDL and ends a rumble already running.
+    let lvl = if is_controller_disabled(&pad.uuid) {
+        0
+    } else {
+        rumble_level_for(&pad.uuid)
+    };
+    let low = rumble_strength::scale_u16(cmd.large, lvl);
+    let high = rumble_strength::scale_u16(cmd.small, lvl);
     let ok = unsafe { SDL_RumbleGamepad(pad.ptr, low, high, cmd.dur_ms.unwrap_or(RUMBLE_MS)) };
     tracing::debug!(slot = cmd.slot, name = %pad.name, large = cmd.large, small = cmd.small, lvl, ok, "rumble: SDL_RumbleGamepad");
+}
+
+/// A key for a pad whose SDL GUID `base` another open pad already uses: `base-<tag>`, the
+/// tag from the Bluetooth address, else a hash of the HID path, else the SDL instance id.
+fn unique_uuid(
+    base: &str,
+    bt_addr: Option<u64>,
+    path: Option<&CStr>,
+    instance: u32,
+    open: &HashMap<u32, OpenPad>,
+) -> String {
+    let tag = match (bt_addr, path) {
+        (Some(a), _) => format!("{a:012x}"),
+        (None, Some(p)) => {
+            // FNV-1a over the lowercased path: stable for the same port across runs.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in p.to_bytes() {
+                h = (h ^ b.to_ascii_lowercase() as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            format!("{h:016x}")
+        }
+        (None, None) => format!("i{instance}"),
+    };
+    let key = format!("{base}-{tag}");
+    if open.values().any(|p| p.uuid == key) {
+        format!("{base}-i{instance}")
+    } else {
+        key
+    }
 }
 
 /// Lowercase-hex of an SDL GUID's 16 bytes — the stable device key (matches gilrs `uuid()`).
 fn guid_hex(g: &SDL_GUID) -> String {
     g.data.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[cfg(test)]
-mod ds5_tests {
-    use super::*;
-
-    #[test]
-    fn ds5_report_maps_like_sdl() {
-        let mut r = [0u8; 64];
-        r[0] = 0x01;
-        r[1..5].copy_from_slice(&[128, 0, 255, 128]);
-        r[5] = 10;
-        r[6] = 200;
-        r[8] = 0x20 | 0x02; // cross + d-pad right
-        r[9] = 0x20; // options
-        r[10] = 0x01; // PS
-        let st = ds5_usb_to_state(&r);
-        assert_eq!(st.left_x, 0);
-        assert!(st.left_y > 30_000, "stick pushed up = up-positive");
-        assert!(st.right_x > 30_000);
-        assert_eq!((st.left_trigger, st.right_trigger), (10, 200));
-        assert!(st.is_pressed(button::A) && st.is_pressed(button::DPAD_RIGHT));
-        assert!(st.is_pressed(button::START) && st.is_pressed(button::GUIDE));
-        assert!(!st.is_pressed(button::DPAD_UP) && !st.is_pressed(button::B));
-        r[8] = 0x08; // hat released
-        assert_eq!(ds5_usb_to_state(&r).buttons & (button::DPAD_UP | button::DPAD_DOWN), 0);
-    }
 }
 
 /// A Bluetooth address from a pad serial: 12 hex digits, with or without `:` / `-`

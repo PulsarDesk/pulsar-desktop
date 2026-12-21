@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 /// The level a fresh install plays at (unity: what Pulsar played before this control).
 pub const DEFAULT: u8 = 100;
-const RANGE_DB: f32 = 40.0;
 
 static LEVEL: AtomicU8 = AtomicU8::new(DEFAULT);
 
@@ -33,11 +32,8 @@ pub fn gain() -> f32 {
 
 /// Linear gain for a level: 0 = mute, 1..=100 spans -40..0 dB.
 pub fn gain_of(level: u8) -> f32 {
-	match level.min(100) {
-		0 => 0.0,
-		100 => 1.0,
-		v => 10f32.powf((v as f32 - 100.0) / 99.0 * RANGE_DB / 20.0),
-	}
+	// The headset bar's curve without its boost range (`pulsar_core::audio::volume_gain`).
+	pulsar_core::audio::volume_gain(level.min(100))
 }
 
 /// The renderer line that carries the level (`audio vol=N`).

@@ -34,6 +34,7 @@
 		clearRelayAuth
 	} from '#lib/relayAuth.svelte.js';
 	import { gameStore } from '#lib/games.svelte.js';
+	import { autoImportDue, importLibraries } from '#lib/libraryImport.svelte.js';
 	import { ui, configTick, saveUi } from '#lib/settings.svelte.js';
 	import { couchMenu } from '#lib/couchStore.svelte.js';
 	import { modalCount } from '#lib/overlayModals.svelte.js';
@@ -987,6 +988,16 @@
 		api.setPadBackground(ui.padBackground).catch(() => {});
 		api.setClientAwake(ui.clientAwake).catch(() => {});
 		api.setDs5Settings($state.snapshot(ui.ds5)).catch(() => {});
+		// The per-pad controller settings live in memory only on the Rust side: push the saved
+		// ones before any session (else they apply only once a Controllers panel is opened).
+		api.setControllerOrder($state.snapshot(ui.controllerOrder) as string[]).catch(() => {});
+		api.setControllerEmulation($state.snapshot(ui.controllerEmulation) as Record<string, string>).catch(() => {});
+		api.setControllerRumble($state.snapshot(ui.controllerRumble) as Record<string, string>).catch(() => {});
+		api.setDisabledControllers(Object.keys($state.snapshot(ui.controllerDisabled))).catch(() => {});
+		api.setDs5HeadsetVolume(
+			$state.snapshot(ui.headsetVolume) as Record<string, number>,
+			$state.snapshot(ui.headsetBoost ?? {}) as Record<string, boolean>
+		).catch(() => {});
 		api.setClipboardSync(ui.clipboardSync).catch(() => {});
 		await goOnline();
 		// Surface incoming connections on the host UI.
@@ -1048,6 +1059,8 @@
 		});
 		await onPadWake(() => {
 			if (isPopup) return;
+			// A PS press during a session belongs to the game (Rust skips the wake then too).
+			if (sm.sessions.length > 0) return;
 			if (mode !== 'game') toggleMode();
 		});
 		// Controller connected → toast (only when idle; in a session it's surfaced in-overlay).
@@ -1347,6 +1360,17 @@
 	$effect(() => {
 		if (isPopup) return;
 		api.publishGames($state.snapshot(gameStore.games)).catch(() => {});
+	});
+
+	// Library import on startup too, not only when game mode opens: a host that never opens
+	// game mode otherwise publishes none of its Steam / Epic / … games to clients. Once per
+	// app run (game mode then skips its own automatic run), a few seconds after boot.
+	onMount(() => {
+		if (isPopupOnly || isPip || isTabWin || !isTauri) return;
+		const t = setTimeout(() => {
+			if (autoImportDue()) void importLibraries();
+		}, 5000);
+		return () => clearTimeout(t);
 	});
 
 	// The capture's relative-mouse sensitivity follows the setting (startup + every change,
@@ -2075,7 +2099,8 @@
 		min-height: 0;
 		display: flex;
 		flex-direction: column;
-		overflow: auto;
+		overflow-x: hidden;
+		overflow-y: auto;
 		padding: 18px;
 		background:
 			radial-gradient(120% 80% at 50% -10%, var(--accent-soft) 0%, transparent 55%),

@@ -36,6 +36,12 @@ pub(crate) struct PairedDevice {
 	/// Epoch ms of the last connection the pairing let in (0 = never since pairing).
 	#[serde(default)]
 	pub last_seen: u64,
+	/// Hash of the client's post-quantum (ML-DSA-87) identity, lowercase hex
+	/// (`pulsar_core::pq::key_hash`), bound on the first post-quantum connection the
+	/// pairing let in. Once set, the X25519 key alone no longer passes: a quantum attacker
+	/// who forged it still lacks this signing key. Empty = not bound yet (older client).
+	#[serde(default, skip_serializing_if = "String::is_empty")]
+	pub pq: String,
 }
 
 /// The paired-devices list as stored in `<app_config_dir>/paired_devices.json`.
@@ -78,8 +84,17 @@ impl TrustStore {
 	}
 
 	pub fn is_trusted(&self, key: &[u8; 32]) -> bool {
+		self.is_trusted_pq(key, None, false)
+	}
+
+	/// Like [`is_trusted`](Self::is_trusted), also checking the bound post-quantum identity:
+	/// a device with one bound passes only with that same `pq` (`strict`), or — not strict,
+	/// e.g. the tests — with any.
+	pub fn is_trusted_pq(&self, key: &[u8; 32], pq: Option<&[u8; 32]>, strict: bool) -> bool {
 		let k = key_hex(key);
-		self.devices.iter().any(|d| d.key == k)
+		self.devices.iter().any(|d| {
+			d.key == k && (!strict || d.pq.is_empty() || pq.is_some_and(|p| key_hex(p) == d.pq))
+		})
 	}
 
 	/// Trust `key` (or refresh its name/label if it already is). Returns true when it was new.
@@ -109,6 +124,7 @@ impl TrustStore {
 			id: clip(id),
 			paired_at: now_ms,
 			last_seen: 0,
+			pq: String::new(),
 		});
 		true
 	}
@@ -123,10 +139,21 @@ impl TrustStore {
 
 	/// Stamp a connection the pairing let in.
 	pub fn touch(&mut self, key: &[u8; 32], now_ms: u64) -> bool {
+		self.touch_pq(key, now_ms, None)
+	}
+
+	/// [`touch`](Self::touch), binding `pq` (the client's post-quantum identity) when the
+	/// device has none bound yet.
+	pub fn touch_pq(&mut self, key: &[u8; 32], now_ms: u64, pq: Option<&[u8; 32]>) -> bool {
 		let k = key_hex(key);
 		match self.devices.iter_mut().find(|d| d.key == k) {
 			Some(d) => {
 				d.last_seen = now_ms;
+				if d.pq.is_empty() {
+					if let Some(p) = pq {
+						d.pq = key_hex(p);
+					}
+				}
 				true
 			}
 			None => false,
@@ -238,17 +265,17 @@ fn now_ms() -> u64 {
 }
 
 /// Is this client key paired with this host?
-pub(crate) fn is_paired(app: &AppHandle, key: &[u8; 32]) -> bool {
+pub(crate) fn is_paired(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>) -> bool {
 	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-	TrustStore::load(&store_path(app)).is_trusted(key)
+	TrustStore::load(&store_path(app)).is_trusted_pq(key, pq, true)
 }
 
 /// Stamp `last_seen` for a connection the pairing let in.
-pub(crate) fn touch(app: &AppHandle, key: &[u8; 32]) {
+pub(crate) fn touch(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>) {
 	let path = store_path(app);
 	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	let mut s = TrustStore::load(&path);
-	if s.touch(key, now_ms()) {
+	if s.touch_pq(key, now_ms(), pq) {
 		s.save(&path);
 	}
 }
@@ -454,6 +481,25 @@ mod tests {
 
 	const A: [u8; 32] = [0xAB; 32];
 	const B: [u8; 32] = [0x01; 32];
+
+	#[test]
+	fn a_bound_post_quantum_identity_must_match() {
+		let mut s = TrustStore::default();
+		s.add(&A, "pc", "1", 1);
+		let pq = [0x5A; 32];
+		let other = [0x77; 32];
+		// Not bound yet: the X25519 key alone passes (an older client), with or without pq.
+		assert!(s.is_trusted_pq(&A, None, true));
+		assert!(s.is_trusted_pq(&A, Some(&pq), true));
+		// The first post-quantum connection binds it ...
+		assert!(s.touch_pq(&A, 2, Some(&pq)));
+		// ... after which only that identity passes; a later touch never rebinds it.
+		assert!(s.is_trusted_pq(&A, Some(&pq), true));
+		assert!(!s.is_trusted_pq(&A, Some(&other), true));
+		assert!(!s.is_trusted_pq(&A, None, true));
+		assert!(s.touch_pq(&A, 3, Some(&other)));
+		assert!(!s.is_trusted_pq(&A, Some(&other), true));
+	}
 
 	#[test]
 	fn store_add_persist_revoke() {

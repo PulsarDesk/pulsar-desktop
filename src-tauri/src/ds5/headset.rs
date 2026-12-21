@@ -44,12 +44,8 @@ use super::client_audio::PadAudio;
 const QUEUE: usize = 64;
 /// Volume of a pad nobody set yet (unity gain: what the route played before the bars).
 pub const DEFAULT_VOLUME: u8 = 100;
-/// Range of the volume bar: 1 % = -40 dB, 100 % = 0 dB, 0 % = mute.
-const RANGE_DB: f32 = 40.0;
 /// Highest level with boost on: 200 % = twice the amplitude (+6 dB), soft-limited.
-pub const MAX_BOOST_VOLUME: u8 = 200;
-/// Where the soft limiter of a boosted mix starts bending (below it a boost is a plain gain).
-const LIMIT_KNEE: f32 = 0.8;
+pub use pulsar_core::audio::MAX_BOOST_VOLUME;
 
 /// Where the client's player sends one decoded packet.
 pub enum Tap {
@@ -58,7 +54,8 @@ pub enum Tap {
 	/// Send it to each pad that carries this session's audio.
 	Pads(Vec<SyncSender<Vec<f32>>>),
 	/// Drop it: headphones are in a pad but its route is shed (or a pad of another
-	/// session has them): no sound anywhere else.
+	/// session has them and this session plays on the same output, not on a split pane's
+	/// own one): no sound anywhere else.
 	Silent,
 }
 
@@ -101,9 +98,14 @@ fn with<R>(f: impl FnOnce(&mut Routes) -> R) -> R {
 
 /// The player's decision for one packet of play session `play_id`.
 pub fn tap(play_id: u64) -> Tap {
+	// Read before taking the route lock (it has its own lock).
+	let own_output = crate::audio_devices::play_speaker(play_id)
+		.is_some_and(|n| n != crate::audio_devices::MUTED);
 	with(|r| match r.claims.get(&play_id) {
 		Some(c) if !c.is_empty() => Tap::Pads(c.values().map(|c| c.tx.clone()).collect()),
 		_ if r.silencers.is_empty() => Tap::Local,
+		// Only another session's pad has headphones in: a pane with its own output keeps it.
+		_ if own_output && !r.silencers.iter().any(|(p, _)| *p == play_id) => Tap::Local,
 		_ => Tap::Silent,
 	})
 }
@@ -202,15 +204,8 @@ fn volume(uuid: &str) -> u8 {
 
 /// Linear gain for a volume level: 0 = mute, 1..=100 spans -40..0 dB (even steps for the
 /// ear, unlike a linear bar where the top half barely changes anything); boost levels
-/// 101..=200 go linearly from 1.0 to 2.0 (+6 dB), soft-limited in [`apply_gain`].
-pub fn gain(volume: u8) -> f32 {
-	match volume.min(MAX_BOOST_VOLUME) {
-		0 => 0.0,
-		100 => 1.0,
-		v if v > 100 => 1.0 + (v - 100) as f32 / 100.0,
-		v => 10f32.powf((v as f32 - 100.0) / 99.0 * RANGE_DB / 20.0),
-	}
-}
+/// 101..=200 go linearly from 1.0 to 2.0 (+6 dB), soft-limited in `pulsar_core::audio::ramp_gain`.
+pub use pulsar_core::audio::volume_gain as gain;
 
 /// The headset side of one driven pad (module docs). Lives on the pad thread.
 pub struct PadHeadset {
@@ -447,34 +442,9 @@ impl PadHeadset {
 	}
 }
 
-/// Scale an interleaved stereo block, ramping linearly from `from` to `to` across it.
-fn apply_gain(pcm: &mut [f32], from: f32, to: f32) {
-	let frames = pcm.len() / 2;
-	if frames == 0 || (from == 1.0 && to == 1.0) {
-		return;
-	}
-	let boosted = from > 1.0 || to > 1.0;
-	for (i, fr) in pcm.chunks_exact_mut(2).enumerate() {
-		let g = from + (to - from) * (i + 1) as f32 / frames as f32;
-		fr[0] *= g;
-		fr[1] *= g;
-		if boosted {
-			fr[0] = soft_limit(fr[0]);
-			fr[1] = soft_limit(fr[1]);
-		}
-	}
-}
-
-/// A boosted sample kept under full scale without a hard clip: unchanged up to
-/// [`LIMIT_KNEE`], then bent smoothly towards 1.0.
-fn soft_limit(x: f32) -> f32 {
-	let a = x.abs();
-	if a <= LIMIT_KNEE {
-		return x;
-	}
-	let room = 1.0 - LIMIT_KNEE;
-	(LIMIT_KNEE + room * ((a - LIMIT_KNEE) / room).tanh()).copysign(x)
-}
+// Scale an interleaved stereo block, ramping linearly from `from` to `to` across it (a
+// boosted block is soft-limited, `pulsar_core::audio::soft_limit`).
+use pulsar_core::audio::ramp_gain as apply_gain;
 
 /// The pad's speaker format (same as `audio::SpeakerEncoder`): 48 kHz stereo CELT low
 /// delay, 10 ms, CBR 160 kbit/s = 200 bytes.
@@ -494,14 +464,24 @@ impl Drop for PadHeadset {
 	}
 }
 
-/// The user notice for a switch, if any: an i18n key and whether to name the pad.
-pub fn notice_key(s: Switch, was_routed: bool) -> Option<&'static str> {
-	match s {
-		Switch::RouteOn => Some("ds5.headset.on"),
-		// Shed: auto-degrade has its own notice. Plain unplug without a route: nothing.
-		Switch::RouteOff { restore: true } if was_routed => Some("ds5.headset.off"),
-		_ => None,
-	}
+/// The user notices for one tick's switches (i18n keys). `was_shed` = the route was shed
+/// by auto-degrade before this tick: its restore has its own notice.
+pub fn notice_keys(switches: &[Switch], was_routed: bool, was_shed: bool) -> Vec<&'static str> {
+	let unplugged = switches.contains(&Switch::Unplugged);
+	switches
+		.iter()
+		.filter_map(|s| match s {
+			Switch::RouteOn if !was_shed => Some("ds5.headset.on"),
+			// Shed: auto-degrade has its own notice. Plain unplug without a route: nothing.
+			// Still plugged (the jack setting was turned off): not "unplugged".
+			Switch::RouteOff { restore: true } if was_routed => Some(if unplugged {
+				"ds5.headset.off"
+			} else {
+				"ds5.headset.disabled"
+			}),
+			_ => None,
+		})
+		.collect()
 }
 
 /// The notice text; names the pad ("· Oyuncu 2") when the session drives more than one.
@@ -549,6 +529,10 @@ mod tests {
 		// Another session while a pad is silencing: dropped.
 		with(|r| r.silencers.insert((id, 0)));
 		assert!(matches!(tap(id + 1), Tap::Silent));
+		// ...unless that session's split pane has its own output.
+		crate::audio_devices::set_play_speaker(id + 1, "Pane 2 speakers");
+		assert!(matches!(tap(id + 1), Tap::Local));
+		crate::audio_devices::set_play_speaker(id + 1, "");
 		drop(rx);
 		assert!(!send(&t[0], &[0.0]), "pad thread gone");
 		with(|r| {
@@ -556,33 +540,6 @@ mod tests {
 			r.silencers.remove(&(id, 0));
 		});
 		assert!(matches!(tap(id), Tap::Local));
-	}
-
-	#[test]
-	fn gain_curve_and_ramp() {
-		assert_eq!(gain(0), 0.0);
-		assert_eq!(gain(100), 1.0);
-		assert_eq!(gain(200), 2.0, "boost: twice the amplitude");
-		assert_eq!(gain(250), 2.0, "clamped");
-		assert!((100..200).all(|v| gain(v) < gain(v + 1)));
-		assert!((20.0 * gain(1).log10() + 40.0).abs() < 0.01, "1 % = -40 dB");
-		let mid = 20.0 * gain(50).log10();
-		assert!((-21.0..-19.0).contains(&mid), "50 % ≈ -20 dB ({mid})");
-		assert!((1..100).all(|v| gain(v) < gain(v + 1)));
-		let mut b = vec![1.0f32; 8];
-		apply_gain(&mut b, 1.0, 0.0);
-		assert_eq!(b[7], 0.0);
-		assert!(b[0] > 0.7, "ramped, not a step");
-		let mut u = vec![0.3f32; 4];
-		apply_gain(&mut u, 1.0, 1.0);
-		assert_eq!(u, vec![0.3; 4]);
-		// Boosted: quiet samples are a plain gain, loud ones are bent under full scale.
-		let mut q = vec![0.2f32, -0.2];
-		apply_gain(&mut q, 2.0, 2.0);
-		assert_eq!(q, vec![0.4, -0.4]);
-		let mut l = vec![0.9f32, -0.9];
-		apply_gain(&mut l, 2.0, 2.0);
-		assert!(l[0] > 0.8 && l[0] < 1.0 && l[1] == -l[0], "soft-limited: {l:?}");
 	}
 
 	#[test]
@@ -816,20 +773,24 @@ mod tests {
 
 	#[test]
 	fn notices() {
-		assert_eq!(notice_key(Switch::RouteOn, false), Some("ds5.headset.on"));
+		let off = Switch::RouteOff { restore: true };
+		assert_eq!(notice_keys(&[Switch::RouteOn], false, false), vec!["ds5.headset.on"]);
+		assert!(notice_keys(&[Switch::RouteOn], false, true).is_empty(), "restore has its own");
 		assert_eq!(
-			notice_key(Switch::RouteOff { restore: true }, true),
-			Some("ds5.headset.off")
+			notice_keys(&[Switch::Unplugged, off], true, false),
+			vec!["ds5.headset.off"]
 		);
-		assert_eq!(notice_key(Switch::RouteOff { restore: true }, false), None);
-		assert_eq!(notice_key(Switch::RouteOff { restore: false }, true), None);
-		assert_eq!(notice_key(Switch::Plugged, false), None);
-		for k in ["ds5.headset.on", "ds5.headset.off", "ds5.headset.player"] {
-			assert_ne!(
-				crate::i18n::t_in(k, "en"),
-				k,
-				"{k} missing from lang/en.json"
-			);
+		assert_eq!(notice_keys(&[off], true, false), vec!["ds5.headset.disabled"]);
+		assert!(notice_keys(&[off], false, false).is_empty());
+		assert!(notice_keys(&[Switch::RouteOff { restore: false }], true, false).is_empty());
+		assert!(notice_keys(&[Switch::Plugged], false, false).is_empty());
+		for k in [
+			"ds5.headset.on",
+			"ds5.headset.off",
+			"ds5.headset.disabled",
+			"ds5.headset.player",
+		] {
+			assert_ne!(crate::i18n::t_in(k, "en"), k, "{k} missing from lang/en.json");
 			assert_ne!(
 				crate::i18n::t_in(k, "en"),
 				crate::i18n::t_in(k, "tr"),

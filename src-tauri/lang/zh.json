@@ -55,6 +55,7 @@
 	"ds5.restore.headset": "蓝牙连接已恢复，已恢复手柄耳机接口音频",
 	"ds5.headset.on": "音频已切换到手柄耳机",
 	"ds5.headset.off": "耳机已拔出，恢复在本机播放",
+	"ds5.headset.disabled": "音频已恢复在本设备播放",
 	"ds5.headset.player": "玩家",
 	"hint.wifi24": "当前 Wi-Fi 使用 2.4 GHz，可能增加延迟并干扰蓝牙手柄。建议使用 5 GHz 或 6 GHz 网络",
 	"hint.wlanPowerSave": "使用电池时 Wi-Fi 节能已开启，串流可能卡顿。请接通电源，或在电源计划中将无线适配器设为“最高性能”",
@@ -100,5 +101,8 @@
 	"call.call-declined": "通话已拒绝",
 	"call.call-noanswer": "无人接听",
 	"call.call-missed": "未接来电",
-	"call.call-ended": "通话结束"
+	"call.call-ended": "通话结束",
+	"warn.notPqHost": "此连接未使用抗量子加密：对方设备运行的是旧版 Pulsar。请在对方设备上更新 Pulsar。",
+	"warn.notPqClient": "{peer} 使用旧版 Pulsar 连接：此连接未使用抗量子加密。请在该设备上更新 Pulsar。",
+	"err.pqDowngrade": "此设备之前使用抗量子加密，这次没有使用。为安全起见已拒绝连接；如果是有意降级，请忘记该设备后重新连接。"
 }
