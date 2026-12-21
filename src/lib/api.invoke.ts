@@ -32,6 +32,7 @@ const DEFAULT_CONFIG: Config = {
 	show_remote_cursor: true,
 	share_cursor_label: true,
 	start_view_only: false,
+	connections_window_forward: false,
 	watch_only: false
 };
 

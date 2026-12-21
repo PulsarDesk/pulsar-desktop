@@ -2948,18 +2948,35 @@ pub(super) fn make_on_stream(
 				.lock()
 				.unwrap()
 				.insert(sid, (peer.clone(), out_tx.clone()));
-			// Open or update the connections window: bring forward for Remote, keep it
-			// minimized (taskbar only) for Game — it must not cover the game, steal its focus
-			// or appear in a Desktop game stream; the host opens it from the sidebar. If the
-			// window was opened minimized at accept time, Remote upgrades it here.
+			// Open or update the connections window. Game: keep it minimized (taskbar only) —
+			// it must not cover the game, steal its focus or appear in a Desktop game stream;
+			// the host opens it from the sidebar. Remote: bring it forward only when the host
+			// asked for that (Settings → Security); by default it also stays in the taskbar
+			// and a toast says who connected, so the host's own game or work keeps the focus
+			// (issue #31). Clicking the toast brings the window forward.
+			let forward = !req.game_mode
+				&& app_h.state::<AppState>().config.lock().unwrap().connections_window_forward;
 			crate::connections::open_or_update(
 				&app_h,
-				if req.game_mode {
-					crate::connections::Surface::Background
-				} else {
+				if forward {
 					crate::connections::Surface::Forward
+				} else {
+					crate::connections::Surface::Background
 				},
 			);
+			if !req.game_mode && !forward {
+				let st = app_h.state::<AppState>();
+				let name = st
+					.peer_meta
+					.lock()
+					.unwrap()
+					.get(&peer)
+					.and_then(|m| m.0.clone())
+					.filter(|n| !n.trim().is_empty())
+					.or_else(|| st.peer_ids.lock().unwrap().get(&peer).cloned())
+					.unwrap_or_default();
+				crate::toast::connected(&app_h, &name);
+			}
 			// Identity push (host → client) is ALSO deferred to here: at accept time
 			// the client is still inside query_stream_caps' wait loop, which discards
 			// every non-StreamCaps frame — a PeerName/Avatar queued there never

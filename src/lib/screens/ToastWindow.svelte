@@ -65,7 +65,9 @@
 							? 'keyboard'
 							: k === 'chat-in'
 								? 'chat'
-								: 'edit';
+								: k === 'connected'
+									? 'connect'
+									: 'edit';
 </script>
 
 <div class="stack">
@@ -106,7 +108,9 @@
 						? n.name
 						: n.kind === 'chat-in'
 							? t('toast.chat-open')
-							: undefined}
+							: n.kind === 'connected'
+								? t('toast.connected-open')
+								: undefined}
 			onclick={() => api.toastOpen(n.id).catch(() => {})}
 			onkeydown={(e) => {
 				if (e.key === 'Enter' || e.key === ' ') api.toastOpen(n.id).catch(() => {});
@@ -117,7 +121,7 @@
 				{#if n.kind === 'chat-in'}
 					<div class="ttl">{n.peer || t('toast.chat-in')}</div>
 					<div class="nm wrap">{n.name}</div>
-				{:else if n.kind.startsWith('call-')}
+				{:else if n.kind.startsWith('call-') || n.kind === 'connected'}
 					<div class="ttl">{t(`toast.${n.kind}`)}</div>
 					<div class="nm">{n.peer || t('home.remoteDevice')}</div>
 				{:else}
