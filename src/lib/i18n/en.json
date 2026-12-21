@@ -1124,6 +1124,7 @@
 	"couch.padOff": "Turn off controller",
 	"couch.padsOff": "Turn off controllers",
 	"couch.menu": "Menu",
+	"couch.update": "Update",
 	"couch.noDevices": "No devices yet. Connect to one and its games appear here.",
 	"couch.notLoaded": "games not loaded yet",
 	"couch.offline": "Not seen",

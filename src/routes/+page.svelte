@@ -1790,7 +1790,7 @@
 
 		<!-- Installing restarts the app, which ends every open session (ours and the ones this
 		     machine hosts): the modal says so. -->
-		<UpdateModal openSessions={sm.sessions.length + hostSessions.length} />
+		<UpdateModal openSessions={sm.sessions.length + hostSessions.length} nav={mode === 'game'} hidden={couchOn} />
 		<!-- Relay authentication prompt: shown only when a relay actually demands a
 		     credential. What the user types is used for that one registration; the relay's
 		     access key is what persists, so this is a once-per-device dialog. -->

@@ -1124,6 +1124,7 @@
 	"couch.padOff": "关闭手柄",
 	"couch.padsOff": "关闭所有手柄",
 	"couch.menu": "菜单",
+	"couch.update": "更新",
 	"couch.noDevices": "暂无设备。连接后，该设备上的游戏会显示在这里。",
 	"couch.notLoaded": "尚未加载游戏",
 	"couch.offline": "未发现",

@@ -22,7 +22,8 @@ const CLICKABLE = 'button, a[href], [role="button"], [role="tab"], select, input
 
 /** While the couch is on: a mouse / touch click on a control sounds like the pad's select —
  *  or its back, on a control marked `data-cue="back"` (back / close buttons). Pad and
- *  keyboard presses (synthetic clicks, `detail` 0) already sound through the navigator.
+ *  keyboard presses (synthetic clicks, `detail` 0) already sound through the navigator. The
+ *  mouse moving onto another control sounds like the pad's move.
  *  Returns the remover. */
 export function installClickCues(): () => void {
 	const on = (e: MouseEvent) => {
@@ -33,8 +34,29 @@ export function installClickCues(): () => void {
 		if (!el.closest('[data-couchui]')) return;
 		couchCue(el.closest('[data-cue="back"]') ? 'back' : 'select', false);
 	};
+	// The mouse moving onto another control sounds like the pad's move. Driven by pointermove
+	// (not mouseover) so content scrolling under a still pointer stays silent; a short gap keeps
+	// a fast sweep across a row from rattling.
+	let hovered: HTMLElement | null = null;
+	let lastMove = 0;
+	const move = (e: PointerEvent) => {
+		if (!e.isTrusted || e.pointerType !== 'mouse') return;
+		const el = (e.target as Element | null)?.closest?.(CLICKABLE) as HTMLElement | null;
+		if (el === hovered) return;
+		hovered = el;
+		if (!el || (el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return;
+		if (!el.closest('[data-couchui]')) return;
+		const now = performance.now();
+		if (now - lastMove < 60) return;
+		lastMove = now;
+		couchCue('move', false);
+	};
 	window.addEventListener('click', on, true);
-	return () => window.removeEventListener('click', on, true);
+	window.addEventListener('pointermove', move, true);
+	return () => {
+		window.removeEventListener('click', on, true);
+		window.removeEventListener('pointermove', move, true);
+	};
 }
 
 /** The couch splash's sound. */
