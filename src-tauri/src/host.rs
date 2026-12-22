@@ -1324,6 +1324,10 @@ pub(crate) async fn bring_online(
 						crate::auth::disconnect(&active, &incoming, sid);
 					}
 				}
+				// The host user blocked the device between the look above and the listing.
+				if let (Some(k), (_, true)) = (&peer_pubkey, start()) {
+					crate::state::set_control(&active, k, false);
+				}
 				crate::pairing::session_listed(&app_h, peer_pubkey.as_ref());
 
 				// Media-over-session: a send-only session handle for the RTP forwarder

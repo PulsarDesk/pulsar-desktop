@@ -502,34 +502,41 @@ pub(crate) fn session_listed(app: &AppHandle, key: Option<&[u8; 32]>) {
 	let _ = app.emit("connections-changed", ());
 }
 
-/// The host user blocks (`on`) or allows the control of a paired device: kept across reconnects
-/// and restarts, and applied to all its live sessions. `Ok(false)` = nothing to keep (not a
-/// paired device, or it was not blocked): `one` changed the one session only, under the store's lock.
-pub(crate) fn set_block(app: &AppHandle, key: &[u8; 32], on: bool, one: impl FnOnce()) -> Result<bool, String> {
-	let path = store_path(app);
-	let stored = {
-		let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-		let mut s = TrustStore::load(&path);
-		if !s.is_listed(key) || !(on || s.is_blocked(key)) {
-			one();
-			return Ok(false);
-		}
-		if s.set_blocked(key, on) {
-			s.save(&path);
-		}
-		crate::state::set_control(&app.state::<crate::state::AppState>().active, key, !on);
-		crate::auth::preauth::set_view_only(key, on);
-		TrustStore::load(&path).is_blocked(key) == on
-	};
+/// The host user blocks (`on`) or allows the control of a device: applied to all its live
+/// sessions and to a follow-up one that skips the password. For a paired device it is also kept
+/// across reconnects and restarts.
+pub(crate) fn set_block(app: &AppHandle, key: &[u8; 32], on: bool) -> Result<(), String> {
+	let kept = set_block_in(&store_path(app), &app.state::<crate::state::AppState>().active, key, on);
+	let _ = app.emit("connections-changed", ());
+	let Some(saved) = kept else { return Ok(()) };
 	tracing::info!(on, "control block of a paired device changed");
 	let _ = app.emit("paired-devices-changed", ());
-	let _ = app.emit("connections-changed", ());
-	if stored {
-		Ok(true)
+	if saved {
+		Ok(())
 	} else {
 		tracing::warn!("the control block could not be saved");
 		Err("could not save the paired devices".into())
 	}
+}
+
+/// [`set_block`] with the store at `path`. `None` = nothing to keep there (not a paired device, or
+/// it was not blocked), else whether it was saved.
+fn set_block_in(
+	path: &Path,
+	active: &Mutex<HashMap<u64, crate::state::ConnInfo>>,
+	key: &[u8; 32],
+	on: bool,
+) -> Option<bool> {
+	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let mut s = TrustStore::load(path);
+	let keep = s.is_listed(key) && (on || s.is_blocked(key));
+	if keep && s.set_blocked(key, on) {
+		s.save(path);
+	}
+	// The flag for a follow-up session first: one that is being listed right now finds it.
+	crate::auth::preauth::set_view_only(key, on);
+	crate::state::set_control(active, key, !on);
+	keep.then(|| TrustStore::load(path).is_blocked(key) == on)
 }
 
 fn parse_key(hex: &str) -> Option<[u8; 32]> {
@@ -600,8 +607,8 @@ pub(crate) fn revoke_paired_device(app: AppHandle, key: String) -> bool {
 #[tauri::command]
 pub(crate) fn allow_paired_device(app: AppHandle, key: String) -> Result<bool, String> {
 	match parse_key(&key) {
-		Some(k) => set_block(&app, &k, false, || {}),
-		None => Ok(false),
+		Some(k) if is_blocked(&app, Some(&k)) => set_block(&app, &k, false).map(|_| true),
+		_ => Ok(false),
 	}
 }
 
@@ -778,6 +785,43 @@ mod tests {
 		assert!(!back.remove_hex(&key_hex(&A)), "second revoke is a no-op");
 		back.save(&p);
 		assert!(!TrustStore::load(&p).is_trusted(&A), "revocation persists");
+	}
+
+	/// A block by hand covers every open session of the device, paired or not, and nobody else.
+	#[test]
+	fn a_block_covers_all_sessions_of_an_unpaired_device() {
+		let _g = crate::access::test_lock();
+		let p = tmp("block-unpaired");
+		let (guest, other) = ([0xE1; 32], [0xE2; 32]);
+		let conn = |key| crate::state::ConnInfo {
+			peer: "1".into(),
+			since_ms: 0,
+			mode: crate::state::ConnMode::Remote,
+			view_only: false,
+			blocked: false,
+			peer_key: Some(key),
+			cursor_label: true,
+		};
+		let active = Mutex::new(HashMap::from([(1, conn(guest)), (2, conn(guest)), (3, conn(other))]));
+		crate::auth::preauth::add(guest, 1, false, false);
+		let control = || [1, 2, 3].map(|sid| crate::state::has_control(&active, sid));
+		assert_eq!(set_block_in(&p, &active, &guest, true), None, "nothing to store");
+		assert_eq!(control(), [false, false, true]);
+		// A follow-up session starts the same way.
+		assert!(crate::auth::preauth::view_only(&guest) && crate::auth::preauth::blocked(&guest));
+		assert_eq!(set_block_in(&p, &active, &guest, false), None);
+		assert_eq!(control(), [true, true, true]);
+		assert!(!crate::auth::preauth::view_only(&guest) && !crate::auth::preauth::blocked(&guest));
+		assert!(!TrustStore::load(&p).is_listed(&guest));
+		// Paired: the same, and stored.
+		add_in(&p, &active, &guest, "a", "1", |_| true);
+		assert_eq!(set_block_in(&p, &active, &guest, true), Some(true));
+		assert_eq!(control(), [false, false, true]);
+		assert!(TrustStore::load(&p).is_blocked(&guest));
+		assert_eq!(set_block_in(&p, &active, &guest, false), Some(true));
+		assert_eq!(control(), [true, true, true]);
+		assert!(!TrustStore::load(&p).is_blocked(&guest));
+		crate::auth::preauth::forget(&guest);
 	}
 
 	#[test]

@@ -196,8 +196,9 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   the protocol has no refusal for clipboard, launch and reverse direction. A
   follow-up session that skips the password (pre-auth) inherits it, and so does any further session
   of a device while one of its sessions only watches, unless the host user clicks Allow for it
-  (`control::Start`). "Block control" on a PAIRED
-  device is stored with its key (`pairing::set_block`, `PairedDevice::blocked`): all its sessions,
+  (`control::Start`). "Block control" and "Allow control" act on all open sessions of the device key,
+  paired or not (`pairing::set_block`). On a PAIRED
+  device the block is stored with its key (`PairedDevice::blocked`): all its sessions,
   however let in, until the host user allows it (Connections window, Settings → Paired devices)
   or removes the pairing. A client that unpairs itself stays blocked (`left_blocked`). A device
   blocked by hand (`ConnInfo::blocked`) before it pairs takes the block along (`pairing::add_in`). The other

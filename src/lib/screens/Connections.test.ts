@@ -14,7 +14,7 @@ vi.mock('#lib/api.js', async (importOriginal) => {
 			callStates: vi.fn(async () => []),
 			listConnections: vi.fn(async () => host),
 			setViewOnly: vi.fn(async (_sid: number, on: boolean) => {
-				// A paired device: the host changes all its sessions.
+				// The host changes all sessions of the device.
 				host = host.map((r) => ({ ...r, view_only: on }));
 			})
 		},

@@ -299,10 +299,10 @@
 			});
 	}
 
-	// "Sadece izleme": revoke/restore THIS session's control — the host drops its input
-	// events while set; the stream keeps running (AnyDesk permission model). Keyed by sid
-	// so one pane of a same-host co-op pair can be view-only-d alone. A paired device is blocked
-	// as a whole and stays so until allowed again; the other rows follow through `syncControl`.
+	// "Sadece izleme": revoke/restore the control of this row's DEVICE — the host drops its input
+	// events while set; the stream keeps running (AnyDesk permission model). All open sessions of
+	// the device change together, the other rows follow through `syncControl`. A paired device
+	// stays blocked until allowed again.
 	function toggleViewOnly(r: Row) {
 		const next = !r.viewOnly;
 		rows = rows.map((x) => (x.sid === r.sid ? { ...x, viewOnly: next } : x));
