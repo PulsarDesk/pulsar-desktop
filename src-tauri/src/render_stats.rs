@@ -394,70 +394,12 @@ pub(crate) fn start_render_reader(
 										}
 									}
 								}
-								// "Send file" from the egui overlay Tools box: the click
-								// happened in the renderer process, so there is no webview
-								// user-activation and both WebView2 and WebKitGTK silently
-								// block a programmatic <input type=file>.click(). Open the
-								// native OS file picker Rust-side (rfd) and stream the chosen
-								// file directly over the session data channel — no webview
-								// gesture needed (C7). The rfd GTK backend needs the GTK
-								// main thread (macOS: NSOpenPanel likewise), so this Rust-side
-								// path is restricted to the two confirmed-broken platforms;
-								// on others the overlay-cmd falls through to the webview path.
+								// "Send file" from the egui overlay's Tools box: the click happened in
+								// the renderer process, and a webview opens no file input without a
+								// click of its own. So the system's picker is opened from here (C7).
 								"pickfile" => {
-									#[cfg(any(windows, target_os = "linux"))]
-									{
-										use tauri::Manager;
-										let state = app.state::<crate::state::AppState>();
-										let tx = state
-											.plays
-											.lock()
-											.unwrap()
-											.get(&cur_id)
-											.map(|p| p.data_tx.clone());
-										if let Some(tx) = tx {
-											let owner = crate::tabwin::window_for_play(&app, cur_id);
-											std::thread::spawn(move || {
-												// rfd::FileDialog::pick_file() is synchronous (fine
-												// on a dedicated thread) and opens a real native
-												// dialog — no webview activation required.
-												// Owned by the app window: unowned, it opened BEHIND
-												// the session (the click lands in the renderer's child
-												// window — another process — so this thread's new
-												// top-level window never got the foreground).
-												let mut dialog = rfd::FileDialog::new();
-												if let Some(w) = owner.as_ref() {
-													dialog = dialog.set_parent(w);
-												}
-												if let Some(path) = dialog.pick_file() {
-													// The reader thread lives outside the Tauri async
-													// runtime; build a minimal single-thread runtime to
-													// drive the async send_file_abs call.
-													let rt =
-														tokio::runtime::Builder::new_current_thread()
-															.enable_all()
-															.build();
-													if let Ok(rt) = rt {
-														rt.block_on(async {
-															if crate::fs_browse::send_file_abs(&tx, &path)
-																.await
-																.is_none()
-															{
-																tracing::warn!(
-																	?path,
-																	"pickfile: send_file_abs failed"
-																);
-															}
-														});
-													}
-												}
-											});
-											// Consume the field — do NOT fall through to the
-											// overlay-cmd emit (that would route pickfile to
-											// the webview where .click() is silently blocked).
-											continue 'lines;
-										}
-									}
+									crate::transfers::pick_from_menu(&app, cur_id);
+									continue 'lines;
 								}
 								_ => {}
 							}

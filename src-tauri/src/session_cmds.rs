@@ -1783,18 +1783,3 @@ pub(crate) async fn fs_list(
 		.await
 		.map_err(|_| crate::i18n::t("err.fsList").to_string())
 }
-
-/// Client: ask the host to send the file at this HOME-relative path (file panel's
-/// "indir"). The host streams it back as FileBegin/Chunk/End → saved under
-/// the received-files folder (`files::received_dir`) and surfaced via the `file-recv` event.
-#[tauri::command]
-pub(crate) async fn fs_get(
-	state: State<'_, AppState>,
-	id: u64,
-	path: String,
-) -> Result<(), String> {
-	data_sender(&state, id)?
-		.send(DataMsg::FsGet { path })
-		.await
-		.map_err(|_| crate::i18n::t("err.fsGet").to_string())
-}

@@ -79,64 +79,6 @@ pub(crate) async fn chat_log(
 	Ok(state.chat_log.lock().unwrap().clone())
 }
 
-/// Client → host: send a file (chunked over the session, saved on the host).
-#[tauri::command]
-pub(crate) async fn send_file(
-	state: State<'_, AppState>,
-	id: u64,
-	name: String,
-	data: Vec<u8>,
-) -> Result<(), String> {
-	// MUST mirror fs_browse.rs's CHUNK: the session transport is one datagram per
-	// message, serde_json encodes Vec<u8> at ≈4 chars/byte worst case, and macOS
-	// only sends ~9216-byte UDP datagrams by default (net.inet.udp.maxdgram) —
-	// 2 KiB raw ≈ 8.3 KB JSON fits everywhere; bigger chunks fail EMSGSIZE and
-	// are silently dropped (serve_with/hold swallow send errors).
-	const CHUNK: usize = 2048;
-	let tx = data_sender(&state, id)?;
-	let chunks = data.len().div_ceil(CHUNK) as u32;
-	// Tag every message of this transfer so it never collides with a concurrent
-	// transfer's reassembly state on the receiver (see fs_browse::next_transfer_id).
-	let xfer = crate::fs_browse::next_transfer_id();
-	tx.send(DataMsg::FileBegin {
-		id: xfer,
-		name,
-		size: data.len() as u64,
-		chunks,
-	})
-	.await
-	.map_err(|_| crate::i18n::t("err.file").to_string())?;
-	for (i, ch) in data.chunks(CHUNK).enumerate() {
-		tx.send(DataMsg::FileChunk {
-			id: xfer,
-			index: i as u32,
-			data: ch.to_vec(),
-		})
-		.await
-		.map_err(|_| crate::i18n::t("err.file").to_string())?;
-	}
-	tx.send(DataMsg::FileEnd { id: xfer })
-		.await
-		.map_err(|_| crate::i18n::t("err.file").to_string())
-}
-
-/// Client → host: send a local file by its HOME-relative path (the file panel's
-/// "send" action). Unlike `send_file`, the webview never reads the bytes — Rust
-/// streams them straight from disk with the same chunker the host's FsGet reply
-/// uses, jailed to HOME exactly like the `local_ls` listing the path came from.
-#[tauri::command]
-pub(crate) async fn send_file_path(
-	app: tauri::AppHandle,
-	state: State<'_, AppState>,
-	id: u64,
-	path: String,
-) -> Result<(), String> {
-	let tx = data_sender(&state, id)?;
-	crate::fs_browse::send_file_at(&tx, &path, &crate::util::data_dir(&app), &|| true)
-		.await
-		.ok_or_else(|| crate::i18n::t("err.file").to_string())
-}
-
 /// Client: start streaming the microphone to the host (raw PCM over the session).
 #[tauri::command]
 pub(crate) async fn mic_start(

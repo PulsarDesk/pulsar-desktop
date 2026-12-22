@@ -83,8 +83,7 @@ use pulsar_core::{Discovery, Node};
 use tauri::{AppHandle, Emitter, Manager as _, State};
 use tokio::sync::oneshot;
 
-use crate::events::{AvatarPayload, DataPayload, FilePayload, ReverseReq, SessionEvent};
-use crate::files::{sanitize_filename, save_received_file_chunks};
+use crate::events::{AvatarPayload, DataPayload, ReverseReq, SessionEvent};
 use crate::process::{
 	capture_from_str, codec_from_str, encoder_from_str, ffmpeg_bin, launch_host_game, no_window,
 	probe_ddagrab_zerocopy, spawn_tracked,
@@ -127,7 +126,7 @@ mod nvenc_frames;
 pub(crate) fn mock_capture() -> bool {
 	cfg!(target_os = "linux") && std::env::var_os("PULSAR_MOCK_CAPTURE").is_some_and(|v| v == "1")
 }
-use handlers::{make_on_audio, make_on_file, make_on_stream};
+use handlers::{make_on_audio, make_on_stream};
 
 /// Re-issue the stored request as a restart the HOST ordered (display mode / streamed window
 /// changed, a keyframe-by-restart): raise `flag` so `make_on_stream` carries this identical
@@ -2583,7 +2582,9 @@ pub(crate) async fn bring_online(
 						);
 					}
 				};
-				let on_file = make_on_file(app_h.clone(), peer.clone(), sid, allowed.clone());
+				// Copies of files and folders with this client. The guard lives in this task, so
+				// the abort() path drops it too.
+				let files = crate::transfers::host(&app_h, sid, &session, peer.clone(), allowed.clone()).await;
 				let on_audio = make_on_audio();
 				let on_reverse = {
 					let allowed = allowed.clone();
@@ -2784,6 +2785,7 @@ pub(crate) async fn bring_online(
 							.entry(peer.clone())
 							.or_insert((None, None))
 							.0 = Some(name.clone());
+						crate::transfers::set_name(crate::transfers::Side::Host, sid, &name);
 						let _ = app_h.emit("peer-name", (peer.clone(), name));
 					}
 				};
@@ -2925,7 +2927,9 @@ pub(crate) async fn bring_online(
 					// would act as SYSTEM in the seat user's session (contract §6 item 16).
 					on_clipboard: if crate::seat::active() { Box::new(|_: String| {}) } else { Box::new(on_clipboard) },
 					on_chat: Box::new(on_chat),
-					on_file: if crate::seat::active() { Box::new(|_: pulsar_core::service::DataMsg| {}) } else { Box::new(on_file) },
+					// Not called: `transfers` takes the files of old clients too.
+					on_file: Box::new(|_: pulsar_core::service::DataMsg| {}),
+					transfers: Some(files.t.clone()),
 					on_audio: Box::new(on_audio),
 					on_call: Box::new({
 						let app_h = app_h.clone();

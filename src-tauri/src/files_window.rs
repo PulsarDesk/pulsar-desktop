@@ -45,6 +45,11 @@ pub(crate) async fn open_files_window(app: AppHandle, id: u64, peer: String) -> 
 	Ok(())
 }
 
+/// Is session `id`'s file window there and not minimized?
+pub(crate) fn is_open(app: &AppHandle, id: u64) -> bool {
+	app.get_webview_window(&label(id)).is_some_and(|w| !w.is_minimized().unwrap_or(false))
+}
+
 /// Close session `id`'s file window if it exists — called when the session ends so
 /// a dead session never leaves an orphaned file manager. Main-thread like the rest
 /// (off-thread window ops silently no-op on Windows).

@@ -105,5 +105,7 @@
 	"call.call-ended": "Görüşme bitti",
 	"warn.notPqHost": "Bu bağlantı kuantuma dayanıklı değil: karşı cihazda eski bir Pulsar sürümü var. Oradaki Pulsar'ı güncelleyin.",
 	"warn.notPqClient": "{peer} eski bir Pulsar sürümüyle bağlandı: bağlantı kuantuma dayanıklı değil. O cihazdaki Pulsar'ı güncelleyin.",
-	"err.pqDowngrade": "Bu cihaz daha önce kuantuma dayanıklı şifreleme kullanıyordu, şimdi kullanmıyor. Güvenlik için bağlantı reddedildi; bilerek eski sürüme döndüyse cihazı unutup yeniden bağlanın."
+	"err.pqDowngrade": "Bu cihaz daha önce kuantuma dayanıklı şifreleme kullanıyordu, şimdi kullanmıyor. Güvenlik için bağlantı reddedildi; bilerek eski sürüme döndüyse cihazı unutup yeniden bağlanın.",
+	"err.oldPeer": "Karşı cihazdaki Pulsar eski, yalnızca tek tek dosya kopyalayabiliyor. Klasör kopyalamak için orada Pulsar'ı güncelle.",
+	"files.sending": "{name} gönderiliyor"
 }
