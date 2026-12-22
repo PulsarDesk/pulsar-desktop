@@ -45,6 +45,8 @@ struct Engine {
 	/// What it is called here.
 	name: String,
 	t: Transfers,
+	/// Host: when an old client was last told that it has no control.
+	refused: Option<Instant>,
 }
 
 struct Item {
@@ -59,8 +61,6 @@ struct Item {
 struct Hub {
 	engines: Vec<Engine>,
 	items: Vec<Item>,
-	/// Fetched folders, by transfer id.
-	folders: HashSet<String>,
 	/// Sent with a filter: the core keeps no such copy, so it ends with its session.
 	passing: HashSet<String>,
 }
@@ -99,13 +99,6 @@ impl Hub {
 
 	/// Take in a report. `None`: it says nothing new.
 	fn update(&mut self, side: Side, session: u64, mut s: Status) -> Option<Change> {
-		if s.state == State::Failed(Reason::NotFound)
-			&& self.folders.contains(&s.id)
-			&& self.engine(side, session).is_some_and(|e| e.t.peer() == Peer::Old)
-		{
-			// An old host answers a folder like a missing file.
-			s.state = State::Failed(Reason::PeerTooOld);
-		}
 		if s.state == State::Paused(Reason::Disconnected) && self.passing.contains(&s.id) {
 			s.state = State::Failed(Reason::Incomplete);
 		}
@@ -141,7 +134,6 @@ impl Hub {
 			}
 		};
 		if over(s.state) {
-			self.folders.remove(&s.id);
 			self.passing.remove(&s.id);
 		}
 		// The client started it, so only the client goes on with it.
@@ -187,6 +179,26 @@ struct Told {
 
 /// An engine reports.
 fn told(app: &AppHandle, side: Side, session: u64, s: Status) {
+	if side == Side::Host && refused_old(&s) {
+		let mut g = hub();
+		// One that ran until now stays in the list; a folder's worth of refused files does not.
+		let listed = g.items.iter().any(|i| i.side == side && i.status.id == s.id && i.status.peer == s.peer);
+		let e = g.engines.iter_mut().find(|e| e.side == side && e.session == session);
+		let tell = e.is_some_and(|e| {
+			let due = e.refused.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+			if due {
+				e.refused = Some(Instant::now());
+			}
+			due
+		});
+		drop(g);
+		if tell {
+			fs_browse::refuse_upload(app, session);
+		}
+		if !listed {
+			return;
+		}
+	}
 	let Some(c) = hub().update(side, session, s) else { return };
 	if let Some(t) = &c.go_on {
 		tracing::info!(id = %c.status.id, "transfer: going on in another session with this device");
@@ -197,6 +209,12 @@ fn told(app: &AppHandle, side: Side, session: u64, s: Status) {
 		tracing::info!(id = %c.status.id, state = ?c.status.state, outgoing = c.status.outgoing, files = c.status.files, bytes = c.status.bytes, "transfer");
 		notify(app, side, session, &c);
 	}
+}
+
+/// A client from before this protocol sent a file without control. It would show it as sent, so it
+/// is told; nothing came in, so the list here is not.
+fn refused_old(s: &Status) -> bool {
+	!s.outgoing && s.state == State::Failed(Reason::NoControl)
 }
 
 /// The state of a copy changed: tell the user where the list may not be on screen.
@@ -315,7 +333,7 @@ async fn start(app: &AppHandle, side: Side, session: u64, sess: &Session, label:
 		move |s| told(&app, side, session, s)
 	});
 	let t = Transfers::start(sess, config).await;
-	hub().engines.push(Engine { side, session, peer: peer.clone(), name: label.clone(), label, t: t.clone() });
+	hub().engines.push(Engine { side, session, peer: peer.clone(), name: label.clone(), label, t: t.clone(), refused: None });
 	// The engine goes on with the rest by itself and says so. A host's half only moves when the
 	// client goes on with it, but it can be given up here.
 	for s in transfer::stored(&dir) {
@@ -344,7 +362,7 @@ fn waiting_status(s: transfer::Stored) -> Status {
 		peer: s.peer,
 		outgoing: s.outgoing,
 		name: s.name,
-		state: State::Paused(if s.paused { Reason::Paused } else { Reason::Disconnected }),
+		state: State::Paused(s.reason.unwrap_or(if s.paused { Reason::Paused } else { Reason::Disconnected })),
 		files: 0,
 		bytes: 0,
 		files_total: None,
@@ -388,38 +406,20 @@ pub(crate) async fn host(
 		// SYSTEM, in the seat user's session: nothing goes in or out (contract §6 item 16).
 		Config::new(dir)
 	} else {
-		let app = app.clone();
-		host_config(dir, fs_browse::canonical_home(), crate::util::data_dir(&app), allowed, move || {
-			fs_browse::refuse_upload(&app, sid)
-		})
+		host_config(dir, fs_browse::canonical_home(), crate::util::data_dir(app), allowed)
 	};
 	start(app, Side::Host, sid, sess, label, config).await
 }
 
 /// What a client may do here. `home`: the folder tree it sees, `own`: Pulsar's data folder.
-/// `refused_old`: a client from before this protocol sent a file it may not send.
 fn host_config(
 	state_dir: PathBuf,
 	home: Option<PathBuf>,
 	own: PathBuf,
 	allowed: impl Fn() -> bool + Send + Sync + 'static,
-	refused_old: impl Fn() + Send + Sync + 'static,
 ) -> Config {
 	let mut config = Config::new(state_dir);
-	let said = Mutex::new(None::<Instant>);
-	config.allowed = Arc::new(move || {
-		let ok = allowed();
-		// The core drops such a file without a word, and an old client would show it as sent. On
-		// this thread of its, the question is only asked when a piece of one has come in.
-		if !ok && std::thread::current().name() == Some("xfer-old") {
-			let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
-			if said.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-				*said = Some(Instant::now());
-				refused_old();
-			}
-		}
-		ok
-	});
+	config.allowed = Arc::new(allowed);
 	config.accept = Arc::new({
 		let (home, own) = (home.clone(), own.clone());
 		move |o| match o.dest.as_str() {
@@ -574,13 +574,7 @@ pub(crate) async fn fs_get(
 			.map(crate::files::plain)
 			.ok_or_else(|| crate::i18n::t("err.folder").to_string())?,
 	};
-	// Its first report may come before the call returns: note the folder under the same lock.
-	let mut g = hub();
-	let got = t.fetch(&path, into);
-	if folder {
-		g.folders.insert(got.clone());
-	}
-	Ok(got)
+	Ok(t.fetch(&path, folder, into))
 }
 
 /// Pick files (or a folder) in the system's dialog and send them. `Ok(None)`: cancelled.
