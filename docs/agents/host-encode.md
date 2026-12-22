@@ -870,6 +870,11 @@ a plain-text summary for the GitHub form `.github/ISSUE_TEMPLATE/hardware-report
   `process.rs` write to (`note_result`, with the first stderr line as the reason); decoders come
   from `AppState::local_caps`. No result yet → "not probed yet". Media Foundation AV1 stays
   "not probed" on purpose (it can crash Snapdragon machines). Do not add a probe button for it.
+  Only `PULSAR_MF_AV1=1`, set by hand, makes the app's own startup probe test it.
+- **"failed" means a probe ran and failed.** What never ran (no Intel / NVIDIA GPU, GStreamer
+  element missing) is `Outcome::Skipped`. An NVENC stall during a stream replaces the "ok".
+- Results belong to the driver they ran on: `note_probe_start` keeps the GPU list, and the report
+  says so when it differs. A cached capture verdict is printed with its driver versions.
 - **A new or changed probe must call `journal::note_result(family, backend, codec, &result)`** at
   the place where the result is known. A family in `LocalCaps::encoders` without a journal entry
   is printed as "offered without a probe".
