@@ -1,4 +1,9 @@
 import { describe, it, expect, beforeEach, beforeAll } from 'vitest';
+import en from './i18n/en.json';
+import tr from './i18n/tr.json';
+import ru from './i18n/ru.json';
+import kk from './i18n/kk.json';
+import zh from './i18n/zh.json';
 import { t, i18n, setLang, cycleLang, LANGS, loadLang, i18nReady, detect } from './i18n.svelte';
 
 describe('i18n', () => {
@@ -59,6 +64,14 @@ describe('i18n', () => {
 		setLang('zh');
 		expect(t('nav.settings')).toBe('设置');
 		expect(t('devices.minAgo', { n: 5 })).toBe('5 分钟前');
+	});
+
+	it('has every text, with the same placeholders, in all languages', () => {
+		const holes = (s: string) => (s.match(/\{\w+\}/g) ?? []).sort().join();
+		for (const [lang, d] of Object.entries({ tr, ru, kk, zh } as Record<string, Record<string, string>>)) {
+			expect(Object.keys(d).sort(), lang).toEqual(Object.keys(en).sort());
+			for (const [k, s] of Object.entries(en)) expect(holes(d[k]), `${lang} ${k}`).toBe(holes(s));
+		}
 	});
 
 	it('defaults a new install to English unless the OS language is shipped', () => {

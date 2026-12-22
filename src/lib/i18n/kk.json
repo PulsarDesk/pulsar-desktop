@@ -932,6 +932,7 @@
 	"settings.pairedLeft": "Жұптастыруды құрылғының өзі алып тастады",
 	"settings.pairedBlocked": "Рұқсат бергеніңізше басқаруға тыйым салынған",
 	"settings.pairedLastSeen": "Соңғы қосылу: {d}",
+	"gaming.numpad": "Сандық пернетақта",
 	"settings.masterVolume": "Pulsar дыбысы: {n} %",
 	"settings.masterVolumeDesc": "Pulsar осы компьютерде ойнататын бәрі: сеанс, қоңыраулар, рингтон және DualSense құлаққабы. Сеанс мәзірі → Дыбыс бөлімінде де бар.",
 	"settings.masterVolumeAria": "Pulsar дыбысы",

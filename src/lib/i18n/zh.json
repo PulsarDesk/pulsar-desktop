@@ -509,7 +509,7 @@
 	"toast.pq-off": "连接未使用抗量子加密",
 	"toast.input-off": "远程控制不可用",
 	"toast.input-on": "远程控制可用",
-	"toast.guess-2fa": "有人在猜测两步验证码",
+	"toast.guess-2fa": "有人在猜测双重验证码",
 	"toast.guess-2fa-body": "过去 24 小时内有 {n} 次错误验证码。Pulsar 正在限制尝试速度。",
 	"toast.chat-in": "新消息",
 	"toast.chat-open": "点击打开聊天",

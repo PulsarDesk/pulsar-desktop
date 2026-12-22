@@ -932,6 +932,7 @@
 	"settings.pairedLeft": "Устройство само удалило сопряжение",
 	"settings.pairedBlocked": "Управление запрещено, пока вы его не разрешите",
 	"settings.pairedLastSeen": "Последнее подключение: {d}",
+	"gaming.numpad": "Цифровая клавиатура",
 	"settings.masterVolume": "Громкость Pulsar: {n} %",
 	"settings.masterVolumeDesc": "Всё, что Pulsar воспроизводит на этом компьютере: сеанс, звонки, рингтон и наушники DualSense. Также в меню сеанса → Звук.",
 	"settings.masterVolumeAria": "Громкость Pulsar",
