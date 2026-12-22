@@ -418,7 +418,9 @@ mod tests {
 		assert_eq!(of(3, 0), [L, R, NO], "2.1");
 		assert_eq!(of(3, FL | FR | FC), [L, R, C], "3.0");
 		assert_eq!(of(4, 0), [L, R, LS, RS], "quad");
-		assert_eq!(of(4, FL | FR | FC | BC), [L, R, C, MID], "3.1 as Windows names it");
+		assert_eq!(of(4, FL | FR | SL | SR), [L, R, LS, RS], "quad with side speakers");
+		assert_eq!(of(4, FL | FR | FC | LFE), [L, R, C, NO], "3.1");
+		assert_eq!(of(4, FL | FR | FC | BC), [L, R, C, MID], "4.0, Windows' \"surround\"");
 		assert_eq!(of(5, 0), [L, R, C, LS, RS]);
 		for mask in [0, 0x3f, SIDE_51] {
 			assert_eq!(of(6, mask), [L, R, C, NO, LS, RS], "5.1 {mask:#x}");

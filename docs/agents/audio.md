@@ -139,6 +139,10 @@ main `fb4adb5` has this:** its only process loopback asks for two channels.
   ffmpeg fallback keeps ffmpeg's downmix (same levels, checked).
 - The output is looked at every second as for surround: a changed one is followed after 1 to 2 s with
   a new capture (sequence jump, a short dip). Until then a newly wide output is still quiet.
+- **Which output is looked at:** the default one, since a process loopback hears the apps wherever
+  that is; the host-silent virtual sink only while one is armed, and then only at the start and for an
+  endpoint loopback. The session that armed the sink may leave before this one: the real output counts
+  from then on, and an endpoint loopback of the sink is started again there.
 - No capture of every channel: Windows' stereo as before (`no capture of every channel` in the log),
   not the endpoint loopback, which has the host's volume and Pulsar's own sound in it.
   `PULSAR_SURROUND_CAPTURE=endpoint` tries it for stereo clients too, `=0` gives the old capture.

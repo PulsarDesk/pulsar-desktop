@@ -1212,9 +1212,10 @@ fn set_redirect_request(sid: u64, want: bool, layout: pulsar_core::audio::Channe
 				// Set the sink's device format to the negotiated channel count FIRST, so
 				// the redirected loopback opens at the right width. Best-effort: a failure
 				// just leaves the sink at its existing (usually stereo) format.
-				if let Err(e) = pulsar_core::audio::set_render_device_format(&dev.id, layout) {
-					tracing::warn!(?layout, "set virtual sink device format failed: {e} — keeping existing sink format");
-				}
+				let installed = pulsar_core::audio::set_render_device_format(&dev.id, layout)
+					.map_err(|e| tracing::warn!(?layout, "set virtual sink device format failed: {e} — keeping existing sink format"))
+					.ok()
+					.map(|()| layout);
 				match pulsar_core::audio::SinkRedirectGuard::redirect_to(&dev.id) {
 					Ok(guard) => {
 						tracing::info!(sink = %dev.friendly_name, ?layout, "redirected default render endpoint to virtual sink (host-silent)");
@@ -1223,8 +1224,9 @@ fn set_redirect_request(sid: u64, want: bool, layout: pulsar_core::audio::Channe
 						// default on every reinit — review HIGH-2).
 						*REDIRECT_SINK_ID.lock().unwrap() = Some(dev.id.clone());
 						// Record the channel layout we just installed so later requests
-						// can check whether a re-application is needed (C18 fix).
-						*REDIRECT_SINK_LAYOUT.lock().unwrap() = Some(layout);
+						// can check whether a re-application is needed (C18 fix). `None` when it
+						// failed: the next request tries again.
+						*REDIRECT_SINK_LAYOUT.lock().unwrap() = installed;
 						false
 					}
 					Err(e) => {
@@ -1755,7 +1757,7 @@ fn start_audio_and_mute(
 			let process_started = match target_pid {
 				Some(pid)
 					if pulsar_core::audio::process_loopback_supported()
-						&& surround_win::start(&dest, asked, req.audio_quality, Some(pid), pinned.clone(), epoch) =>
+						&& surround_win::start(&dest, asked, req.audio_quality, Some(pid), epoch) =>
 				{
 					true
 				}
@@ -1815,7 +1817,7 @@ fn start_audio_and_mute(
 			let followed = !running
 				&& system_mix
 				&& (asked.channels() > 2 || pulsar_core::audio::process_loopback_supported())
-				&& surround_win::start(&dest, asked, req.audio_quality, None, pinned.clone(), epoch);
+				&& surround_win::start(&dest, asked, req.audio_quality, None, epoch);
 			let running = running || followed;
 			let system_started = !running
 				&& system_mix

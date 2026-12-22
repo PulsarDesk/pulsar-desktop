@@ -26,7 +26,7 @@
 //! Measured on Windows 11 with the Steam virtual speakers in 5.1 and 7.1 (one tone per channel, client
 //! side included). Real multichannel speakers, and a DualSense as the default output, are untested.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -306,14 +306,20 @@ struct Session {
 	/// The process captured, or left out.
 	pid: u32,
 	mode: ProcessLoopbackMode,
-	/// The host-silent virtual sink, when that is the default output.
-	pinned: Option<String>,
 	epoch: crate::process::ProcEpoch,
 	born: u64,
 	link: StreamLink,
 	/// The process loopback does not give every channel here, only the endpoint loopback does. That one
 	/// is silent while the output is muted or at volume 0: stereo then.
 	by_endpoint: Cell<bool>,
+	/// Set while an endpoint loopback runs: the virtual sink it holds on to, if any.
+	tapped: RefCell<Option<Option<String>>>,
+}
+
+/// The host-silent virtual sink while a session has it armed. Asked for each time: the session that
+/// armed it may leave before this one, and the real output is the default again then.
+fn armed_sink() -> Option<String> {
+	super::REDIRECT_SINK_ID.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// What to stream from an output with `speakers`, seen as `seen`.
@@ -327,9 +333,36 @@ fn shape_for(asked: ChannelLayout, speakers: Speakers, seen: Option<&EndpointObs
 }
 
 impl Session {
+	/// The output whose channels count (`None` = the default one). A process loopback hears the apps
+	/// wherever the default output is, also when the user picks another one while the sink is armed;
+	/// an endpoint loopback hears the sink. At the start it is the sink too: a new default takes a
+	/// moment to show.
+	fn output_id(&self, starting: bool) -> Option<String> {
+		if starting || self.by_endpoint.get() || self.tapped.borrow().is_some() {
+			armed_sink()
+		} else {
+			None
+		}
+	}
+
+	/// The running endpoint loopback holds on to a sink that is not armed any more, or misses one
+	/// that is by now.
+	fn astray(&self) -> bool {
+		self.tapped.borrow().as_ref().is_some_and(|sink| *sink != armed_sink())
+	}
+
+	/// Take the endpoint's loopback into `sink`; `false` = it did not start.
+	fn tap(&self, sink: RtpAudioSink, fmt: pulsar_core::audio::LoopbackFormat, armed: Option<String>, shape: Shape) -> bool {
+		let started = super::endpoint_pcm::run(sink, fmt, armed.clone(), shape);
+		if started {
+			*self.tapped.borrow_mut() = Some(armed);
+		}
+		started
+	}
+
 	/// What the output calls for now.
-	fn wanted(&self, output: &mut Output) -> Result<Shape, String> {
-		let speakers = output_speakers(self.pinned.as_deref())?;
+	fn wanted(&self, output: &mut Output, starting: bool) -> Result<Shape, String> {
+		let speakers = output_speakers(self.output_id(starting).as_deref())?;
 		let by_endpoint = self.by_endpoint.get();
 		let seen = if by_endpoint || speakers.channels == 4 { output.seen() } else { None };
 		Ok(shape_for(self.asked, speakers, seen.as_ref(), by_endpoint))
@@ -352,6 +385,7 @@ impl Session {
 
 	/// Start the capture for `shape`; the one before it ends. What runs then, `None` = nothing.
 	fn start(&self, shape: Shape) -> Option<Shape> {
+		*self.tapped.borrow_mut() = None;
 		let (process, endpoint) = allowed(std::env::var("PULSAR_SURROUND_CAPTURE").ok().as_deref(), self.asked);
 		if shape != Shape::STEREO {
 			if process && pulsar_core::audio::process_loopback_supported() {
@@ -365,9 +399,10 @@ impl Session {
 			self.by_endpoint.set(endpoint);
 			let silent = Output::default().seen().is_some_and(|o| compensation_gain(&o).is_none());
 			if endpoint && !silent {
-				if let Ok(fmt) = pulsar_core::audio::loopback_format(self.pinned.as_deref()) {
+				let armed = armed_sink();
+				if let Ok(fmt) = pulsar_core::audio::loopback_format(armed.as_deref()) {
 					let (sink, codec) = self.sink(shape.layout)?;
-					if fmt.channels > 2 && super::endpoint_pcm::run(sink, fmt, self.pinned.clone(), shape) {
+					if fmt.channels > 2 && self.tap(sink, fmt, armed, shape) {
 						tracing::info!(to = ?shape.layout, encoder = codec.name(), "audio: endpoint loopback in every channel of the output (host volume applies)");
 						return Some(shape);
 					}
@@ -386,9 +421,10 @@ impl Session {
 			// The caller has more to fall back to.
 			return None;
 		}
-		let fmt = pulsar_core::audio::loopback_format(self.pinned.as_deref()).ok()?;
+		let armed = armed_sink();
+		let fmt = pulsar_core::audio::loopback_format(armed.as_deref()).ok()?;
 		let (sink, _) = self.sink(ChannelLayout::Stereo)?;
-		super::endpoint_pcm::run(sink, fmt, self.pinned.clone(), Shape::STEREO).then_some(Shape::STEREO)
+		self.tap(sink, fmt, armed, Shape::STEREO).then_some(Shape::STEREO)
 	}
 
 	/// Follow the output's channels until the stream is over.
@@ -397,7 +433,11 @@ impl Session {
 		let mut output = Output::default();
 		while !self.over() {
 			std::thread::sleep(LOOK);
-			let Ok(now) = self.wanted(&mut output) else { continue };
+			let Ok(now) = self.wanted(&mut output, false) else { continue };
+			if self.astray() {
+				// Counts as nothing running: started again, on the right output.
+				follow.on = None;
+			}
 			let Some(want) = follow.look(now) else { continue };
 			if self.over() {
 				return;
@@ -451,7 +491,6 @@ pub(super) fn start(
 	asked: ChannelLayout,
 	quality: AudioQuality,
 	target: Option<u32>,
-	pinned: Option<String>,
 	epoch: &crate::process::ProcEpoch,
 ) -> bool {
 	let Some(dest) = opus_rtp::rtp_dest(dest) else { return false };
@@ -465,13 +504,13 @@ pub(super) fn start(
 		quality,
 		pid,
 		mode,
-		pinned,
 		epoch: epoch.clone(),
 		born: epoch.load(Ordering::SeqCst),
 		link: StreamLink::new(),
 		by_endpoint: Cell::new(false),
+		tapped: RefCell::new(None),
 	};
-	let shape = match session.wanted(&mut Output::default()) {
+	let shape = match session.wanted(&mut Output::default(), true) {
 		Ok(s) => s,
 		Err(e) => {
 			tracing::warn!("audio: the output's channels cannot be read ({e}), streaming stereo");
@@ -565,6 +604,48 @@ mod tests {
 		assert_eq!(stereo(2, None, false), Shape::STEREO);
 		assert_eq!(stereo(4, Some(seen(true, false, 1.0)), false), Shape::STEREO);
 		assert_eq!(stereo(8, Some(seen(false, true, 1.0)), true), Shape::STEREO);
+	}
+
+	/// The session that armed the virtual sink leaves while this one streams on: from then on the
+	/// real output counts, not the sink's channels.
+	#[test]
+	fn the_sink_counts_only_while_it_is_armed() {
+		let arm = |id: Option<&str>| *super::super::REDIRECT_SINK_ID.lock().unwrap() = id.map(String::from);
+		let epoch: crate::process::ProcEpoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+		let session = Session {
+			dest: "127.0.0.1:9".parse().unwrap(),
+			asked: ChannelLayout::Stereo,
+			quality: AudioQuality::High,
+			pid: 0,
+			mode: ProcessLoopbackMode::Exclude,
+			epoch,
+			born: 0,
+			link: StreamLink::new(),
+			by_endpoint: Cell::new(false),
+			tapped: RefCell::new(None),
+		};
+		let sink = Some("sink".to_string());
+		arm(Some("sink"));
+		assert_eq!(session.output_id(true), sink);
+		assert_eq!(session.output_id(false), None, "a process loopback follows the default output");
+		// An endpoint loopback of the sink.
+		*session.tapped.borrow_mut() = Some(sink.clone());
+		assert_eq!(session.output_id(false), sink);
+		assert!(!session.astray());
+		arm(None);
+		assert_eq!((session.output_id(true), session.output_id(false)), (None, None));
+		assert!(session.astray(), "it must let go of the sink");
+		// One of the real output, and the sink gets armed.
+		*session.tapped.borrow_mut() = Some(None);
+		assert!(!session.astray());
+		arm(Some("sink"));
+		assert!(session.astray());
+		// A process loopback never needs a new start for that alone.
+		*session.tapped.borrow_mut() = None;
+		assert!(!session.astray());
+		session.by_endpoint.set(true);
+		assert_eq!(session.output_id(false), sink);
+		arm(None);
 	}
 
 	#[test]
