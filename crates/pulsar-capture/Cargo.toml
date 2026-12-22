@@ -42,6 +42,7 @@ windows = { version = "0.62", features = [
 	"Win32_Graphics_Dxgi",              # IDXGIFactory1/Adapter1/Output/Output1/Output5/Output6,
 	                                    #   IDXGIOutputDuplication, IDXGIResource/Resource1,
 	                                    #   IDXGIKeyedMutex, DXGI_OUTDUPL_*, DXGI_ERROR_*
+	"Wdk_Graphics_Direct3D",            # D3DKMTQueryAdapterInfo (which DXGI adapters are virtual displays)
 	"Win32_Graphics_Dxgi_Common",       # DXGI_FORMAT_*, DXGI_MODE_*, DXGI_RATIONAL, DXGI_SAMPLE_DESC
 	"Win32_Graphics_Direct3D",          # D3D_DRIVER_TYPE_*, D3D_FEATURE_LEVEL_*, ID3DBlob,
 	                                    #   D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST

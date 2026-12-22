@@ -278,6 +278,15 @@ Last session as client: none since Pulsar started
 }
 
 #[test]
+fn two_equal_cards_are_two_lines() {
+	let mut r = sample();
+	let card = Gpu { name: "NVIDIA GeForce RTX 3060".into(), vendor: "NVIDIA".into(), driver: "1.2".into() };
+	r.gpus = Some(vec![card.clone(), card]);
+	let text = r.render(&scrubber());
+	assert_eq!(text.lines().filter(|l| *l == "GPU: NVIDIA GeForce RTX 3060 [NVIDIA], driver 1.2").count(), 2, "{text}");
+}
+
+#[test]
 fn nothing_probed_yet_says_so() {
 	let r = HwReport { gpus: Some(vec![]), displays: None, ..Default::default() };
 	let t = r.render(&scrubber());
@@ -347,4 +356,18 @@ fn a_guessed_decoder_is_marked() {
 	assert_eq!(ok, ["H.264: ok, software, h264 (software)", "AV1: failed: no working decoder found"]);
 	let guess = decoder_probes(Some(&caps()), true);
 	assert!(decoder_line(&guess[0], &s).starts_with("H.264: assumed, not probed"));
+}
+
+/// By hand: the system part of this machine's report. Starts no encoder, decoder or capture.
+#[test]
+#[ignore = "prints this machine's hardware"]
+fn print_this_machine() {
+	let r = HwReport {
+		os: system::os(),
+		cpu: system::cpu(),
+		gpus: system::gpus(),
+		displays: system::displays(),
+		..Default::default()
+	};
+	println!("{}", r.render(&Scrubber::for_this_machine(&[])));
 }

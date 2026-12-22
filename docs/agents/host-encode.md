@@ -873,6 +873,10 @@ a plain-text summary for the GitHub form `.github/ISSUE_TEMPLATE/hardware-report
   Only `PULSAR_MF_AV1=1`, set by hand, makes the app's own startup probe test it.
 - **"failed" means a probe ran and failed.** What never ran (no Intel / NVIDIA GPU, GStreamer
   element missing) is `Outcome::Skipped`. An NVENC stall during a stream replaces the "ok".
+- **Each card once:** a virtual display driver adds a DXGI adapter that copies the name and ids of its
+  render GPU. `gpu_adapters` drops those by adapter type (`D3DKMT_ADAPTERTYPE`), never by name: two
+  equal cards are two lines. A family that cannot exist on the OS (`process::exists_on`: VA-API on
+  Windows) is not probed and has no line.
 - Results belong to the driver they ran on: `note_probe_start` keeps the GPU list, and the report
   says so when it differs. A cached capture verdict is printed with its driver versions.
 - **A new or changed probe must call `journal::note_result(family, backend, codec, &result)`** at

@@ -169,6 +169,17 @@ fn legacy_sdr_colour_spaces() -> (D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO
 
 #[cfg(test)]
 mod tests {
+	/// Values read on a PC with an NVIDIA and an AMD GPU and two virtual display drivers.
+	#[test]
+	fn adapters_of_virtual_displays_are_not_cards() {
+		use super::is_card;
+		assert!(is_card(Some(0x2713)) && is_card(Some(0x232b)));
+		assert!(!is_card(Some(0x342)));
+		// Two equal cards have equal types and both stay; so does one Windows says nothing about.
+		let kept = [Some(0x2713), Some(0x2713), Some(0x342), None].into_iter().filter(|t| is_card(*t)).count();
+		assert_eq!(kept, 3);
+	}
+
 	#[test]
 	fn legacy_output_is_bt709_limited() {
 		let (i, o) = super::legacy_sdr_colour_spaces();
@@ -344,8 +355,38 @@ pub struct GpuAdapter {
 	pub device_id: u32,
 }
 
-/// The hardware GPUs in adapter order, for the app's hardware report. Enumeration only, like
-/// [`hardware_gpu_vendors`]: no device is created.
+/// `D3DKMT_ADAPTERTYPE::IndirectDisplayDevice`.
+const INDIRECT_DISPLAY: u32 = 1 << 6;
+
+/// The `D3DKMT_ADAPTERTYPE` bits of an adapter; `None` = Windows did not say.
+unsafe fn adapter_type(luid: windows::Win32::Foundation::LUID) -> Option<u32> {
+	use windows::Wdk::Graphics::Direct3D::{
+		D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMT_CLOSEADAPTER,
+		D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, KMTQAITYPE_ADAPTERTYPE,
+	};
+	let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, hAdapter: 0 };
+	D3DKMTOpenAdapterFromLuid(&mut open).ok().ok()?;
+	let mut bits = 0u32;
+	let mut query = D3DKMT_QUERYADAPTERINFO {
+		hAdapter: open.hAdapter,
+		Type: KMTQAITYPE_ADAPTERTYPE,
+		pPrivateDriverData: (&raw mut bits).cast(),
+		PrivateDriverDataSize: size_of::<u32>() as u32,
+	};
+	let answer = D3DKMTQueryAdapterInfo(&mut query);
+	let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: open.hAdapter });
+	answer.is_ok().then_some(bits)
+}
+
+/// Whether a DXGI adapter is a card. A virtual display driver (Parsec, Virtual Display Driver, …)
+/// adds one more adapter with the name, ids and memory of the GPU that renders for it; only its
+/// type tells. Never compare names or ids: two equal cards are two GPUs. No answer = keep it.
+fn is_card(adapter_type: Option<u32>) -> bool {
+	adapter_type.is_none_or(|t| t & INDIRECT_DISPLAY == 0)
+}
+
+/// The hardware GPUs in adapter order, each card once, for the app's hardware report.
+/// Enumeration only, like [`hardware_gpu_vendors`]: no device is created.
 pub(crate) fn hardware_gpu_adapters() -> Vec<GpuAdapter> {
 	let mut out = Vec::new();
 	// SAFETY: plain DXGI enumeration on a factory owned by this function.
@@ -357,6 +398,9 @@ pub(crate) fn hardware_gpu_adapters() -> Vec<GpuAdapter> {
 			let Ok(desc) = adapter.GetDesc1() else { continue };
 			// WARP / Microsoft Basic Render, as in `mf_probe::hardware_vendors`.
 			if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.VendorId == 0x1414 {
+				continue;
+			}
+			if !is_card(adapter_type(desc.AdapterLuid)) {
 				continue;
 			}
 			let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());

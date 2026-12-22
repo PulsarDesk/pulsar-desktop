@@ -777,6 +777,17 @@ pub(crate) fn settle_vaapi_node(ffmpeg: &str, stream_cfg: &std::sync::Mutex<crat
 #[cfg(windows)]
 const VENDOR_INTEL: u32 = 0x8086;
 
+/// Whether an encoder family can exist on `os` at all. The Windows ffmpeg lists the VA-API
+/// encoders, but its probe opens a Linux render node.
+fn exists_on(encoder: HwEncoder, os: &str) -> bool {
+	match encoder {
+		HwEncoder::Vaapi | HwEncoder::Rkmpp => os == "linux",
+		HwEncoder::VideoToolbox => os == "macos",
+		HwEncoder::MediaFoundation => os == "windows",
+		_ => true,
+	}
+}
+
 /// Which codecs an encoder can ACTUALLY encode on this machine, VALIDATED by a real
 /// one-frame probe (not just ffmpeg's `-encoders` listing).
 ///
@@ -786,6 +797,10 @@ const VENDOR_INTEL: u32 = 0x8086;
 /// no NVENC silicon at all. The NVENC SDK itself is asked instead (open a session,
 /// enumerate its encode GUIDs — per codec, so a Kepler card is never offered HEVC).
 pub fn validated_codecs(ffmpeg: &str, encoder: HwEncoder, vaapi_device: &str) -> Vec<VCodec> {
+	// No probe and no line in the hardware report.
+	if !exists_on(encoder, std::env::consts::OS) {
+		return Vec::new();
+	}
 	#[cfg(windows)]
 	if encoder == HwEncoder::Nvenc {
 		let _ = vaapi_device;
@@ -2306,6 +2321,18 @@ fn window_number(w: &tauri::WebviewWindow) -> Option<u64> {
 /// Shell one-liners stand in for ffmpeg / gst-launch: no encoder runs here.
 #[cfg(test)]
 mod probe_run_tests {
+	#[test]
+	fn no_family_is_probed_on_an_os_it_cannot_exist_on() {
+		use super::{exists_on, HwEncoder as E};
+		let on = |os| {
+			[E::Nvenc, E::Amf, E::Qsv, E::Vulkan, E::Software, E::Vaapi, E::Rkmpp, E::VideoToolbox, E::MediaFoundation]
+				.map(|e| exists_on(e, os))
+		};
+		assert_eq!(on("windows"), [true, true, true, true, true, false, false, false, true]);
+		assert_eq!(on("linux"), [true, true, true, true, true, true, true, false, false]);
+		assert_eq!(on("macos"), [true, true, true, true, true, false, false, true, false]);
+	}
+
 	use super::probe_run;
 	use std::process::{Command, Stdio};
 	use std::time::{Duration, Instant};
