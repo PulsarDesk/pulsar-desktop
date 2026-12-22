@@ -5059,7 +5059,7 @@ mod cli_bitrate_absorb_tests {
 /// Build the per-session `on_file` handler: reassemble an inbound file transfer
 /// (Begin → buffer, Chunk → append + detect gaps, End → save) and surface the
 /// result to the host UI. While `allowed` says no (the client has no control) nothing is
-/// taken, and transfers already under way are dropped.
+/// taken, transfers already under way are dropped, and the client is told (`control::CutUploads`).
 pub(super) fn make_on_file(
 	app_h: AppHandle,
 	peer: String,
@@ -5102,12 +5102,13 @@ pub(super) fn make_on_file(
 		last_activity: std::time::Instant,
 	}
 	let mut xfers: std::collections::HashMap<u32, Reasm> = std::collections::HashMap::new();
+	let mut cut = super::control::CutUploads::default();
 	move |m: DataMsg| match m {
-		DataMsg::FileBegin { .. } if !allowed() => {
-			xfers.clear();
-			crate::fs_browse::refuse_upload(&app_h, sid);
+		m if cut.drops(&m, allowed(), &mut xfers) => {
+			if cut.tell() {
+				crate::fs_browse::refuse_upload(&app_h, sid);
+			}
 		}
-		_ if !allowed() => xfers.clear(),
 		DataMsg::FileBegin {
 			id,
 			name: n,

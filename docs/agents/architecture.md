@@ -191,7 +191,8 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   (both ways), game launch, reverse direction and leaving apps out of the audio, read per
   message (`state::has_control`). `host/control.rs` takes the parts that act on the host out of
   its stream requests (`adapt`, `mute_host`) and drops clipboard / file data still queued when
-  control goes. A refused file request gets a listing with one notice line (`fs_browse::no_control`);
+  control goes. A refused file request, and an upload cut half way (once, `control::CutUploads`), gets a
+  listing with one notice line (`fs_browse::no_control`);
   the protocol has no refusal for clipboard, launch and reverse direction. A
   follow-up session that skips the password (pre-auth) inherits it, and so does any further session
   of a device while one of its sessions only watches, unless the host user clicks Allow for it
