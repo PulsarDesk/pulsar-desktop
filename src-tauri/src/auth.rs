@@ -427,13 +427,16 @@ pub(crate) async fn check_password(
 ///
 /// When the host user disconnects or revokes the device, all of it goes ([`forget`]).
 pub(crate) mod preauth {
-	use std::collections::{HashMap, HashSet};
+	use std::collections::HashMap;
 	use std::sync::{LazyLock, Mutex};
 	use std::time::{Duration, Instant};
 
-	/// pubkey → the live authorized sessions (`sid`) of that device. By id, not a count: one that
-	/// was forgotten must not take a newer session's place away when it ends.
-	static PREAUTHED: LazyLock<Mutex<HashMap<[u8; 32], HashSet<u64>>>> =
+	/// A client's post-quantum identity (`Session::peer_pq_key`), if it showed one.
+	type Pq = Option<[u8; 32]>;
+
+	/// pubkey → the live authorized sessions (`sid`) of that device, with the identity of each. By
+	/// id, not a count: one that was forgotten must not take a newer session's place away when it ends.
+	static PREAUTHED: LazyLock<Mutex<HashMap<[u8; 32], HashMap<u64, Pq>>>> =
 		LazyLock::new(|| Mutex::new(HashMap::new()));
 
 	/// pubkey → last successful-auth time. A games-FETCH authorizes a short-lived session that
@@ -441,8 +444,8 @@ pub(crate) mod preauth {
 	/// so the launch would re-prompt for the OTP even though the same device just authed. Remember
 	/// the device for a short window so the connect→fetch→launch flow auths only ONCE.
 	/// The flags: that device may only watch, and so may a follow-up session ([`view_only`]); the
-	/// host user blocked it by hand ([`blocked`]).
-	static RECENT: LazyLock<Mutex<HashMap<[u8; 32], (Instant, bool, bool)>>> =
+	/// host user blocked it by hand ([`blocked`]). Last its post-quantum identity.
+	static RECENT: LazyLock<Mutex<HashMap<[u8; 32], (Instant, bool, bool, Pq)>>> =
 		LazyLock::new(|| Mutex::new(HashMap::new()));
 
 	/// How long a successful auth pre-authorizes the SAME device for a follow-up connection.
@@ -451,27 +454,28 @@ pub(crate) mod preauth {
 
 	/// Is a session from this pubkey already authorized — either ≥1 live session (same-host co-op)
 	/// OR a successful auth within [`RECENT_TTL`] (the fetch→launch gap)? Called at auth time to
-	/// decide whether to skip the OTP consume + Allow/Deny popup.
-	pub(crate) fn is_authorized(pubkey: &[u8; 32]) -> bool {
-		if PREAUTHED.lock().unwrap().contains_key(pubkey) {
+	/// decide whether to skip the OTP consume + Allow/Deny popup. Only for the same post-quantum
+	/// identity: the pubkey alone does not ride on what another client was let in for.
+	pub(crate) fn is_authorized(pubkey: &[u8; 32], pq: Option<&[u8; 32]>) -> bool {
+		if PREAUTHED.lock().unwrap().get(pubkey).is_some_and(|live| live.values().any(|p| p.as_ref() == pq)) {
 			return true;
 		}
 		RECENT
 			.lock()
 			.unwrap()
 			.get(pubkey)
-			.is_some_and(|(t, ..)| t.elapsed() < RECENT_TTL)
+			.is_some_and(|(t, .., p)| p.as_ref() == pq && t.elapsed() < RECENT_TTL)
 	}
 
 	/// Was the device last let in (or put back) without control? The pre-authorization of a
 	/// follow-up session must not hand out more than the host user gave.
 	pub(crate) fn view_only(pubkey: &[u8; 32]) -> bool {
-		RECENT.lock().unwrap().get(pubkey).is_some_and(|(_, v, _)| *v)
+		RECENT.lock().unwrap().get(pubkey).is_some_and(|(_, v, ..)| *v)
 	}
 
 	/// Did the host user block the control of this device by hand, since it last logged in?
 	pub(crate) fn blocked(pubkey: &[u8; 32]) -> bool {
-		RECENT.lock().unwrap().get(pubkey).is_some_and(|(.., b)| *b)
+		RECENT.lock().unwrap().get(pubkey).is_some_and(|(_, _, b, _)| *b)
 	}
 
 	/// The host user took control from this device, or gave it.
@@ -484,11 +488,11 @@ pub(crate) mod preauth {
 	/// Record that session `sid` of this device became authorized (list it + stamp
 	/// the recent-auth time so a follow-up connect within [`RECENT_TTL`] skips re-auth).
 	/// Call once per accepted session, AFTER approval.
-	pub(crate) fn add(pubkey: [u8; 32], sid: u64, view_only: bool, blocked: bool) {
+	pub(crate) fn add(pubkey: [u8; 32], pq: Pq, sid: u64, view_only: bool, blocked: bool) {
 		// The flag first: a session connecting meanwhile must not see the device authorized
 		// without also seeing that it may only watch.
-		RECENT.lock().unwrap().insert(pubkey, (Instant::now(), view_only, blocked));
-		PREAUTHED.lock().unwrap().entry(pubkey).or_default().insert(sid);
+		RECENT.lock().unwrap().insert(pubkey, (Instant::now(), view_only, blocked, pq));
+		PREAUTHED.lock().unwrap().entry(pubkey).or_default().insert(sid, pq);
 	}
 
 	/// Drop session `sid` of this device (and the entry with its last one). Called on session
@@ -506,20 +510,21 @@ pub(crate) mod preauth {
 	/// Hosts this client asked to connect BACK (the session menu's "reverse direction"), by their
 	/// static pubkey → when asked. The client started the role swap itself, so that host's
 	/// connect within [`REVERSE_TTL`] is let in without a password or an Allow/Deny popup — once.
-	static REVERSE: LazyLock<Mutex<HashMap<[u8; 32], Instant>>> =
+	static REVERSE: LazyLock<Mutex<HashMap<[u8; 32], (Instant, Pq)>>> =
 		LazyLock::new(|| Mutex::new(HashMap::new()));
 	const REVERSE_TTL: Duration = Duration::from_secs(60);
 
 	/// We asked the host with this key to connect back to us (reverse direction).
-	pub(crate) fn expect_reverse(pubkey: [u8; 32]) {
-		REVERSE.lock().unwrap().insert(pubkey, Instant::now());
+	pub(crate) fn expect_reverse(pubkey: [u8; 32], pq: Pq) {
+		REVERSE.lock().unwrap().insert(pubkey, (Instant::now(), pq));
 	}
 
 	/// Is this incoming device the host we asked to connect back? Consumes the expectation.
-	pub(crate) fn take_reverse(pubkey: &[u8; 32]) -> bool {
+	/// One with another post-quantum identity is not that host.
+	pub(crate) fn take_reverse(pubkey: &[u8; 32], pq: Option<&[u8; 32]>) -> bool {
 		let mut g = REVERSE.lock().unwrap();
-		g.retain(|_, t| t.elapsed() < REVERSE_TTL);
-		g.remove(pubkey).is_some()
+		g.retain(|_, (t, _)| t.elapsed() < REVERSE_TTL);
+		g.get(pubkey).is_some_and(|(_, p)| p.as_ref() == pq) && g.remove(pubkey).is_some()
 	}
 
 	/// Drop the recent-auth grace for this device (it removed its own pairing): a reconnect
@@ -1419,28 +1424,47 @@ mod tests {
 		assert_eq!(popup_plan(MAX_CONCURRENT_POPUPS + 1, false), PopupPlan::Refuse);
 	}
 
+	/// The static key alone does not ride on what another post-quantum identity was let in for.
+	#[test]
+	fn a_grace_is_for_one_identity() {
+		let _g = crate::access::test_lock();
+		use super::preauth;
+		let (key, pq, other) = ([0xE5; 32], [1; 32], [2; 32]);
+		preauth::add(key, Some(pq), 1, false, false);
+		let holds = || [Some(&pq), Some(&other), None].map(|p| preauth::is_authorized(&key, p));
+		assert_eq!(holds(), [true, false, false], "live");
+		preauth::remove(&key, 1);
+		assert_eq!(holds(), [true, false, false], "the 90 s after it");
+		preauth::forget(&key);
+		assert_eq!(holds(), [false; 3]);
+		// The host we asked to connect back: once, and only that one.
+		preauth::expect_reverse(key, Some(pq));
+		assert!(!preauth::take_reverse(&key, Some(&other)) && !preauth::take_reverse(&key, None));
+		assert!(preauth::take_reverse(&key, Some(&pq)) && !preauth::take_reverse(&key, Some(&pq)));
+	}
+
 	/// A follow-up session of a device let in without control starts without control.
 	#[test]
 	fn preauth_remembers_view_only() {
 		let _g = crate::access::test_lock();
 		use super::preauth;
 		let key = [42; 32];
-		preauth::add(key, 1, true, false);
-		assert!(preauth::is_authorized(&key) && preauth::view_only(&key));
+		preauth::add(key, None, 1, true, false);
+		assert!(preauth::is_authorized(&key, None) && preauth::view_only(&key));
 		preauth::remove(&key, 1);
-		assert!(preauth::is_authorized(&key) && preauth::view_only(&key));
+		assert!(preauth::is_authorized(&key, None) && preauth::view_only(&key));
 		preauth::set_view_only(&key, false);
 		assert!(!preauth::view_only(&key));
 		preauth::set_view_only(&key, true);
 		assert!(preauth::view_only(&key) && preauth::blocked(&key));
 		preauth::forget_recent(&key);
-		assert!(!preauth::is_authorized(&key));
+		assert!(!preauth::is_authorized(&key, None));
 		// Revoking also ends what a live session gives its device.
-		preauth::add(key, 2, false, false);
+		preauth::add(key, None, 2, false, false);
 		preauth::forget_recent(&key);
-		assert!(preauth::is_authorized(&key));
+		assert!(preauth::is_authorized(&key, None));
 		preauth::forget(&key);
-		assert!(!preauth::is_authorized(&key));
+		assert!(!preauth::is_authorized(&key, None));
 	}
 
 	/// What today's quick reconnects rely on: a second pane while one is open, and a new session
@@ -1451,12 +1475,12 @@ mod tests {
 		use super::preauth;
 		let key = [43; 32];
 		let began = Instant::now();
-		preauth::add(key, 1, false, false);
-		preauth::add(key, 2, false, false);
+		preauth::add(key, None, 1, false, false);
+		preauth::add(key, None, 2, false, false);
 		preauth::remove(&key, 1);
-		assert!(preauth::is_authorized(&key));
+		assert!(preauth::is_authorized(&key, None));
 		preauth::remove(&key, 2);
-		assert!(preauth::is_authorized(&key), "a session that ended by itself leaves the 90 s");
+		assert!(preauth::is_authorized(&key, None), "a session that ended by itself leaves the 90 s");
 		assert!(!preauth::forgotten_since(&key, began));
 	}
 
@@ -1485,25 +1509,25 @@ mod tests {
 		let (tx2, mut rx2) = tokio::sync::oneshot::channel();
 		let incoming = Mutex::new(HashMap::from([(1, ("1".to_string(), tx1)), (2, ("1".to_string(), tx2))]));
 		let began = Instant::now();
-		preauth::add(key, 1, false, false);
-		preauth::add(key, 2, false, false);
-		preauth::add(other, 3, false, false);
+		preauth::add(key, None, 1, false, false);
+		preauth::add(key, None, 2, false, false);
+		preauth::add(other, None, 3, false, false);
 		crate::twofa::note_proof(device, "S");
 		disconnect(&active, &incoming, 1);
 		assert!(rx1.try_recv().is_ok() && rx2.try_recv().is_err(), "only that pane ends");
-		assert!(!preauth::is_authorized(&key) && !crate::twofa::proved(device, "S"));
-		assert!(preauth::is_authorized(&other), "another device is not touched");
+		assert!(!preauth::is_authorized(&key, None) && !crate::twofa::proved(device, "S"));
+		assert!(preauth::is_authorized(&other, None), "another device is not touched");
 		// A session let in on the old pre-authorization while this happened is caught by the mark.
 		assert!(preauth::forgotten_since(&key, began));
 		assert!(!preauth::forgotten_since(&key, Instant::now() + Duration::from_millis(1)));
 		// It logs in again; the old panes ending do not take that away.
-		preauth::add(key, 4, false, false);
+		preauth::add(key, None, 4, false, false);
 		preauth::remove(&key, 1);
 		preauth::remove(&key, 2);
 		preauth::forget_recent(&key);
-		assert!(preauth::is_authorized(&key));
+		assert!(preauth::is_authorized(&key, None));
 		preauth::remove(&key, 4);
-		assert!(!preauth::is_authorized(&key));
+		assert!(!preauth::is_authorized(&key, None));
 	}
 }
 

@@ -941,8 +941,6 @@ pub(crate) async fn bring_online(
 			// the session is still owned; `None` only if the session state was already torn
 			// down (then pre-auth simply doesn't apply and normal auth runs).
 			let peer_pubkey = session.peer_pubkey().await;
-			// The client's verified post-quantum identity (pairing binds it, see pairing.rs).
-			let peer_pq = session.peer_pq_key().await;
 			let session_handle = tokio::spawn(async move {
 				let mut session = session;
 				// The client's first message is its access request (password may be
@@ -960,6 +958,9 @@ pub(crate) async fn bring_online(
 					Ok(Some(p)) => p,
 					_ => return,
 				};
+				// The client's verified post-quantum identity (pairing binds it, see pairing.rs). Only
+				// now: the session arrives before its upgrade, a client sends its first message after it.
+				let peer_pq = session.peer_pq_key().await;
 				// Gaming mode (pure client): the user put this device into a personality
 				// where it may NOT be a host, so refuse every inbound connection right
 				// here — before any Allow/Deny popup or password race — and tell the UI.
@@ -1030,12 +1031,12 @@ pub(crate) async fn bring_online(
 				let auth_began = std::time::Instant::now();
 				// The host we asked to connect back (reverse direction) — we started it.
 				let reverse_back = require_auth
-					&& peer_pubkey.as_ref().is_some_and(crate::auth::preauth::take_reverse);
+					&& peer_pubkey.as_ref().is_some_and(|k| crate::auth::preauth::take_reverse(k, peer_pq.as_ref()));
 				let preauthorized = require_auth
 					&& (reverse_back
 						|| peer_pubkey
 							.as_ref()
-							.is_some_and(crate::auth::preauth::is_authorized));
+							.is_some_and(|k| crate::auth::preauth::is_authorized(k, peer_pq.as_ref())));
 				if reverse_back {
 					tracing::info!(%peer, "reverse direction: the host we asked to connect back — skipping OTP + popup");
 				} else if preauthorized {
@@ -1196,7 +1197,7 @@ pub(crate) async fn bring_online(
 					let (view_only, blocked) = start();
 					let entered = crate::access::enter(&app_h.state::<AppState>().config, &let_in, || {
 						if let Some(pk) = peer_pubkey.filter(|_| require_auth) {
-							crate::auth::preauth::add(pk, sid, view_only, blocked);
+							crate::auth::preauth::add(pk, peer_pq, sid, view_only, blocked);
 						}
 					});
 					if !entered {
@@ -3027,7 +3028,7 @@ pub(crate) async fn bring_online(
 					on_pair: Box::new(crate::pairing::make_on_pair(
 						app_h.clone(),
 						peer.clone(),
-						peer_pubkey,
+						peer_pubkey.map(|k| (k, peer_pq)),
 						{
 							let app_h = app_h.clone();
 							move || let_in.pairs_as(&app_h.state::<AppState>().config)

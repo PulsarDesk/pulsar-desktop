@@ -1760,8 +1760,8 @@ pub(crate) async fn reverse_play(
 	let tx = data_sender(&state, id)?;
 	// We start the role swap ourselves, so the host's connect back needs no password or
 	// Allow/Deny prompt here (consumed once, 60 s): pre-authorize its key before asking.
-	if let Some(k) = state.plays.lock().unwrap().get(&id).and_then(|p| p.host_pubkey) {
-		crate::auth::preauth::expect_reverse(k);
+	if let Some((k, pq)) = state.plays.lock().unwrap().get(&id).and_then(|p| p.host_pubkey.map(|k| (k, p.host_pq))) {
+		crate::auth::preauth::expect_reverse(k, pq);
 	}
 	tx.send(DataMsg::ReverseRequest(my_id))
 		.await

@@ -270,6 +270,7 @@ pub(crate) async fn start_remote_play(
 	};
 	// The host's E2E-verified key â€” "reverse direction" lets exactly this host back in.
 	let host_pubkey: Option<[u8; 32]> = sess.peer_pubkey().await.map(Into::into);
+	let host_pq = sess.peer_pq_key().await;
 	// Real connection phase: the transport is now actually established (direct P2P or
 	// relay). Tell the Connecting screen so it reflects the truth instead of guessing.
 	let transport = match sess.transport() {
@@ -2441,6 +2442,7 @@ pub(crate) async fn start_remote_play(
 			respawn_lock: Arc::new(tokio::sync::Mutex::new(())),
 			windows_query_tx,
 			host_pubkey,
+			host_pq,
 			host_pen_touch: (host_pen, host_touch),
 			watch_only,
 		},

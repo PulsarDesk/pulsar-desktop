@@ -4,7 +4,9 @@
 //!
 //! A paired client is identified by its STATIC X25519 public key (`Session::peer_pubkey`) —
 //! the same no-MITM-safe identity same-device pre-auth (`auth::preauth`) is keyed on, never
-//! the spoofable relay id. Pairing is authorized once, never silently: a session that proved
+//! the spoofable relay id. Its post-quantum identity (`Session::peer_pq_key`) is bound to the
+//! pairing when it pairs, or at the next connection the pairing lets in; from then on the key counts only
+//! together with it. Pairing is authorized once, never silently: a session that proved
 //! a password / one-time password pairs at once; any other session (let in by the operator's
 //! Allow, pre-authorized, unattended), and any session without control, first gets a
 //! pairing-specific Allow/Deny popup.
@@ -112,14 +114,18 @@ impl TrustStore {
 		})
 	}
 
-	/// Trust `key` (or refresh its name/label if it already is). Returns true when it was new.
-	pub fn add(&mut self, key: &[u8; 32], name: &str, id: &str, now_ms: u64) -> bool {
+	/// Trust `key` with the post-quantum identity its client has now (or refresh both and its
+	/// name/label if it already is). Returns true when it was new. Pairing again is how a device
+	/// whose identity changed gets back in.
+	pub fn add(&mut self, key: &[u8; 32], pq: Option<&[u8; 32]>, name: &str, id: &str, now_ms: u64) -> bool {
 		let k = key_hex(key);
+		let pq = pq.map(key_hex).unwrap_or_default();
 		if let Some(d) = self.devices.iter_mut().find(|d| d.key == k) {
 			if !name.trim().is_empty() {
 				d.name = clip(name);
 			}
 			d.id = clip(id);
+			d.pq = pq;
 			return false;
 		}
 		// Pairing again does not lift the block.
@@ -143,7 +149,7 @@ impl TrustStore {
 			id: clip(id),
 			paired_at: now_ms,
 			last_seen: 0,
-			pq: String::new(),
+			pq,
 			blocked,
 		});
 		true
@@ -354,7 +360,7 @@ pub(crate) fn note_known(app: &AppHandle, key: &[u8; 32]) {
 	let path = known_path(app);
 	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	let mut s = TrustStore::load(&path);
-	s.add(key, "", "", now_ms());
+	s.add(key, None, "", "", now_ms());
 	s.touch(key, now_ms());
 	s.save(&path);
 }
@@ -369,12 +375,13 @@ pub(crate) fn touch(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>) {
 	}
 }
 
-fn add(app: &AppHandle, key: &[u8; 32], name: &str, id: &str) {
-	add_in(&store_path(app), &app.state::<crate::state::AppState>().active, key, name, id, |_| true);
+fn add(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>, name: &str, id: &str) {
+	add_in(&store_path(app), &app.state::<crate::state::AppState>().active, key, pq, name, id, |_| true);
 	note_added(app, id);
 }
 
-/// Trust `key` in the store at `path` when `may` (told whether it is trusted already) says so.
+/// Trust `key`, with the post-quantum identity `pq`, in the store at `path` when `may` (told whether
+/// this very device is trusted already) says so.
 /// When the host user blocked the device by hand before, the block is stored with it and covers
 /// all its sessions from now on. All under the lock [`set_block`] takes: a click on "Block control"
 /// at this moment is either seen here or finds the device paired.
@@ -382,16 +389,17 @@ fn add_in(
 	path: &Path,
 	active: &Mutex<HashMap<u64, crate::state::ConnInfo>>,
 	key: &[u8; 32],
+	pq: Option<&[u8; 32]>,
 	name: &str,
 	id: &str,
 	may: impl FnOnce(bool) -> bool,
 ) -> bool {
 	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	let mut s = TrustStore::load(path);
-	if !may(s.is_trusted(key)) {
+	if !may(s.is_trusted_pq(key, pq, true)) {
 		return false;
 	}
-	s.add(key, name, id, now_ms());
+	s.add(key, pq, name, id, now_ms());
 	if crate::state::blocked_by_hand(active, key) || crate::auth::preauth::blocked(key) {
 		s.set_blocked(key, true);
 		crate::state::set_control(active, key, false);
@@ -402,8 +410,15 @@ fn add_in(
 
 /// Trust `key` when its session may pair without asking. Decided and stored under one lock, so a
 /// revoke happens before it (and is seen) or after it (and removes the key again).
-fn add_unasked(app: &AppHandle, key: &[u8; 32], name: &str, id: &str, via: AuthVia, control: impl Fn() -> bool) -> bool {
-	let added = add_in(&store_path(app), &app.state::<crate::state::AppState>().active, key, name, id, |paired| {
+fn add_unasked(
+	app: &AppHandle,
+	(key, pq): &crate::twofa::DeviceKey,
+	name: &str,
+	id: &str,
+	via: AuthVia,
+	control: impl Fn() -> bool,
+) -> bool {
+	let added = add_in(&store_path(app), &app.state::<crate::state::AppState>().active, key, pq.as_ref(), name, id, |paired| {
 		pair_decision(via, control(), paired) == PairDecision::Accept
 	});
 	if added {
@@ -665,7 +680,7 @@ enum PairState {
 pub(crate) fn make_on_pair(
 	app: AppHandle,
 	peer: String,
-	pubkey: Option<[u8; 32]>,
+	device: Option<crate::twofa::DeviceKey>,
 	via: impl Fn() -> AuthVia + Send + 'static,
 	out: tokio::sync::mpsc::Sender<DataMsg>,
 	pending: Arc<Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::auth::AuthDecision>>>>,
@@ -678,7 +693,7 @@ pub(crate) fn make_on_pair(
 		let reply = |out: &tokio::sync::mpsc::Sender<DataMsg>, paired: bool, reason: &str| {
 			let _ = out.try_send(DataMsg::PairResult { paired, reason: reason.into() });
 		};
-		let Some(key) = pubkey else {
+		let Some((key, pq)) = device else {
 			reply(&out, false, "unsupported");
 			return;
 		};
@@ -704,7 +719,7 @@ pub(crate) fn make_on_pair(
 				} else {
 					name
 				};
-				match add_unasked(&app, &key, &name, &peer, via(), &control) {
+				match add_unasked(&app, &(key, pq), &name, &peer, via(), &control) {
 					true => {
 						*st = PairState::Done(true, String::new());
 						reply(&out, true, "");
@@ -718,7 +733,7 @@ pub(crate) fn make_on_pair(
 							let (paired, reason) =
 								match crate::auth::ask_operator_pair(&app, &pending, &next_req, &peer, &key, &name).await {
 									Some(true) => {
-										add(&app, &key, &name, &peer);
+										add(&app, &key, pq.as_ref(), &name, &peer);
 										(true, "")
 									}
 									Some(false) => (false, "denied"),
@@ -751,7 +766,7 @@ mod tests {
 	#[test]
 	fn a_bound_post_quantum_identity_must_match() {
 		let mut s = TrustStore::default();
-		s.add(&A, "pc", "1", 1);
+		s.add(&A, None, "pc", "1", 1);
 		let pq = [0x5A; 32];
 		let other = [0x77; 32];
 		// Not bound yet: the X25519 key alone passes (an older client), with or without pq.
@@ -767,14 +782,47 @@ mod tests {
 		assert!(!s.is_trusted_pq(&A, Some(&other), true));
 	}
 
+	/// A file from before the field: no prompt, bound at the next connection, and only pairing
+	/// again moves it to another identity.
+	#[test]
+	fn an_old_pairing_is_bound_and_pairing_again_repairs_it() {
+		let _g = crate::access::test_lock();
+		let p = tmp("bind");
+		let (pq, other) = ([0x5A; 32], [0x77; 32]);
+		std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+		std::fs::write(&p, format!(r#"{{"devices":[{{"key":"{}","name":"pc","id":"1"}}]}}"#, key_hex(&A))).unwrap();
+		let passes = |pq: Option<&[u8; 32]>| TrustStore::load(&p).is_trusted_pq(&A, pq, true);
+		assert!(passes(None) && passes(Some(&pq)));
+		let mut s = TrustStore::load(&p);
+		assert!(s.touch_pq(&A, 2, Some(&pq)));
+		s.save(&p);
+		assert!(passes(Some(&pq)) && !passes(Some(&other)) && !passes(None));
+		let active = Mutex::new(HashMap::new());
+		// A session of the other identity is not "paired already": it cannot rebind by itself.
+		let mut told = None;
+		assert!(!add_in(&p, &active, &A, Some(&other), "pc", "1", |paired| {
+			told = Some(paired);
+			paired
+		}));
+		assert_eq!(told, Some(false));
+		assert!(passes(Some(&pq)) && !passes(Some(&other)));
+		// Accepted again (a password, or the host user): the identity it has now counts.
+		assert!(add_in(&p, &active, &A, Some(&other), "pc", "1", |_| true));
+		assert!(passes(Some(&other)) && !passes(Some(&pq)));
+		assert_eq!(TrustStore::load(&p).devices.len(), 1);
+		// A new pairing is bound at once.
+		assert!(add_in(&p, &active, &B, Some(&pq), "tv", "2", |_| true));
+		assert!(!TrustStore::load(&p).is_trusted_pq(&B, Some(&other), true));
+	}
+
 	#[test]
 	fn store_add_persist_revoke() {
 		let p = tmp("persist");
 		let mut s = TrustStore::load(&p);
 		assert!(s.devices.is_empty(), "missing file = nobody trusted");
 		assert!(!s.is_trusted(&A));
-		assert!(s.add(&A, "Laptop", "482 913 056", 10));
-		assert!(!s.add(&A, "Laptop 2", "482 913 056", 20), "re-pair refreshes, not duplicates");
+		assert!(s.add(&A, None, "Laptop", "482 913 056", 10));
+		assert!(!s.add(&A, None, "Laptop 2", "482 913 056", 20), "re-pair refreshes, not duplicates");
 		assert_eq!(s.devices.len(), 1);
 		assert_eq!(s.devices[0].name, "Laptop 2");
 		assert_eq!(s.devices[0].paired_at, 10);
@@ -821,7 +869,7 @@ mod tests {
 			cursor_label: true,
 		};
 		let active = Mutex::new(HashMap::from([(1, conn(guest)), (2, conn(guest)), (3, conn(other))]));
-		crate::auth::preauth::add(guest, 1, false, false);
+		crate::auth::preauth::add(guest, None, 1, false, false);
 		let control = || [1, 2, 3].map(|sid| crate::state::has_control(&active, sid));
 		assert_eq!(set_block_in(&p, &active, &guest, true), None, "nothing to store");
 		assert_eq!(control(), [false, false, true]);
@@ -832,7 +880,7 @@ mod tests {
 		assert!(!crate::auth::preauth::view_only(&guest) && !crate::auth::preauth::blocked(&guest));
 		assert!(!TrustStore::load(&p).is_listed(&guest));
 		// Paired: the same, and stored.
-		add_in(&p, &active, &guest, "a", "1", |_| true);
+		add_in(&p, &active, &guest, None, "a", "1", |_| true);
 		assert_eq!(set_block_in(&p, &active, &guest, true), Some(true));
 		assert_eq!(control(), [false, false, true]);
 		assert!(TrustStore::load(&p).is_blocked(&guest));
@@ -847,21 +895,21 @@ mod tests {
 		let p = tmp("block");
 		let mut s = TrustStore::default();
 		assert!(!s.set_blocked(&A, true), "not paired: nothing to keep");
-		s.add(&A, "Laptop", "1", 1);
-		s.add(&B, "Other", "1", 1);
+		s.add(&A, None, "Laptop", "1", 1);
+		s.add(&B, None, "Other", "1", 1);
 		assert!(s.set_blocked(&A, true) && !s.set_blocked(&A, true));
 		s.save(&p);
 		// A restart, a reconnect and pairing again keep it; the same id with another key is free.
 		let mut s = TrustStore::load(&p);
 		assert!(s.is_blocked(&A) && s.is_trusted(&A) && !s.is_blocked(&B));
 		s.touch_pq(&A, 5, Some(&[7; 32]));
-		s.add(&A, "Laptop 2", "2", 6);
+		s.add(&A, None, "Laptop 2", "2", 6);
 		assert!(s.is_blocked(&A));
 		assert!(s.set_blocked(&A, false) && !s.is_blocked(&A) && s.is_trusted(&A));
 		s.set_blocked(&A, true);
 		assert!(s.remove_hex(&key_hex(&A)));
 		assert!(!s.is_listed(&A), "removing the pairing removes the block");
-		s.add(&A, "Laptop", "1", 7);
+		s.add(&A, None, "Laptop", "1", 7);
 		assert!(!s.is_blocked(&A));
 	}
 
@@ -892,22 +940,22 @@ mod tests {
 			let s = TrustStore::load(&p);
 			(s.is_trusted(&key(k)), s.is_blocked(&key(k)))
 		};
-		assert!(!add_in(&p, &active, &key(0xD1), "a", "1", |_| false));
+		assert!(!add_in(&p, &active, &key(0xD1), None, "a", "1", |_| false));
 		assert_eq!(stored(0xD1), (false, false), "refused: nothing is stored");
-		assert!(add_in(&p, &active, &key(0xD1), "a", "1", |_| true));
+		assert!(add_in(&p, &active, &key(0xD1), None, "a", "1", |_| true));
 		assert_eq!(stored(0xD1), (true, true));
 		assert!(!crate::state::has_control(&active, 2), "the block covers the whole device");
-		assert!(add_in(&p, &active, &key(0xD2), "b", "2", |_| true));
+		assert!(add_in(&p, &active, &key(0xD2), None, "b", "2", |_| true));
 		assert_eq!(stored(0xD2), (true, false), "started without control: no block");
 		// The blocked session is gone, the device came back on its pre-authorization.
-		preauth::add(key(0xD3), 9, false, false);
+		preauth::add(key(0xD3), None, 9, false, false);
 		preauth::set_view_only(&key(0xD3), true);
-		assert!(add_in(&p, &active, &key(0xD3), "c", "3", |_| true));
+		assert!(add_in(&p, &active, &key(0xD3), None, "c", "3", |_| true));
 		assert_eq!(stored(0xD3), (true, true));
 		// Allowed again before it paired.
-		preauth::add(key(0xD4), 10, true, true);
+		preauth::add(key(0xD4), None, 10, true, true);
 		preauth::set_view_only(&key(0xD4), false);
-		assert!(add_in(&p, &active, &key(0xD4), "d", "4", |_| true));
+		assert!(add_in(&p, &active, &key(0xD4), None, "d", "4", |_| true));
 		assert_eq!(stored(0xD4), (true, false));
 	}
 
@@ -915,27 +963,27 @@ mod tests {
 	fn a_client_cannot_shed_its_block() {
 		let p = tmp("leave");
 		let mut s = TrustStore::default();
-		s.add(&A, "Laptop", "1", 1);
-		s.add(&B, "Other", "2", 1);
+		s.add(&A, None, "Laptop", "1", 1);
+		s.add(&B, None, "Other", "2", 1);
 		s.set_blocked(&A, true);
 		assert!(s.leave(&A) && s.leave(&B) && !s.leave(&B));
 		assert!(!s.is_listed(&B), "not blocked: forgotten");
 		s.save(&p);
 		let mut s = TrustStore::load(&p);
 		assert!(!s.is_trusted(&A) && s.is_blocked(&A), "no longer trusted, still blocked");
-		s.add(&A, "Laptop", "1", 2);
+		s.add(&A, None, "Laptop", "1", 2);
 		assert!(s.is_trusted(&A) && s.is_blocked(&A) && s.left_blocked.is_empty());
 		s.leave(&A);
 		assert!(s.set_blocked(&A, false) && !s.is_listed(&A));
-		s.add(&A, "Laptop", "1", 3);
+		s.add(&A, None, "Laptop", "1", 3);
 		s.set_blocked(&A, true);
 		s.leave(&A);
 		assert!(s.remove_hex(&key_hex(&A)) && !s.is_listed(&A));
 		// Many new pairings do not push a blocked device out.
-		s.add(&A, "Laptop", "1", 1);
+		s.add(&A, None, "Laptop", "1", 1);
 		s.set_blocked(&A, true);
 		for i in 0..MAX_DEVICES as u8 + 3 {
-			s.add(&[i.wrapping_add(2); 32], "d", "id", 100 + i as u64);
+			s.add(&[i.wrapping_add(2); 32], None, "d", "id", 100 + i as u64);
 		}
 		assert!(s.is_blocked(&A) && s.devices.len() == MAX_DEVICES);
 	}
@@ -963,11 +1011,11 @@ mod tests {
 	#[test]
 	fn store_caps_and_sanitizes_names() {
 		let mut s = TrustStore::default();
-		s.add(&A, &format!("  x\u{7}{}", "n".repeat(200)), "id", 1);
+		s.add(&A, None, &format!("  x\u{7}{}", "n".repeat(200)), "id", 1);
 		assert_eq!(s.devices[0].name.chars().count(), NAME_MAX);
 		assert!(!s.devices[0].name.contains('\u{7}'));
 		for i in 0..MAX_DEVICES as u8 + 3 {
-			s.add(&[i.wrapping_add(2); 32], "d", "id", 100 + i as u64);
+			s.add(&[i.wrapping_add(2); 32], None, "d", "id", 100 + i as u64);
 		}
 		assert_eq!(s.devices.len(), MAX_DEVICES);
 	}
@@ -986,7 +1034,7 @@ mod tests {
 
 		// Revoked: the store no longer trusts the key → the gate falls back to Challenge.
 		let mut s = TrustStore::default();
-		s.add(&A, "x", "y", 1);
+		s.add(&A, None, "x", "y", 1);
 		assert_eq!(gate(true, false, s.is_trusted(&A), false), Gate::Paired);
 		s.remove_hex(&key_hex(&A));
 		assert_eq!(gate(true, false, s.is_trusted(&A), false), Gate::Challenge);

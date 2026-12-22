@@ -169,19 +169,19 @@ mod tests {
 		let _g = test_lock();
 		for (what, apply) in owner_changes() {
 			let c = config();
-			preauth::add(KEY, 1, false, false);
+			preauth::add(KEY, None, 1, false, false);
 			twofa::note_proof(DEVICE, "S");
 			// Saved with only other settings changed: nothing happens.
 			change(&c, |c| c.device_name = "other".into());
-			assert!(preauth::is_authorized(&KEY) && twofa::proved(DEVICE, "S"), "{what}");
+			assert!(preauth::is_authorized(&KEY, None) && twofa::proved(DEVICE, "S"), "{what}");
 			apply(&c);
-			assert!(!preauth::is_authorized(&KEY) && !twofa::proved(DEVICE, "S"), "{what}");
+			assert!(!preauth::is_authorized(&KEY, None) && !twofa::proved(DEVICE, "S"), "{what}");
 			preauth::remove(&KEY, 1);
-			assert!(!preauth::is_authorized(&KEY), "{what}: the end of the session starts no new grace");
+			assert!(!preauth::is_authorized(&KEY, None), "{what}: the end of the session starts no new grace");
 			// It logs in under the new settings: a grace again.
-			preauth::add(KEY, 2, false, false);
+			preauth::add(KEY, None, 2, false, false);
 			preauth::remove(&KEY, 2);
-			assert!(preauth::is_authorized(&KEY), "{what}");
+			assert!(preauth::is_authorized(&KEY, None), "{what}");
 			preauth::forget(&KEY);
 		}
 	}

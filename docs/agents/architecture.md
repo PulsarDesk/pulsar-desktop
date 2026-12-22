@@ -159,7 +159,10 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   trusts the client's static X25519 key (`Session::peer_pubkey`, same identity as
   same-device pre-auth) in `<app_config_dir>/paired_devices.json`. A paired key skips the
   password and the Allow/Deny popup and is checked before the per-peer lockout; **2FA still
-  applies**. Pairing is never silent: a session that proved a password/OTP pairs at once,
+  applies**. The client's post-quantum identity (`Session::peer_pq_key`, known only after its first
+  message) is stored too: when it pairs, or for an older entry at the next connection the pairing
+  lets in. From then on the key counts only with that identity, also for the pre-auth grace; any
+  other one is asked like a stranger, and pairing again stores the identity it has then. Pairing is never silent: a session that proved a password/OTP pairs at once,
   any other (operator Allow, pre-auth, unattended, or without control) gets a pairing popup (`Approve.svelte`,
   `pw = "pair"`). Settings → Güvenlik lists and revokes paired keys; revoking also ends the
   device's live sessions and its pre-auth (`pairing::revoke`; a session still connecting is
