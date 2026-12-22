@@ -90,8 +90,8 @@ pub struct AVFrame {
 	pub color_primaries: AVColorPrimaries,
 	/// The decoder generation (`video.rs` `ZC_FAILED_GEN`), as with libav.
 	pub opaque: *mut c_void,
-	/// Never set here (no CUDA frames in the GStreamer build); read by the CUDA interop.
-	pub hw_frames_ctx: *mut AVBufferRef,
+	/// Where an `AV_PIX_FMT_CUDA` frame lives (`data` = device pointers); read by the CUDA interop.
+	pub cuda: Option<CudaPicture>,
 	pub keep: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -108,7 +108,7 @@ impl Default for AVFrame {
 			color_trc: AVColorTransferCharacteristic::AVCOL_TRC_UNSPECIFIED,
 			color_primaries: AVColorPrimaries::AVCOL_PRI_UNSPECIFIED,
 			opaque: ptr::null_mut(),
-			hw_frames_ctx: ptr::null_mut(),
+			cuda: None,
 			keep: None,
 		}
 	}
@@ -144,20 +144,15 @@ pub struct AVDRMFrameDescriptor {
 	pub layers: [AVDRMLayerDescriptor; 4],
 }
 
-// The CUDA interop's frame-context walk (`video.rs` `cuda_frame_ctx`) compiles against these;
-// `hw_frames_ctx` is always null in this build, so they are never reached.
-pub struct AVBufferRef {
-	pub data: *mut u8,
-}
-
-pub struct AVHWDeviceContext {
-	pub hwctx: *mut c_void,
-}
-
-pub struct AVHWFramesContext {
-	pub device_ctx: *mut AVHWDeviceContext,
-	pub device_ref: *mut AVBufferRef,
+/// The CUDA side of an `AV_PIX_FMT_CUDA` frame (libav: `hw_frames_ctx` and its device).
+#[derive(Clone)]
+pub struct CudaPicture {
+	/// The `CUcontext` the device pointers belong to.
+	pub ctx: *mut c_void,
+	/// Layout of the device memory: NV12 or P010LE.
 	pub sw_format: AVPixelFormat,
+	/// Keeps `ctx` alive.
+	pub owner: Arc<dyn Any + Send + Sync>,
 }
 
 /// A new frame on the heap (what every `*mut AVFrame` here points to).
@@ -197,20 +192,9 @@ pub unsafe fn av_frame_clone(f: *const AVFrame) -> *mut AVFrame {
 		color_trc: s.color_trc,
 		color_primaries: s.color_primaries,
 		opaque: s.opaque,
-		hw_frames_ctx: ptr::null_mut(),
+		cuda: s.cuda.clone(),
 		keep: s.keep.clone(),
 	})
-}
-
-/// No buffer references exist in this build (see [`AVBufferRef`]).
-pub unsafe fn av_buffer_ref(_b: *mut AVBufferRef) -> *mut AVBufferRef {
-	ptr::null_mut()
-}
-
-pub unsafe fn av_buffer_unref(b: *mut *mut AVBufferRef) {
-	if !b.is_null() {
-		*b = ptr::null_mut();
-	}
 }
 
 #[cfg(test)]

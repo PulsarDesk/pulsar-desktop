@@ -12,20 +12,24 @@
 //!    same as libav's VA-API map). Covers AMD / Intel, nouveau, NVIDIA with nvidia-vaapi-driver.
 //! 2. `vaapi{codec}dec` (gstreamer-vaapi, the GStreamer 1.20 era plugin), zero-copy when the
 //!    display GPU is not NVIDIA (it opens the display's VA device).
-//! 3. NVDEC (`nv{codec}dec`, nvcodec): system-memory NV12 (GStreamer offers no CUDA↔GL
-//!    interop to an outside GL context; libav's CUDA path stays in the `libav` build).
-//! 4. VA on any other node, V4L2 (stateless / stateful, SoC boards with a mainline kernel):
-//!    system-memory output.
+//! 3. NVDEC (`nv{codec}dec`, nvcodec): CUDA memory, which the presenter copies into GL textures on
+//!    the GPU (`gst_cuda.rs`, `video.rs` `cuda_copy`), when the display GPU is NVIDIA; it is then
+//!    the first candidate. System-memory output elsewhere.
+//! 4. VA on any other node (system-memory output), V4L2 (stateless / stateful: Raspberry Pi,
+//!    Snapdragon, Rockchip with a mainline kernel), whose dmabufs a SoC GPU imports with no copy.
 //! 5. Software: gst-libav (`avdec_*`, the system's libavcodec behind GStreamer's stable ABI),
 //!    openh264 / libde265, dav1d (`dav1ddec`) and libaom for AV1 (gst-libav has no AV1).
 //!
 //! `PULSAR_HW_DECODE=0` keeps only the software ones (and never asks EGL for the display GPU).
 //!
-//! The decoder's output is either `video/x-raw(memory:DMABuf)` (NV12 / P010, zero-copy
-//! candidates only) or system-memory NV12 / I420 / Y42B / Y444 / P010 / 10-bit I420, turned
-//! into the presenter's frame shapes by [`frame_from_sample`] (`avshim.rs`).
+//! The decoder's output is `video/x-raw(memory:DMABuf)` or `(memory:CUDAMemory)` (zero-copy
+//! candidates only, see [`zero_copy_caps`]) or system-memory NV12 / I420 / Y42B / Y444 / P010 /
+//! 10-bit I420, turned into the presenter's frame shapes by [`frame_from_sample`] (`avshim.rs`).
 
 #![allow(dead_code)]
+
+#[path = "gst_cuda.rs"]
+mod cuda;
 
 use crate::avshim as ff;
 use crate::stream::Codec;
@@ -53,6 +57,14 @@ const DRM_FORMAT_GR88: u32 = 0x3838_5247;
 const DRM_FORMAT_R16: u32 = 0x2036_3152;
 const DRM_FORMAT_GR1616: u32 = 0x3233_5247;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+// Whole pictures, for the formats that only the GL driver's own YUV sampler reads.
+const DRM_FORMAT_NV12: u32 = 0x3231_564e;
+const DRM_FORMAT_NV15: u32 = 0x3531_564e;
+const DRM_FORMAT_YUV420: u32 = 0x3231_5559;
+/// `DRM_FORMAT_MOD_BROADCOM_SAND128`: the 128-byte columns of the Raspberry Pi HEVC decoder. The
+/// bits above the low 8 may carry the column height (drm_fourcc.h).
+const DRM_FORMAT_MOD_BROADCOM_SAND128: u64 = 0x0700_0000_0000_0004;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
@@ -82,8 +94,8 @@ pub struct Selected {
 	pub tier: Tier,
 	/// The DRM render node a VA decoder runs on (`None`: not VA, or unknown).
 	pub node: Option<String>,
-	/// The decoder may hand dmabufs to the presenter (it sits on the display GPU). Only an
-	/// attempt: the presenter reports a failed import (`ZC_FAILED_GEN`) and the decode thread
+	/// The decoder may hand dmabufs or CUDA memory to the presenter (it sits on the display GPU).
+	/// Only an attempt: the presenter reports a failed import (`ZC_FAILED_GEN`) and the decode thread
 	/// rebuilds the pipeline with system-memory output.
 	pub zero_copy: bool,
 }
@@ -170,6 +182,27 @@ const SYSMEM_CAPS: &str = "video/x-raw,format=(string){NV12,I420,Y42B,Y444,P010_
 /// GStreamer ≥ 1.24 spelling (format in `drm-format`, with its modifier).
 const DMABUF_CAPS: &str = "video/x-raw(memory:DMABuf),format=(string)DMA_DRM; \
 	video/x-raw(memory:DMABuf),format=(string){NV12,P010_10LE}";
+/// The same for V4L2 decoders (stateless ones from GStreamer 1.24, stateful ones from 1.26): only
+/// the layouts [`drm_layout`] knows, because these decoders pick from everything the driver has,
+/// tiled formats included. Plain linear 4:2:0 in three planes is left to the system-memory caps,
+/// where the dmabuf behind the buffer is imported too ([`frame_from_sample`]). Snapdragon (venus,
+/// iris) gives linear NV12 / P010 here: GStreamer has no name for its compressed formats.
+const V4L2_DMABUF_CAPS: &str = "video/x-raw(memory:DMABuf),format=(string)DMA_DRM,\
+	drm-format=(string){\"NV12\",\"P010\",\"NV15\",\"NV12:0x0700000000000004\"}";
+/// NVDEC's GPU memory (`gst_cuda.rs`). The element takes CUDA memory whenever the caps name it, so
+/// they must hold every format it can give here.
+const CUDA_CAPS: &str = "video/x-raw(memory:CUDAMemory),format=(string){NV12,P010_10LE}";
+
+/// Zero-copy output caps for a decoder.
+fn zero_copy_caps(name: &str) -> &'static str {
+	if name.starts_with("nv") {
+		CUDA_CAPS
+	} else if name.starts_with("v4l2") {
+		V4L2_DMABUF_CAPS
+	} else {
+		DMABUF_CAPS
+	}
+}
 
 fn has(name: &str) -> bool {
 	gst::ElementFactory::find(name).is_some()
@@ -212,6 +245,33 @@ fn va_factories(codec: Codec) -> Vec<String> {
 	out
 }
 
+/// Every V4L2 decoder of the registry: stateless (`v4l2sl{codec}dec`), stateful
+/// (`v4l2{codec}dec`), then those of further devices (`v4l2slvideo3h264dec`, `v4l2video12h264dec`:
+/// an RK3588 has more than one H.264 decoder, and the plain name is only the first one found).
+fn v4l2_factories(codec: Codec) -> Vec<String> {
+	let names = gst::ElementFactory::factories_with_type(gst::ElementFactoryType::DECODER, gst::Rank::NONE)
+		.into_iter()
+		.map(|f| f.name().to_string())
+		.collect();
+	v4l2_order(names, token(codec))
+}
+
+fn v4l2_order(names: Vec<String>, t: &str) -> Vec<String> {
+	let suffix = format!("{t}dec");
+	let mut out: Vec<String> = names.into_iter().filter(|n| n.starts_with("v4l2") && n.ends_with(&suffix)).collect();
+	out.sort_by_key(|n| {
+		let rank = if *n == format!("v4l2sl{t}dec") {
+			0
+		} else if *n == format!("v4l2{t}dec") {
+			1
+		} else {
+			2
+		};
+		(rank, n.clone())
+	});
+	out
+}
+
 /// The candidates for `codec`, best first (see the module doc).
 fn candidates(codec: Codec) -> Vec<Selected> {
 	if std::env::var("PULSAR_HW_DECODE").is_ok_and(|v| v == "0") {
@@ -231,6 +291,17 @@ fn candidates(codec: Codec) -> Vec<Selected> {
 		let node = va_node(&n);
 		(n, node)
 	}).collect();
+	// 0. NVDEC on an NVIDIA display: the GPU's own decoder, shown through the CUDA-GL interop.
+	let nvdec = |out: &mut Vec<Selected>, zero_copy: bool| {
+		for n in [format!("nv{t}dec"), format!("nv{t}sldec")] {
+			if has(&n) && !out.iter().any(|s| s.name == n) {
+				out.push(hw(n, None, zero_copy));
+			}
+		}
+	};
+	if disp.is_nvidia() {
+		nvdec(&mut out, true);
+	}
 	// 1. VA on the display GPU.
 	if let Some(dn) = &disp.render_node {
 		for (n, node) in va.iter().filter(|(_, node)| node.as_deref() == Some(dn.as_str())) {
@@ -242,22 +313,18 @@ fn candidates(codec: Codec) -> Vec<Selected> {
 	if has(&vaapi) {
 		out.push(hw(vaapi, None, disp.render_node.is_some() && !disp.is_nvidia()));
 	}
-	// 3. NVDEC.
-	for n in [format!("nv{t}dec"), format!("nv{t}sldec")] {
-		if has(&n) {
-			out.push(hw(n, None, false));
-		}
-	}
+	// 3. NVDEC on another GPU than the display's.
+	nvdec(&mut out, false);
 	// 4. VA elsewhere, V4L2.
 	for (n, node) in &va {
 		if !out.iter().any(|s| &s.name == n) {
 			out.push(hw(n.clone(), node.clone(), false));
 		}
 	}
-	for n in [format!("v4l2sl{t}dec"), format!("v4l2{t}dec")] {
-		if has(&n) {
-			out.push(hw(n, None, false));
-		}
+	// A SoC's GPU is not a PCI device and samples the decoder's dmabufs; a PCI card has no V4L2
+	// decoder of its own, so its memory would be foreign.
+	for n in v4l2_factories(codec) {
+		out.push(hw(n, None, disp.vendor.is_none()));
 	}
 	// 5. Software.
 	out.extend(software_candidates(codec));
@@ -358,6 +425,19 @@ impl Pipe {
 	pub fn busy(&self) -> bool {
 		self.src.current_level_bytes() > 0
 	}
+
+	/// Stop the pipeline, waiting at most `limit`: `set_state(Null)` joins the streaming thread,
+	/// which a hung driver never leaves. False = it hangs; the caller must not drop the pipe on a
+	/// thread it needs.
+	pub fn stop_within(&self, limit: Duration) -> bool {
+		let (tx, rx) = std::sync::mpsc::channel();
+		let p = self.pipeline.clone();
+		let started = std::thread::Builder::new().name("pulsar-dec-stop".into()).spawn(move || {
+			let _ = p.set_state(gst::State::Null);
+			let _ = tx.send(());
+		});
+		started.is_ok() && rx.recv_timeout(limit).is_ok()
+	}
 }
 
 /// Buffers the presenter side can hold at once (its queue, the frame on screen, the one being
@@ -397,7 +477,8 @@ fn forward_key_unit_requests(src: &gst_app::AppSrc) {
 	});
 }
 
-/// Build and start a pipeline for `sel`. `dmabuf` = offer zero-copy output caps first;
+/// Build and start a pipeline for `sel`. `dmabuf` = offer zero-copy output caps first (dmabuf, or
+/// CUDA memory for NVDEC);
 /// `threads` = a software decoder's thread cap (`None` = its default).
 pub fn build(codec: Codec, sel: &Selected, dmabuf: bool, threads: Option<u32>) -> Result<Pipe, String> {
 	if !init() {
@@ -413,7 +494,7 @@ pub fn build(codec: Codec, sel: &Selected, dmabuf: bool, threads: Option<u32>) -
 	let dec = gst::ElementFactory::make(&sel.name).build().map_err(|e| format!("{}: {e}", sel.name))?;
 	tune_decoder(&dec, sel, threads);
 	let caps: gst::Caps = if dmabuf {
-		format!("{DMABUF_CAPS}; {SYSMEM_CAPS}").parse().map_err(|e| format!("caps: {e}"))?
+		format!("{}; {SYSMEM_CAPS}", zero_copy_caps(&sel.name)).parse().map_err(|e| format!("caps: {e}"))?
 	} else {
 		SYSMEM_CAPS.parse().map_err(|e| format!("caps: {e}"))?
 	};
@@ -581,17 +662,119 @@ fn parse_drm_format(s: &str) -> (String, u64) {
 	}
 }
 
+/// How the presenter imports a dmabuf picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrmLayout {
+	/// One EGLImage per plane, converted by our shader.
+	Planes([u32; 2]),
+	/// One EGLImage of this fourcc and plane count, converted by the driver's YUV sampler
+	/// (`samplerExternalOES`).
+	Whole(u32, usize),
+}
+
+/// The import of a DRM format + modifier. The Pi's column format and packed 10-bit NV15 exist only
+/// as whole pictures: Mesa's v3d takes SAND128 as an external texture only (`v3d_screen.c`), and a
+/// 10-bit sample packed over byte borders has no per-plane format.
+fn drm_layout(format: &str, modifier: u64) -> Option<DrmLayout> {
+	let sand128 = modifier >> 56 == 0x07 && modifier & 0xff == DRM_FORMAT_MOD_BROADCOM_SAND128 & 0xff;
+	match format {
+		"NV12" if sand128 => Some(DrmLayout::Whole(DRM_FORMAT_NV12, 2)),
+		"NV12" => Some(DrmLayout::Planes([DRM_FORMAT_R8, DRM_FORMAT_GR88])),
+		"P010" | "P010_10LE" => Some(DrmLayout::Planes([DRM_FORMAT_R16, DRM_FORMAT_GR1616])),
+		"NV15" => Some(DrmLayout::Whole(DRM_FORMAT_NV15, 2)),
+		"YU12" | "I420" => Some(DrmLayout::Whole(DRM_FORMAT_YUV420, 3)),
+		_ => None,
+	}
+}
+
+fn is_dmabuf(m: &gst::MemoryRef) -> bool {
+	m.downcast_memory_ref::<gstreamer_allocators::DmaBufMemory>().is_some()
+}
+
+/// The DRM descriptor of a dmabuf picture whose planes the buffer's video meta describes.
+fn drm_descriptor(buffer: &gst::BufferRef, layout: DrmLayout, modifier: u64) -> Result<Box<ff::AVDRMFrameDescriptor>, String> {
+	let planes = match layout {
+		DrmLayout::Planes(_) => 2,
+		DrmLayout::Whole(_, n) => n,
+	};
+	let meta = buffer.meta::<gst_video::VideoMeta>().ok_or("dmabuf without video meta")?;
+	if (meta.n_planes() as usize) < planes {
+		return Err(format!("dmabuf with fewer than {planes} planes"));
+	}
+	let mut d = Box::new(ff::AVDRMFrameDescriptor::default());
+	for p in 0..planes {
+		let off = meta.offset()[p];
+		// The memory holding this plane, and the plane's offset inside its dmabuf.
+		let mut base = 0usize;
+		let mut found = None;
+		for i in 0..buffer.n_memory() {
+			let m = buffer.peek_memory(i);
+			if off < base + m.size() {
+				found = Some((m, m.offset() + (off - base)));
+				break;
+			}
+			base += m.size();
+		}
+		let (m, in_mem) = found.ok_or("plane offset past the buffer")?;
+		let fd = m.downcast_memory_ref::<gstreamer_allocators::DmaBufMemory>().ok_or("not a dmabuf memory")?.fd();
+		let oi = match (0..d.nb_objects as usize).find(|&i| d.objects[i].fd == fd) {
+			Some(i) => i,
+			None => {
+				let i = d.nb_objects as usize;
+				if i >= d.objects.len() {
+					return Err("too many dmabuf objects".into());
+				}
+				d.objects[i] = ff::AVDRMObjectDescriptor { fd, size: m.maxsize(), format_modifier: modifier };
+				d.nb_objects += 1;
+				i
+			}
+		};
+		let plane = ff::AVDRMPlaneDescriptor {
+			object_index: oi as c_int,
+			offset: in_mem as isize,
+			pitch: meta.stride()[p] as isize,
+		};
+		match layout {
+			DrmLayout::Planes(formats) => {
+				d.layers[p].format = formats[p];
+				d.layers[p].nb_planes = 1;
+				d.layers[p].planes[0] = plane;
+				d.nb_layers = p as c_int + 1;
+			}
+			DrmLayout::Whole(format, n) => {
+				d.layers[0].format = format;
+				d.layers[0].nb_planes = n as c_int;
+				d.layers[0].planes[p] = plane;
+				d.nb_layers = 1;
+			}
+		}
+	}
+	Ok(d)
+}
+
+fn set_dmabuf(f: &mut ff::AVFrame, size: (i32, i32), buffer: gst::Buffer, d: Box<ff::AVDRMFrameDescriptor>) {
+	(f.width, f.height) = size;
+	f.format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as c_int;
+	f.data[0] = (&*d as *const ff::AVDRMFrameDescriptor) as *mut u8;
+	f.keep = Some(Arc::new(Hold((buffer, d))));
+}
+
 /// A decoded sample as a presenter frame (`avshim::AVFrame`): a dmabuf sample becomes a
-/// two-layer DRM_PRIME descriptor (R8 + GR88, or R16 + GR1616 for P010), a system-memory
-/// one points at its mapped planes. `colour` = [`colour_of_sample`].
+/// DRM_PRIME descriptor ([`drm_layout`]), a CUDA one its device pointers, a system-memory one
+/// points at its mapped planes. `colour` = [`colour_of_sample`].
+///
+/// `import` = zero-copy is wanted: a V4L2 decoder of an older GStreamer (stateless before 1.24,
+/// stateful before 1.26) offers system-memory caps only, but its buffers ARE exported dmabufs in a
+/// linear layout, so they are imported instead of being read by the CPU.
 pub fn frame_from_sample(
 	sample: &gst::Sample,
 	colour: (ff::AVColorSpace, ff::AVColorRange, ff::AVColorTransferCharacteristic, ff::AVColorPrimaries),
+	import: bool,
 ) -> Result<ff::AVFrame, String> {
 	let caps = sample.caps().ok_or("sample without caps")?;
 	let buffer = sample.buffer_owned().ok_or("sample without buffer")?;
 	let s = caps.structure(0).ok_or("empty caps")?;
-	let dmabuf = caps.features(0).is_some_and(|f| f.contains("memory:DMABuf"));
+	let feature = |name: &str| caps.features(0).is_some_and(|f| f.contains(name));
 	let mut f = ff::AVFrame {
 		colorspace: colour.0,
 		color_range: colour.1,
@@ -599,72 +782,44 @@ pub fn frame_from_sample(
 		color_primaries: colour.3,
 		..Default::default()
 	};
-	if dmabuf {
+	if feature("memory:DMABuf") {
 		let w: i32 = s.get("width").map_err(|e| e.to_string())?;
 		let h: i32 = s.get("height").map_err(|e| e.to_string())?;
 		let fmt: String = s.get("format").map_err(|e| e.to_string())?;
-		let (fourcc, modifier) = if fmt == "DMA_DRM" {
+		let (format, modifier) = if fmt == "DMA_DRM" {
 			parse_drm_format(&s.get::<String>("drm-format").map_err(|e| e.to_string())?)
 		} else {
 			(fmt, DRM_FORMAT_MOD_INVALID)
 		};
-		let layers = match fourcc.as_str() {
-			"NV12" => [DRM_FORMAT_R8, DRM_FORMAT_GR88],
-			"P010" | "P010_10LE" => [DRM_FORMAT_R16, DRM_FORMAT_GR1616],
-			other => return Err(format!("dmabuf format {other} has no import path")),
-		};
-		let meta = buffer.meta::<gst_video::VideoMeta>().ok_or("dmabuf without video meta")?;
-		if meta.n_planes() < 2 {
-			return Err("dmabuf with fewer than 2 planes".into());
-		}
-		let mut d = Box::new(ff::AVDRMFrameDescriptor::default());
-		for p in 0..2usize {
-			let off = meta.offset()[p];
-			// The memory holding this plane, and the plane's offset inside its dmabuf.
-			let mut base = 0usize;
-			let mut found = None;
-			for i in 0..buffer.n_memory() {
-				let m = buffer.peek_memory(i);
-				if off < base + m.size() {
-					found = Some((m, m.offset() + (off - base)));
-					break;
-				}
-				base += m.size();
-			}
-			let (m, in_mem) = found.ok_or("plane offset past the buffer")?;
-			let fd = m
-				.downcast_memory_ref::<gstreamer_allocators::DmaBufMemory>()
-				.ok_or("not a dmabuf memory")?
-				.fd();
-			let oi = match (0..d.nb_objects as usize).find(|&i| d.objects[i].fd == fd) {
-				Some(i) => i,
-				None => {
-					let i = d.nb_objects as usize;
-					if i >= d.objects.len() {
-						return Err("too many dmabuf objects".into());
-					}
-					d.objects[i] = ff::AVDRMObjectDescriptor { fd, size: m.maxsize(), format_modifier: modifier };
-					d.nb_objects += 1;
-					i
-				}
-			};
-			d.layers[p].format = layers[p];
-			d.layers[p].nb_planes = 1;
-			d.layers[p].planes[0] = ff::AVDRMPlaneDescriptor {
-				object_index: oi as c_int,
-				offset: in_mem as isize,
-				pitch: meta.stride()[p] as isize,
-			};
-		}
-		d.nb_layers = 2;
-		f.width = w;
-		f.height = h;
-		f.format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as c_int;
-		f.data[0] = (&*d as *const ff::AVDRMFrameDescriptor) as *mut u8;
-		f.keep = Some(Arc::new(Hold((buffer, d))));
+		let layout = drm_layout(&format, modifier).ok_or_else(|| format!("dmabuf format {format} has no import path"))?;
+		let d = drm_descriptor(&buffer, layout, modifier)?;
+		set_dmabuf(&mut f, (w, h), buffer, d);
 		return Ok(f);
 	}
 	let info = gst_video::VideoInfo::from_caps(caps).map_err(|e| e.to_string())?;
+	if feature(cuda::FEATURE) {
+		let format = match info.format() {
+			gst_video::VideoFormat::Nv12 => ff::AVPixelFormat::AV_PIX_FMT_NV12,
+			gst_video::VideoFormat::P01010le => ff::AVPixelFormat::AV_PIX_FMT_P010LE,
+			other => return Err(format!("CUDA picture in {other:?} has no display path")),
+		};
+		let (data, stride, picture) = cuda::picture(&buffer, format, info.width() as usize, info.height() as usize)?;
+		(f.width, f.height) = (info.width() as c_int, info.height() as c_int);
+		f.format = ff::AVPixelFormat::AV_PIX_FMT_CUDA as c_int;
+		f.data[..2].copy_from_slice(&data);
+		f.linesize[..2].copy_from_slice(&stride);
+		f.cuda = Some(picture);
+		f.keep = Some(Arc::new(Hold(buffer)));
+		return Ok(f);
+	}
+	if import && buffer.n_memory() > 0 && (0..buffer.n_memory()).all(|i| is_dmabuf(buffer.peek_memory(i))) {
+		let descriptor = drm_layout(info.format().to_str(), DRM_FORMAT_MOD_LINEAR)
+			.and_then(|l| drm_descriptor(&buffer, l, DRM_FORMAT_MOD_LINEAR).ok());
+		if let Some(d) = descriptor {
+			set_dmabuf(&mut f, (info.width() as i32, info.height() as i32), buffer, d);
+			return Ok(f);
+		}
+	}
 	let frame = gst_video::VideoFrame::from_buffer_readable(buffer, &info).map_err(|_| "map failed")?;
 	let (w, h) = (info.width() as usize, info.height() as usize);
 	f.width = w as c_int;
@@ -694,8 +849,31 @@ pub fn frame_from_sample(
 // Validation + selection
 // ---------------------------------------------------------------------------------------------
 
-/// Decode `aus` with `sel` and wait for one presentable picture.
+/// How long a hardware decoder may take to open, decode the canned keyframe and stop.
+const VALIDATE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Decode `aus` with `sel` and wait for one presentable picture. A hardware decoder is tried on a
+/// thread of its own: one whose driver hangs in open, decode or stop is given up (the thread stays
+/// behind) and the walk goes on, instead of taking the decode loop or `--probe` with it.
 fn validate(codec: Codec, sel: &Selected, aus: &[Vec<u8>]) -> bool {
+	if sel.tier == Tier::Software {
+		return validate_here(codec, sel, aus);
+	}
+	let (tx, rx) = std::sync::mpsc::channel();
+	let (s, a) = (sel.clone(), aus.to_vec());
+	let spawned = std::thread::Builder::new().name("pulsar-dec-try".into()).spawn(move || {
+		let _ = tx.send(validate_here(codec, &s, &a));
+	});
+	if spawned.is_err() {
+		return false;
+	}
+	rx.recv_timeout(VALIDATE_LIMIT).unwrap_or_else(|_| {
+		eprintln!("pulsar-render: decoder {} hangs", sel.name);
+		false
+	})
+}
+
+fn validate_here(codec: Codec, sel: &Selected, aus: &[Vec<u8>]) -> bool {
 	let pipe = match build(codec, sel, sel.zero_copy, None) {
 		Ok(p) => p,
 		Err(e) => {
@@ -719,7 +897,7 @@ fn validate(codec: Codec, sel: &Selected, aus: &[Vec<u8>]) -> bool {
 			return false;
 		}
 		if let Some(sample) = pipe.sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
-			return match frame_from_sample(&sample, colour_of(None)) {
+			return match frame_from_sample(&sample, colour_of(None), sel.zero_copy) {
 				Ok(_) => true,
 				Err(e) => {
 					eprintln!("pulsar-render: {} output unusable: {e}", sel.name);
@@ -934,6 +1112,118 @@ pub mod tests {
 	}
 
 	#[test]
+	fn drm_layouts() {
+		use DrmLayout::*;
+		assert_eq!(drm_layout("NV12", 0), Some(Planes([DRM_FORMAT_R8, DRM_FORMAT_GR88])));
+		assert_eq!(drm_layout("NV12", 0x0100_0000_0000_0002), Some(Planes([DRM_FORMAT_R8, DRM_FORMAT_GR88])));
+		// Raspberry Pi HEVC, without and with the column height in the modifier.
+		let pi = Some(Whole(u32::from_le_bytes(*b"NV12"), 2));
+		assert_eq!(drm_layout("NV12", DRM_FORMAT_MOD_BROADCOM_SAND128), pi);
+		assert_eq!(drm_layout("NV12", DRM_FORMAT_MOD_BROADCOM_SAND128 | 1632 << 8), pi);
+		assert_eq!(drm_layout("P010_10LE", 0), Some(Planes([DRM_FORMAT_R16, DRM_FORMAT_GR1616])));
+		assert_eq!(drm_layout("NV15", 0), Some(Whole(u32::from_le_bytes(*b"NV15"), 2)));
+		assert_eq!(drm_layout("I420", 0), Some(Whole(u32::from_le_bytes(*b"YU12"), 3)));
+		assert_eq!(drm_layout("YUY2", 0), None);
+	}
+
+	#[test]
+	fn zero_copy_caps_per_family() {
+		assert!(init());
+		let takes = |decoder: &str, out: &str| {
+			let caps: gst::Caps = format!("{}; {SYSMEM_CAPS}", zero_copy_caps(decoder)).parse().unwrap();
+			caps.can_intersect(&out.parse::<gst::Caps>().unwrap())
+		};
+		let drm = |f: &str| format!("video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string)\"{f}\"");
+		for f in ["NV12", "P010", "NV15", "NV12:0x0700000000000004"] {
+			assert!(takes("v4l2slh265dec", &drm(f)), "{f}");
+		}
+		// A tiled layout without an import path must not be picked over a linear one.
+		assert!(!takes("v4l2slh264dec", &drm("NV12:0x0900000000000001")));
+		assert!(takes("vah264dec", &drm("NV12:0x0100000000000002")));
+		for f in ["NV12", "P010_10LE"] {
+			assert!(takes("nvh265dec", &format!("video/x-raw(memory:CUDAMemory),format={f}")), "{f}");
+			assert!(!takes("vah265dec", &format!("video/x-raw(memory:CUDAMemory),format={f}")), "{f}");
+		}
+		for d in ["nvh264dec", "v4l2h264dec", "vah264dec"] {
+			assert!(takes(d, "video/x-raw,format=NV12"), "{d}: system memory is the fallback");
+		}
+	}
+
+	#[test]
+	fn v4l2_decoders_in_order() {
+		let names = ["v4l2video12h264dec", "vah264dec", "v4l2h264dec", "v4l2slvideo3h264dec", "v4l2slh265dec", "v4l2slh264dec", "v4l2h264enc"];
+		let got = v4l2_order(names.map(String::from).to_vec(), "h264");
+		assert_eq!(got, ["v4l2slh264dec", "v4l2h264dec", "v4l2slvideo3h264dec", "v4l2video12h264dec"]);
+	}
+
+	/// A buffer over real file descriptors (memfds stand in for dmabufs: nothing maps or imports
+	/// them), as a V4L2 decoder hands it out.
+	fn v4l2_sample(caps: &str, format: gst_video::VideoFormat, sizes: &[usize], offsets: &[usize], strides: &[i32]) -> gst::Sample {
+		use gstreamer_allocators::prelude::*;
+		use std::os::fd::{FromRawFd, OwnedFd};
+		let alloc = gstreamer_allocators::DmaBufAllocator::new();
+		let mut b = gst::Buffer::new();
+		{
+			let b = b.get_mut().unwrap();
+			for &n in sizes {
+				let fd = unsafe { libc::memfd_create(c"pulsar-test".as_ptr(), 0) };
+				assert!(fd >= 0);
+				assert_eq!(unsafe { libc::ftruncate(fd, n as libc::off_t) }, 0);
+				let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+				b.append_memory(unsafe { alloc.alloc_dmabuf(fd, n) }.unwrap());
+			}
+			gst_video::VideoMeta::add_full(b, gst_video::VideoFrameFlags::empty(), format, 1920, 1080, offsets, strides).unwrap();
+		}
+		gst::Sample::builder().caps(&caps.parse().unwrap()).buffer(&b).build()
+	}
+
+	fn descriptor(f: &ff::AVFrame) -> ff::AVDRMFrameDescriptor {
+		assert_eq!(f.format, ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as c_int);
+		unsafe { *(f.data[0] as *const ff::AVDRMFrameDescriptor) }
+	}
+
+	#[test]
+	fn v4l2_dmabufs_become_drm_frames() {
+		assert!(init());
+		let none = colour_of(None);
+		let (y, uv) = (1920 * 1088, 1920 * 544);
+		// An older GStreamer: system-memory caps over one dmabuf, coded height 1088.
+		let sys = "video/x-raw,format=NV12,width=1920,height=1080,framerate=0/1";
+		let s = v4l2_sample(sys, gst_video::VideoFormat::Nv12, &[y + uv], &[0, y], &[1920, 1920]);
+		let f = frame_from_sample(&s, none, true).unwrap();
+		let d = descriptor(&f);
+		assert_eq!((f.width, f.height, d.nb_objects, d.nb_layers), (1920, 1080, 1, 2));
+		assert_eq!((d.layers[1].format, d.layers[1].planes[0].offset), (DRM_FORMAT_GR88, y as isize));
+		assert_eq!(d.objects[0].format_modifier, DRM_FORMAT_MOD_LINEAR);
+		// Without zero-copy (a failed import) the same sample is read by the CPU.
+		let f = frame_from_sample(&s, none, false).unwrap();
+		assert_eq!(f.format, ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int);
+		// One dmabuf per plane.
+		let s = v4l2_sample(sys, gst_video::VideoFormat::Nv12, &[y, uv], &[0, y], &[1920, 1920]);
+		let d = descriptor(&frame_from_sample(&s, none, true).unwrap());
+		assert_eq!((d.nb_objects, d.layers[1].planes[0].object_index, d.layers[1].planes[0].offset), (2, 1, 0));
+		// Three planes: one picture for the driver's sampler.
+		let sys = "video/x-raw,format=I420,width=1920,height=1080,framerate=0/1";
+		let s = v4l2_sample(sys, gst_video::VideoFormat::I420, &[y + uv], &[0, y, y + uv / 2], &[1920, 960, 960]);
+		let d = descriptor(&frame_from_sample(&s, none, true).unwrap());
+		assert_eq!((d.nb_layers, d.layers[0].nb_planes, d.layers[0].format), (1, 3, DRM_FORMAT_YUV420));
+		assert_eq!(d.layers[0].planes[2].offset, (y + uv / 2) as isize);
+	}
+
+	/// The Raspberry Pi's HEVC output as GStreamer describes it (`gstv4l2format.c`): both strides
+	/// are the column stride, the chroma starts `height * 128` in.
+	#[test]
+	fn pi_column_format_becomes_one_picture() {
+		assert!(init());
+		let caps = "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string)\"NV12:0x0700000000000004\",width=1920,height=1080,framerate=0/1";
+		let s = v4l2_sample(caps, gst_video::VideoFormat::Nv12, &[1920 * 1632], &[0, 1088 * 128], &[1632, 1632]);
+		let d = descriptor(&frame_from_sample(&s, colour_of(None), true).unwrap());
+		assert_eq!((d.nb_layers, d.layers[0].format, d.layers[0].nb_planes), (1, DRM_FORMAT_NV12, 2));
+		assert_eq!(d.objects[0].format_modifier, DRM_FORMAT_MOD_BROADCOM_SAND128);
+		assert_eq!((d.layers[0].planes[1].offset, d.layers[0].planes[1].pitch), (1088 * 128, 1632));
+	}
+
+	#[test]
 	fn ivf_fixture_splits_into_frames() {
 		let aus = fixture_aus(Codec::Av1, TEST_AV1);
 		assert!(!aus.is_empty());
@@ -979,7 +1269,7 @@ pub mod tests {
 				continue;
 			}
 			let s = sample_of(&format!("video/x-raw,format={fmt},width=64,height=36"));
-			let f = frame_from_sample(&s, pq).unwrap_or_else(|e| panic!("{fmt}: {e}"));
+			let f = frame_from_sample(&s, pq, false).unwrap_or_else(|e| panic!("{fmt}: {e}"));
 			assert_eq!(f.format, want as c_int, "{fmt}");
 			assert_eq!((f.width, f.height), (64, 36));
 			for p in 0..planes {
@@ -1123,7 +1413,7 @@ pub mod tests {
 					let wait = if got == k { 500 } else { 30 };
 					while let Some(s) = pipe.sink.try_pull_sample(gst::ClockTime::from_mseconds(if got > k { 0 } else { wait })) {
 						let incaps = pipe.dec.static_pad("sink").and_then(|p| p.current_caps());
-						match frame_from_sample(&s, colour_of_sample(incaps.as_deref(), s.caps())) {
+						match frame_from_sample(&s, colour_of_sample(incaps.as_deref(), s.caps()), false) {
 							Ok(f) => {
 								hash = picture_hash(&f, hash);
 								what = format!("{}x{} fmt {} trc {:?} spc {:?} {:?}", f.width, f.height, f.format, f.color_trc as i32, f.colorspace as i32, f.color_range as i32);
