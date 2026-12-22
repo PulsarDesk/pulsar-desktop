@@ -5,7 +5,7 @@ import { render, screen, fireEvent } from '@testing-library/svelte';
 // immediately, remote listings are captured so each test can push the host's
 // `fs-entries` reply by hand (the real flow is fire-and-forget + event).
 let fsEntriesCb:
-	| ((e: { id: number; path: string; entries: { name: string; dir: boolean; size: number }[] }) => void)
+	| ((e: { id: number; path: string; entries: { name: string; dir: boolean; size: number; sentinel?: boolean }[] }) => void)
 	| undefined;
 
 vi.mock('#lib/api.js', async (importOriginal) => {
@@ -36,6 +36,8 @@ vi.mock('#lib/api.js', async (importOriginal) => {
 
 import Files from './Files.svelte';
 import { api } from '#lib/api.js';
+import en from '#lib/i18n/en.json';
+import hostEn from '../../../../src-tauri/lang/en.json';
 
 const props = (playId: number) => ({ props: { playId, onBack: () => {} } });
 
@@ -69,6 +71,20 @@ describe('Files panel (session file manager)', () => {
 		expect(await screen.findByText('rapor.pdf')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'İndir: rapor.pdf' }));
 		expect(api.fsGet).toHaveBeenCalledWith(7, 'rapor.pdf');
+	});
+
+	it('says in our language that the host gave no control', async () => {
+		// The host sends its English text: both catalogs must hold the same one.
+		expect(hostEn['files.noControl']).toBe(en['files.noControl']);
+		render(Files, props(7));
+		await screen.findByText('Belgeler');
+		fsEntriesCb?.({
+			id: 7,
+			path: '',
+			entries: [{ name: hostEn['files.noControl'], dir: false, size: 0, sentinel: true }]
+		});
+		expect(await screen.findByText('İzin yok: karşı cihaz sana kontrol vermedi')).toBeInTheDocument();
+		expect(screen.queryByText('Klasör boş')).not.toBeInTheDocument();
 	});
 
 	it('enters a remote directory by clicking its row (fsList with the joined path)', async () => {

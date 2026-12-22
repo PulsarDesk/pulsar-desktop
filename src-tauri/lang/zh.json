@@ -27,6 +27,7 @@
 	"err.totpSecret": "双重验证密钥无效，应使用 Base32 格式",
 	"err.badTarget": "ID 或 IP 地址无效",
 	"host.gstFailed": "（GStreamer 启动失败）",
+	"files.noControl": "没有权限：对方设备未允许你控制",
 	"host.ffmpegFailed": "（FFmpeg 启动失败）",
 	"host.encodeFailed": "视频编码器启动失败，没有可用的编码器。已尝试",
 	"host.captureFailed": "屏幕采集启动失败",

@@ -278,11 +278,35 @@ fn cap_for_wire(mut entries: Vec<FsEntry>) -> Vec<FsEntry> {
 	entries
 }
 
+/// The listing a client without control gets: one inert line that says why (its app shows it in
+/// its own language, see `Files.svelte`; an older one as it is).
+pub(crate) fn no_control() -> Vec<FsEntry> {
+	vec![FsEntry {
+		name: crate::i18n::wire("files.noControl").to_string(),
+		dir: false,
+		size: 0,
+		sentinel: true,
+	}]
+}
+
+/// An upload of session `sid` was refused for lack of control. Uploads have no reply of their
+/// own, so its file manager gets the "no control" listing instead.
+pub(crate) fn refuse_upload(app: &tauri::AppHandle, sid: u64) {
+	use tauri::Manager;
+	tracing::info!(sid, "file refused: this client has no control");
+	let state = app.state::<crate::state::AppState>();
+	let host_out = state.host_out.lock().unwrap();
+	if let Some((_, tx)) = host_out.get(&sid) {
+		let _ = tx.try_send(DataMsg::FsEntries { path: String::new(), entries: no_control() });
+	}
+}
+
 /// Build the per-session `on_fs` handler (host side): `FsList` answers with the
 /// jailed listing as `FsEntries`, `FsGet` streams the file back — both through
 /// the same outbound queue the serve loop drains. Filesystem work runs off the
 /// serve loop (blocking task / spawned task) so a slow disk can't stall it. While `allowed`
-/// says no (the client has no control) both get the usual refusal reply.
+/// says no (the client has no control) nothing is read: the listing says so ([`no_control`]) and
+/// a download fails, with that listing for its folder.
 pub(crate) fn make_on_fs(
 	out_tx: Sender<DataMsg>,
 	own: PathBuf,
@@ -297,12 +321,12 @@ pub(crate) fn make_on_fs(
 				let entries = tokio::task::spawn_blocking({
 					let path = path.clone();
 					let allowed = allowed.clone();
-					move || if allowed() { cap_for_wire(list_dir(&path, &own)) } else { Vec::new() }
+					move || if allowed() { cap_for_wire(list_dir(&path, &own)) } else { no_control() }
 				})
 				.await
 				.unwrap_or_default();
 				// A slow listing may outlive the permission it started with.
-				let entries = if allowed() { entries } else { Vec::new() };
+				let entries = if allowed() { entries } else { no_control() };
 				let _ = tx.send(DataMsg::FsEntries { path, entries }).await;
 			});
 		}
@@ -311,7 +335,12 @@ pub(crate) fn make_on_fs(
 			let own = own.clone();
 			let allowed = allowed.clone();
 			tokio::spawn(async move {
-				if !allowed() || send_file_at(&tx, &path, &own, &allowed).await.is_none() {
+				let sent = allowed() && send_file_at(&tx, &path, &own, &allowed).await.is_some();
+				if !allowed() {
+					let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
+					let _ = tx.send(DataMsg::FsEntries { path: folder, entries: no_control() }).await;
+				}
+				if !sent {
 					// The host refused or failed (no control, jailed path, missing/non-file, I/O
 					// error mid-stream).  Send a synthetic FileBegin{chunks:1} +
 					// FileEnd with no intervening chunk so the client's reassembler
@@ -430,10 +459,12 @@ mod tests {
 		let mut fs = make_on_fs(tx, PathBuf::from("/nonexistent"), move || on_.load(Ordering::SeqCst));
 		fs(DataMsg::FsList { path: String::new() });
 		let Some(DataMsg::FsEntries { entries, .. }) = rx.recv().await else { panic!("no reply") };
-		assert!(entries.is_empty());
+		assert!(entries.len() == 1 && entries[0].sentinel, "the listing says why it is empty");
 		// A file that could be served, when this HOME has one.
 		let real = list_dir("", Path::new("/nonexistent")).into_iter().find(|e| !e.dir && e.size > 0);
 		fs(DataMsg::FsGet { path: real.map_or("x".into(), |e| e.name) });
+		let Some(DataMsg::FsEntries { path, entries }) = rx.recv().await else { panic!("no reply") };
+		assert!(path.is_empty() && entries[0].sentinel);
 		assert!(matches!(rx.recv().await, Some(DataMsg::FileBegin { size: 0, chunks: 1, .. })));
 		assert!(matches!(rx.recv().await, Some(DataMsg::FileEnd { .. })));
 		on.store(true, Ordering::SeqCst);
@@ -441,6 +472,7 @@ mod tests {
 		fs(DataMsg::FsList { path: String::new() });
 		let Some(DataMsg::FsEntries { entries, .. }) = rx.recv().await else { panic!("no reply") };
 		assert_eq!(entries.is_empty(), want == 0);
+		assert!(entries.iter().all(|e| e.name != no_control()[0].name));
 	}
 
 	/// Losing control stops a transfer that is under way.

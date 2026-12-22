@@ -27,6 +27,7 @@
 	"err.totpSecret": "Invalid 2FA secret (base32 expected)",
 	"err.badTarget": "Invalid ID or IP",
 	"host.gstFailed": "(gst failed to start)",
+	"files.noControl": "No permission: the other device has not given you control",
 	"host.ffmpegFailed": "(ffmpeg failed to start)",
 	"host.encodeFailed": "Video encoder failed to start — no encoder worked; tried",
 	"host.captureFailed": "Screen capture failed to start",

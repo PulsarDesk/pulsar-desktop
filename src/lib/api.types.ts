@@ -138,8 +138,9 @@ export interface FsEntry {
 	dir: boolean;
 	/** Byte size for files; 0 for directories. */
 	size: number;
-	/** True only for the trailing truncation marker injected by the host when a
-	 * large directory is cut to fit the wire budget ("… N daha").  A sentinel
+	/** True only for a notice line the host puts in: the trailing marker of a large
+	 * directory cut to fit the wire budget ("… N daha"), or why it lists nothing (this
+	 * client has no control: the text of `files.noControl` in English).  A sentinel
 	 * entry must be rendered as inert text — it is not a real file and has no
 	 * downloadable content.  Absent on older hosts → treated as false. */
 	sentinel?: boolean;

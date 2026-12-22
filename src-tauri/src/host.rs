@@ -95,6 +95,8 @@ use crate::util::{config_path, display_rotation, identity_path, resolve_relay, D
 #[cfg(target_os = "linux")]
 pub(crate) mod cursor;
 mod handlers;
+// What a client without control gets of its stream and data requests.
+mod control;
 // Audio → App sounds: which host apps a client left out of the session audio (issue #13).
 pub(crate) mod app_audio;
 /// Windows: host-ordered stream restarts around an NVIDIA driver that stops answering.
@@ -1026,6 +1028,7 @@ pub(crate) async fn bring_online(
 				// rotates on consume, so a 2nd pane could never present a valid code. Keyed on
 				// the no-MITM-safe pubkey (a relay can't substitute a peer behind an id).
 				// Unattended hosts never reach here (require_auth=false → auto-allow below).
+				let auth_began = std::time::Instant::now();
 				// The host we asked to connect back (reverse direction) — we started it.
 				let reverse_back = require_auth
 					&& peer_pubkey.as_ref().is_some_and(crate::auth::preauth::take_reverse);
@@ -1127,7 +1130,7 @@ pub(crate) async fn bring_online(
 				let totp_secret = app_h.state::<AppState>().config.lock().unwrap().totp_secret.clone();
 				let totp = crate::pairing::needs_totp(auth_via, !totp_secret.is_empty());
 				let approved = if approved && totp {
-					crate::auth::host_totp(&mut session, &totp_secret, &peer, &src).await
+					crate::auth::host_totp(&mut session, &app_h, &totp_secret, &peer, &src).await
 				} else {
 					approved
 				};
@@ -1274,6 +1277,9 @@ pub(crate) async fn bring_online(
 					None
 				};
 
+				// Its pairing was revoked while it was still connecting: end it like the live ones.
+				crate::pairing::end_if_revoked(&app_h, peer_pubkey.as_ref(), auth_began);
+
 				// Media-over-session: a send-only session handle for the RTP forwarder
 				// tasks (they transmit concurrently with the serve loop's recv), and the
 				// NACK channel slot the active video forwarder registers itself into.
@@ -1348,6 +1354,7 @@ pub(crate) async fn bring_online(
 				// an IDR on) a client keyframe-request — MediaNack([0]) — re-issues the last StreamReq
 				// here so capture restarts with a fresh IDR (see on_nack below for the gating).
 				let nack_restream_tx = restream_tx.clone();
+				let control_restream_tx = restream_tx.clone();
 				// Set right before the HOST's own watchers re-issue the stored request (display
 				// mode / streamed window changed, a keyframe-by-restart, a dead in-process engine):
 				// that request is identical to the running one on purpose, and must restart capture
@@ -1748,7 +1755,7 @@ pub(crate) async fn bring_online(
 					last_req_store.clone(),
 					host_restart.clone(),
 					#[cfg(windows)]
-					force_restart,
+					force_restart.clone(),
 					#[cfg(windows)]
 					nvenc_told.clone(),
 					adapt_state.clone(),
@@ -2866,7 +2873,7 @@ pub(crate) async fn bring_online(
 					}
 				};
 				let handlers = DataHandlers {
-					outbound: Some(out_rx),
+					outbound: Some(control::gate_outbound(out_rx, allowed.clone())),
 					// Seat host (SYSTEM): no clipboard, file transfer or file browser — they
 					// would act as SYSTEM in the seat user's session (contract §6 item 16).
 					on_clipboard: if crate::seat::active() { Box::new(|_: String| {}) } else { Box::new(on_clipboard) },
@@ -2878,11 +2885,8 @@ pub(crate) async fn bring_online(
 						move |sig| crate::call::on_signal(&app_h, crate::call::CallKey::Host(sid), sig)
 					}),
 					// Audio → App sounds: the list watcher answers with the fresh list.
-					on_audio_app_mute: Box::new(|key: String, muted: bool| {
-						if app_audio::supported() {
-							app_audio::set_muted(&key, muted);
-						}
-					}),
+					// Host-wide, so only with control.
+					on_audio_app_mute: Box::new(app_audio::make_on_mute(stats_out.clone(), allowed.clone())),
 					on_reverse: Box::new(on_reverse),
 					// No separate large art: a desktop host's covers travel in the list itself.
 					game_art: Box::new(|_: &str| String::new()),
@@ -3057,7 +3061,19 @@ pub(crate) async fn bring_online(
 				// normal end and on the abort() path alike. A session that never sends a
 				// StreamReq does not hold it.
 				let on_stream = {
-					let mut on_stream = on_stream;
+					// Without control it changes nothing on this machine (control.rs).
+					let mut on_stream = control::limit_stream(
+						on_stream,
+						allowed.clone(),
+						move || {
+							#[cfg(windows)]
+							if force_restart.load(Ordering::SeqCst) {
+								return true;
+							}
+							host_restart.load(Ordering::SeqCst)
+						},
+						control_restream_tx,
+					);
 					let mut awake: Option<crate::keep_awake::Guard> = None;
 					move |req: StreamReq, addr: SocketAddr| {
 						if awake.is_none() {

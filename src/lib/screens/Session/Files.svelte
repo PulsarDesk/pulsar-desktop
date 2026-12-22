@@ -3,6 +3,7 @@
 	import { t } from '#lib/i18n.svelte.js';
 	import { api, onFsEntries, onFileRecv, onFileBegin, type FsEntry } from '#lib/api.js';
 	import { listenScope } from '#lib/api.events.js';
+	import en from '#lib/i18n/en.json';
 
 	// Two-pane (AnyDesk-style) file manager inside the session menu: LEFT = this
 	// device (local_ls), RIGHT = the host (fsList over the session; replies arrive
@@ -29,6 +30,10 @@
 		clearTimeout(noteTimer);
 		noteTimer = setTimeout(() => (note = ''), 2600);
 	}
+
+	// The host says why it lists nothing in English (its own language is not ours): show our
+	// translation. Any other notice line stays as it came.
+	const notice = (name: string) => (name === en['files.noControl'] ? t('files.noControl') : name);
 
 	const join = (p: string, n: string) => (p ? `${p}/${n}` : n);
 	const segs = (p: string) => (p ? p.split('/') : []);
@@ -345,8 +350,8 @@
 			{:else}
 				{#each entries as e (e.name)}
 					{#if e.sentinel}
-						<div class="row sentinel" aria-label={e.name}>
-							<span class="nm trunc">{e.name}</span>
+						<div class="row sentinel" aria-label={notice(e.name)}>
+							<span class="nm trunc">{notice(e.name)}</span>
 						</div>
 					{:else if e.dir}
 						<button class="row" onclick={() => nav(join(path, e.name))}>

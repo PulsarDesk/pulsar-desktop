@@ -27,7 +27,8 @@ const list: PulsarToast[] = [
 	},
 	{ id: 5, kind: 'call-in', name: '', peer: 'Salon PC', path: null, since: 0 },
 	{ id: 6, kind: 'call-on', name: '', peer: 'Ofis', path: null, since: Date.now() - 65_000 },
-	{ id: 7, kind: 'connected', name: '', peer: 'Mutfak PC', path: null }
+	{ id: 7, kind: 'connected', name: '', peer: 'Mutfak PC', path: null },
+	{ id: 8, kind: 'guess-2fa', name: '12', peer: '', path: null }
 ];
 
 const toastCall = vi.fn(() => Promise.resolve());
@@ -54,6 +55,12 @@ describe('Toast window', () => {
 		expect(cause.closest('.card')).toHaveAttribute('title', list[1].name);
 		// No "X gönderdi" line for a notice nobody sent.
 		expect(screen.getAllByText(/gönderdi/)).toHaveLength(1);
+	});
+
+	it('says that somebody is guessing 2FA codes, and how often', async () => {
+		render(ToastWindow);
+		expect(await screen.findByText('Biri 2FA kodlarını deniyor')).toBeInTheDocument();
+		expect(screen.getByText(/12 yanlış kod/)).toHaveClass('wrap');
 	});
 
 	it('shows a remote input notice with its cause as a wrapped line and tooltip', async () => {

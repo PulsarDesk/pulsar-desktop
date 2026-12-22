@@ -13,12 +13,14 @@
 //! NOT skip the host's 2FA: with Settings → Security → 2FA on, a paired device still sends
 //! the authenticator code (the safer default — pairing replaces the first factor, not both).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use pulsar_core::service::{Credential, DataMsg};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// One trusted client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,10 +243,12 @@ pub(crate) enum PairDecision {
 }
 
 /// `control` = the session may act on this machine now (`state::has_control`). A paired device
-/// comes back without a password, so a client that may only watch cannot pair itself.
-pub(crate) fn pair_decision(via: AuthVia, control: bool) -> PairDecision {
+/// comes back without a password, so a client that may only watch cannot pair itself. `paired` =
+/// its key is trusted right now: a revoked one that is still connected cannot pair itself again.
+pub(crate) fn pair_decision(via: AuthVia, control: bool, paired: bool) -> PairDecision {
 	match via {
 		AuthVia::Password if !control => PairDecision::AskOperator,
+		AuthVia::Paired if !paired => PairDecision::AskOperator,
 		AuthVia::Password | AuthVia::Paired => PairDecision::Accept,
 		AuthVia::Operator | AuthVia::PreAuth | AuthVia::Unattended => PairDecision::AskOperator,
 	}
@@ -313,6 +317,27 @@ fn add(app: &AppHandle, key: &[u8; 32], name: &str, id: &str) {
 		s.add(key, name, id, now_ms());
 		s.save(&path);
 	}
+	note_added(app, id);
+}
+
+/// Trust `key` when its session may pair without asking. Decided and stored under one lock, so a
+/// revoke happens before it (and is seen) or after it (and removes the key again).
+fn add_unasked(app: &AppHandle, key: &[u8; 32], name: &str, id: &str, via: AuthVia, control: impl Fn() -> bool) -> bool {
+	let path = store_path(app);
+	{
+		let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		let mut s = TrustStore::load(&path);
+		if pair_decision(via, control(), s.is_trusted(key)) != PairDecision::Accept {
+			return false;
+		}
+		s.add(key, name, id, now_ms());
+		s.save(&path);
+	}
+	note_added(app, id);
+	true
+}
+
+fn note_added(app: &AppHandle, id: &str) {
 	tracing::info!(%id, "pairing: client key trusted");
 	let _ = app.emit("paired-devices-changed", ());
 	crate::seat::trust_changed();
@@ -345,6 +370,36 @@ fn remove(app: &AppHandle, key_hex: &str) -> bool {
 		crate::seat::trust_changed();
 	}
 	removed
+}
+
+/// Keys the host user revoked, and when (see [`end_if_revoked`]).
+static REVOKED: LazyLock<Mutex<HashMap<[u8; 32], Instant>>> = LazyLock::new(Default::default);
+
+fn revoked_since(key: &[u8; 32], began: Instant) -> bool {
+	let g = REVOKED.lock().unwrap_or_else(|e| e.into_inner());
+	g.get(key).is_some_and(|at| *at >= began)
+}
+
+/// End every live session of a revoked device, control first: nothing it still sends counts.
+fn end_sessions(app: &AppHandle, key: &[u8; 32]) {
+	let state = app.state::<crate::state::AppState>();
+	let sids = crate::state::take_control(&state.active, key);
+	crate::auth::preauth::forget(key);
+	let mut incoming = state.incoming.lock().unwrap();
+	for sid in sids {
+		if let Some((peer, stop)) = incoming.remove(&sid) {
+			tracing::info!(%peer, sid, "pairing revoked: ending the session");
+			let _ = stop.send(());
+		}
+	}
+}
+
+/// A session just listed as live that began connecting at `began`: end it when its device was
+/// revoked since (a 2FA prompt can take a minute). A revoke after this call finds it listed.
+pub(crate) fn end_if_revoked(app: &AppHandle, key: Option<&[u8; 32]>, began: Instant) {
+	if let Some(k) = key.filter(|k| revoked_since(k, began)) {
+		end_sessions(app, k);
+	}
 }
 
 fn parse_key(hex: &str) -> Option<[u8; 32]> {
@@ -399,7 +454,7 @@ pub(crate) fn list_paired_devices(app: AppHandle) -> Vec<PairedView> {
 
 #[tauri::command]
 pub(crate) fn revoke_paired_device(app: AppHandle, key: String) -> bool {
-	remove(&app, &key)
+	revoke(&app, &key)
 }
 
 /// The trust store's devices (seat host `trust.list`).
@@ -408,9 +463,27 @@ pub(crate) fn devices(app: &AppHandle) -> Vec<PairedDevice> {
 	TrustStore::load(&store_path(app)).devices
 }
 
-/// Revoke one paired key (seat host `trust.revoke`). False when it was not paired.
+/// The host user revokes one paired key (Settings, seat host `trust.revoke`) and with it the
+/// device's live sessions. False when it was not paired.
 pub(crate) fn revoke(app: &AppHandle, key_hex: &str) -> bool {
-	remove(app, key_hex)
+	let key = parse_key(key_hex).filter(|k| is_listed(app, k));
+	if let Some(k) = &key {
+		// Before the key goes: a session that asks to pair from here on finds itself without
+		// control, one that is still connecting finds the mark.
+		REVOKED.lock().unwrap_or_else(|e| e.into_inner()).insert(*k, Instant::now());
+		crate::state::take_control(&app.state::<crate::state::AppState>().active, k);
+	}
+	let removed = remove(app, key_hex);
+	if let Some(k) = &key {
+		end_sessions(app, k);
+	}
+	removed
+}
+
+/// Is the key in the list, whatever post-quantum identity is bound to it?
+fn is_listed(app: &AppHandle, key: &[u8; 32]) -> bool {
+	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	TrustStore::load(&store_path(app)).is_trusted(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -469,13 +542,12 @@ pub(crate) fn make_on_pair(
 				} else {
 					name
 				};
-				match pair_decision(via, control()) {
-					PairDecision::Accept => {
-						add(&app, &key, &name, &peer);
+				match add_unasked(&app, &key, &name, &peer, via, &control) {
+					true => {
 						*st = PairState::Done(true, String::new());
 						reply(&out, true, "");
 					}
-					PairDecision::AskOperator => {
+					false => {
 						*st = PairState::Pending;
 						drop(st);
 						let (app, peer, out, state) = (app.clone(), peer.clone(), out.clone(), state.clone());
@@ -621,16 +693,29 @@ mod tests {
 
 	#[test]
 	fn pairing_is_never_silent() {
-		assert_eq!(pair_decision(AuthVia::Password, true), PairDecision::Accept);
-		assert_eq!(pair_decision(AuthVia::Paired, true), PairDecision::Accept);
+		assert_eq!(pair_decision(AuthVia::Password, true, false), PairDecision::Accept);
+		assert_eq!(pair_decision(AuthVia::Paired, true, true), PairDecision::Accept);
 		// Without control a password session must be asked for; a paired one already is.
-		assert_eq!(pair_decision(AuthVia::Password, false), PairDecision::AskOperator);
-		assert_eq!(pair_decision(AuthVia::Paired, false), PairDecision::Accept);
+		assert_eq!(pair_decision(AuthVia::Password, false, false), PairDecision::AskOperator);
+		assert_eq!(pair_decision(AuthVia::Paired, false, true), PairDecision::Accept);
+		// Its pairing was revoked while it is connected: no silent way back.
+		assert_eq!(pair_decision(AuthVia::Paired, true, false), PairDecision::AskOperator);
 		// Allow on the CONNECT popup didn't consent to permanent trust; pre-auth and
 		// unattended proved nothing in this session → the pairing popup asks.
-		assert_eq!(pair_decision(AuthVia::Operator, true), PairDecision::AskOperator);
-		assert_eq!(pair_decision(AuthVia::PreAuth, true), PairDecision::AskOperator);
-		assert_eq!(pair_decision(AuthVia::Unattended, true), PairDecision::AskOperator);
+		assert_eq!(pair_decision(AuthVia::Operator, true, false), PairDecision::AskOperator);
+		assert_eq!(pair_decision(AuthVia::PreAuth, true, false), PairDecision::AskOperator);
+		assert_eq!(pair_decision(AuthVia::Unattended, true, false), PairDecision::AskOperator);
+	}
+
+	#[test]
+	fn a_revoke_reaches_sessions_that_began_before_it() {
+		let key = [0xC4; 32];
+		let before = Instant::now();
+		assert!(!revoked_since(&key, before));
+		REVOKED.lock().unwrap().insert(key, Instant::now());
+		assert!(revoked_since(&key, before));
+		assert!(!revoked_since(&key, Instant::now() + std::time::Duration::from_millis(1)));
+		assert!(!revoked_since(&[0xC5; 32], before));
 	}
 
 	#[test]

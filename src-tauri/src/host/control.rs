@@ -1,0 +1,278 @@
+//! What a client WITHOUT control (`state::has_control`) gets of its requests: the stream itself
+//! as it asked for it, but nothing that changes this machine or hands out its data.
+//!
+//! - [`limit_stream`]: a stream request loses the parts that act on the host (monitor mode,
+//!   virtual monitor, window size, muting the speakers).
+//! - [`gate_outbound`]: clipboard and file data already queued when control is taken away.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pulsar_core::service::{DataMsg, StreamReq};
+use tokio::sync::mpsc;
+
+/// How often a session looks whether its control changed.
+const POLL: Duration = Duration::from_millis(500);
+
+/// Take out what acts on the host. Resolution, fps, bitrate, codec, monitor / window choice and
+/// the client's own sound stay as asked. (The host's own "mute while streaming" setting is not
+/// part of the request.)
+fn limit(req: &mut StreamReq) {
+	req.adapt = None;
+	req.mute_host = false;
+}
+
+/// Would [`limit`] change this request?
+fn acts_on_host(req: &StreamReq) -> bool {
+	req.adapt.is_some() || req.mute_host
+}
+
+/// The client's newest request as it sent it.
+struct Asked {
+	req: StreamReq,
+	/// It was carried out with control.
+	control: bool,
+	/// The copy [`follow`] queued, until it comes back through the session loop.
+	queued: Option<StreamReq>,
+}
+
+/// Wrap the session's `on_stream`: without control a request goes through [`limit`] first. When
+/// control is taken away or given mid-session, a request that acts on the host is carried out
+/// again through `again` (the session's restream channel), so the host gets its monitor and
+/// speakers back at once, or the client gets what it asked for.
+///
+/// `host_ordered`: this request is the host's own re-issue of the stored one, not the client's.
+pub(super) fn limit_stream(
+	mut on_stream: impl FnMut(StreamReq, SocketAddr) + Send + 'static,
+	allowed: impl Fn() -> bool + Clone + Send + 'static,
+	host_ordered: impl Fn() -> bool + Send + 'static,
+	again: mpsc::Sender<StreamReq>,
+) -> impl FnMut(StreamReq, SocketAddr) + Send + 'static {
+	let asked: Arc<Mutex<Option<Asked>>> = Arc::new(Mutex::new(None));
+	tokio::spawn(follow(asked.clone(), allowed.clone(), again));
+	move |mut req, addr| {
+		let control = allowed();
+		{
+			let mut slot = asked.lock().unwrap();
+			match slot.as_mut() {
+				// Ours, coming back: the client may have sent a newer one meanwhile.
+				Some(a) if a.queued.as_ref() == Some(&req) => {
+					a.queued = None;
+					a.control = control;
+					req = a.req.clone();
+				}
+				// The stored request may be a limited one: it never counts as "with control".
+				Some(a) if host_ordered() => a.control &= control,
+				_ => {
+					// A queued copy still on its way must not count as the client's when it arrives.
+					let queued = slot.take().and_then(|a| a.queued);
+					*slot = Some(Asked { req: req.clone(), control, queued });
+				}
+			}
+		}
+		if !control {
+			limit(&mut req);
+		}
+		on_stream(req, addr)
+	}
+}
+
+/// Queue the client's request again when its control changed. Ends with the session.
+async fn follow(
+	asked: Arc<Mutex<Option<Asked>>>,
+	allowed: impl Fn() -> bool,
+	again: mpsc::Sender<StreamReq>,
+) {
+	loop {
+		tokio::time::sleep(POLL).await;
+		if again.is_closed() {
+			break;
+		}
+		let control = allowed();
+		let mut slot = asked.lock().unwrap();
+		let Some(a) = slot.as_mut() else { continue };
+		// One copy at a time; when it comes back, control is read again.
+		if a.control == control || a.queued.is_some() || !acts_on_host(&a.req) {
+			continue;
+		}
+		// Full: the next round tries again.
+		if again.try_send(a.req.clone()).is_ok() {
+			tracing::info!(control, "control changed: carrying out the stream request again");
+			a.control = control;
+			a.queued = Some(a.req.clone());
+		}
+	}
+}
+
+/// Put the session's outbound queue behind its control: clipboard text and file data still
+/// waiting when control is taken away are dropped, a waiting folder listing becomes the
+/// "no control" one. At most one message is past this point at a time. A cut file transfer
+/// still gets its end marker, so the client reports it as failed at once.
+pub(super) fn gate_outbound(
+	mut rx: mpsc::Receiver<DataMsg>,
+	allowed: impl Fn() -> bool + Send + 'static,
+) -> mpsc::Receiver<DataMsg> {
+	let (tx, out) = mpsc::channel(1);
+	tokio::spawn(async move {
+		// Room first, then the message: the check below is the last thing before it goes out.
+		while let Ok(room) = tx.reserve().await {
+			let msg = tokio::select! {
+				// The session ended: drop `rx` too, its senders watch for that.
+				_ = tx.closed() => break,
+				m = rx.recv() => m,
+			};
+			let Some(msg) = msg else { break };
+			let msg = match msg {
+				DataMsg::Clipboard(_) | DataMsg::FileChunk { .. } if !allowed() => continue,
+				DataMsg::FsEntries { path, .. } if !allowed() => {
+					DataMsg::FsEntries { path, entries: crate::fs_browse::no_control() }
+				}
+				m => m,
+			};
+			room.send(msg);
+		}
+	});
+	out
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+	fn req() -> StreamReq {
+		serde_json::from_value(serde_json::json!({
+			"port": 1, "codec": "h265", "encoder": "auto", "width": 1920, "height": 1080, "fps": 120,
+			"bitrate_kbps": 30000, "display_idx": 1, "game_mode": true,
+			"mute_host": true, "adapt": [960, 1080],
+		}))
+		.unwrap()
+	}
+
+	fn limited() -> StreamReq {
+		StreamReq { adapt: None, mute_host: false, ..req() }
+	}
+
+	#[test]
+	fn only_what_acts_on_the_host_is_taken_out() {
+		let mut r = req();
+		assert!(acts_on_host(&r));
+		limit(&mut r);
+		assert_eq!(r, limited());
+		assert!(!acts_on_host(&r));
+	}
+
+	/// The wrapped handler with a switchable control, and what reached the inner one.
+	struct Rig {
+		control: Arc<AtomicBool>,
+		host: Arc<AtomicBool>,
+		seen: Arc<Mutex<Vec<StreamReq>>>,
+		handler: Box<dyn FnMut(StreamReq, SocketAddr) + Send>,
+		again: mpsc::Receiver<StreamReq>,
+	}
+
+	impl Rig {
+		fn new(control: bool) -> Self {
+			let control = Arc::new(AtomicBool::new(control));
+			let host = Arc::new(AtomicBool::new(false));
+			let seen: Arc<Mutex<Vec<StreamReq>>> = Default::default();
+			let (tx, again) = mpsc::channel(4);
+			let handler = limit_stream(
+				{
+					let seen = seen.clone();
+					move |r, _| seen.lock().unwrap().push(r)
+				},
+				{
+					let c = control.clone();
+					move || c.load(SeqCst)
+				},
+				{
+					let h = host.clone();
+					move || h.load(SeqCst)
+				},
+				tx,
+			);
+			Rig { control, host, seen, handler: Box::new(handler), again }
+		}
+		fn ask(&mut self, r: StreamReq) {
+			(self.handler)(r, "127.0.0.1:1".parse().unwrap());
+		}
+		fn last(&self) -> StreamReq {
+			self.seen.lock().unwrap().last().unwrap().clone()
+		}
+		async fn queued(&mut self) -> Option<StreamReq> {
+			tokio::time::timeout(POLL * 4, self.again.recv()).await.ok().flatten()
+		}
+	}
+
+	#[tokio::test]
+	async fn control_decides_what_reaches_the_host() {
+		let mut rig = Rig::new(true);
+		rig.ask(req());
+		assert_eq!(rig.last(), req(), "with control nothing changes");
+		// Taken away: the same request comes back and loses its host part.
+		rig.control.store(false, SeqCst);
+		let r = rig.queued().await.expect("revoking carries the request out again");
+		rig.ask(r);
+		assert_eq!(rig.last(), limited());
+		assert!(rig.queued().await.is_none(), "once per change");
+		// A quality change of the client keeps working and stays limited.
+		rig.ask(StreamReq { bitrate_kbps: 5000, ..req() });
+		assert_eq!(rig.last(), StreamReq { bitrate_kbps: 5000, ..limited() });
+		// The host re-issues the stored (limited) request: the client's own is not forgotten.
+		rig.host.store(true, SeqCst);
+		rig.ask(limited());
+		rig.host.store(false, SeqCst);
+		rig.control.store(true, SeqCst);
+		let r = rig.queued().await.expect("giving control carries it out in full");
+		// A newer request of the client overtakes the queued copy: it must win.
+		rig.ask(StreamReq { bitrate_kbps: 8000, ..req() });
+		rig.ask(r);
+		assert_eq!(rig.last(), StreamReq { bitrate_kbps: 8000, ..req() });
+	}
+
+	#[tokio::test]
+	async fn a_request_that_leaves_the_host_alone_is_not_repeated() {
+		let mut rig = Rig::new(true);
+		rig.ask(limited());
+		rig.control.store(false, SeqCst);
+		assert!(rig.queued().await.is_none());
+	}
+
+	#[tokio::test]
+	async fn queued_data_is_dropped_when_control_goes() {
+		let control = Arc::new(AtomicBool::new(true));
+		let (tx, rx) = mpsc::channel(256);
+		let mut out = gate_outbound(rx, {
+			let c = control.clone();
+			move || c.load(SeqCst)
+		});
+		tx.send(DataMsg::Clipboard("first".into())).await.unwrap();
+		assert!(matches!(out.recv().await, Some(DataMsg::Clipboard(t)) if t == "first"));
+		control.store(false, SeqCst);
+		for i in 0..100 {
+			tx.send(DataMsg::Clipboard("secret".into())).await.unwrap();
+			tx.send(DataMsg::FileChunk { id: 7, index: i, data: vec![1] }).await.unwrap();
+		}
+		let file = pulsar_core::service::FsEntry { name: "a.txt".into(), dir: false, size: 1, sentinel: false };
+		tx.send(DataMsg::FsEntries { path: "docs".into(), entries: vec![file] }).await.unwrap();
+		tx.send(DataMsg::FileEnd { id: 7 }).await.unwrap();
+		tx.send(DataMsg::Chat("hi".into())).await.unwrap();
+		match out.recv().await {
+			Some(DataMsg::FsEntries { path, entries }) => {
+				assert_eq!(path, "docs");
+				assert!(entries.len() == 1 && entries[0].sentinel);
+			}
+			m => panic!("{m:?}"),
+		}
+		assert!(matches!(out.recv().await, Some(DataMsg::FileEnd { id: 7 })));
+		assert!(matches!(out.recv().await, Some(DataMsg::Chat(_))));
+		control.store(true, SeqCst);
+		tx.send(DataMsg::Clipboard("again".into())).await.unwrap();
+		assert!(matches!(out.recv().await, Some(DataMsg::Clipboard(t)) if t == "again"));
+		// The session ends: the senders see their queue closed, idle or not.
+		drop(out);
+		tokio::time::timeout(Duration::from_secs(5), tx.closed()).await.expect("queue closed");
+	}
+}

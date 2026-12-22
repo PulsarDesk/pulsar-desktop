@@ -5102,6 +5102,10 @@ pub(super) fn make_on_file(
 	}
 	let mut xfers: std::collections::HashMap<u32, Reasm> = std::collections::HashMap::new();
 	move |m: DataMsg| match m {
+		DataMsg::FileBegin { .. } if !allowed() => {
+			xfers.clear();
+			crate::fs_browse::refuse_upload(&app_h, sid);
+		}
 		_ if !allowed() => xfers.clear(),
 		DataMsg::FileBegin {
 			id,

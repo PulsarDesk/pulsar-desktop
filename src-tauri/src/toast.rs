@@ -31,7 +31,8 @@ const LIFETIME: Duration = Duration::from_secs(7);
 /// (macOS: the input capture needs the Accessibility permission), `pad-off` (a client
 /// controller got no virtual pad here — `name` holds the cause), `input-off` (the client's
 /// mouse / keyboard cannot reach this host — `name` holds the cause, a click fixes what can be
-/// fixed: input_notice::fix), `input-on` (that fix worked); the file manager has no remote delete/rename yet, so
+/// fixed: input_notice::fix), `input-on` (that fix worked), `guess-2fa` (`name` = how many wrong
+/// codes; stays until closed); the file manager has no remote delete/rename yet, so
 /// `file-del` / `file-mod` are reserved.
 #[derive(Clone, Serialize)]
 pub(crate) struct Toast {
@@ -103,6 +104,23 @@ pub(crate) fn connected(app: &AppHandle, name: &str) {
 /// A client connected without the post-quantum upgrade (an older Pulsar); `text` says so.
 pub(crate) fn not_pq(app: &AppHandle, text: String) {
 	push(app, "pq-off", text, String::new(), None);
+}
+
+/// Somebody is guessing 2FA codes (`wrong` in the last day). Nobody may be at this machine, so
+/// the notice stays until it is closed; a new one replaces the old (the caller limits how often).
+pub(crate) fn guessing(app: &AppHandle, wrong: usize) {
+	TOASTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.kind != "guess-2fa");
+	insert(app, Toast {
+		id: 0,
+		kind: "guess-2fa",
+		name: wrong.to_string(),
+		peer: String::new(),
+		path: None,
+		chat_peer: None,
+		input: None,
+		call: None,
+		since: 0,
+	});
 }
 
 /// A connected client's controller could not get a virtual pad on this host; `text` is the

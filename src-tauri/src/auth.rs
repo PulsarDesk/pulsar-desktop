@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use self::throttle::Secret;
 use crate::events::{AuthPrompt, SessionEvent};
 use crate::state::AppState;
+use crate::twofa::CodeCheck;
 
 /// Constant-time secret equality for the connect/one-time passwords.
 ///
@@ -66,10 +67,17 @@ pub(crate) mod throttle {
 		}
 	}
 
-	/// One more guess per this long once a budget is empty: 288 a day. For a 2FA code (three
-	/// of a million are valid at a time) that is under 0.1 % a day, and when an attack stops
-	/// the next guess is at most this far away.
+	/// One more guess per this long once a budget is empty: 288 a day.
 	const REFILL: Duration = Duration::from_secs(300);
+	/// 2FA codes: after [`SLOW_AFTER`] wrong ones within [`DAY`] only one more per hour, until
+	/// they are a day old. Three of a million codes are valid at a time, so guessing without a
+	/// pause gets in with a chance under 0.01 % a day, under 3 % a year. When it stops, the next guess of a device
+	/// this host does not know is at most an hour away.
+	const REFILL_SLOW: Duration = Duration::from_secs(3600);
+	const SLOW_AFTER: usize = 20;
+	/// The host user is told at this many wrong 2FA codes within a day, once a day.
+	const ALERT_AFTER: usize = 10;
+	const DAY: Duration = Duration::from_secs(86_400);
 
 	/// Whom a guess is counted against.
 	#[derive(Clone, Debug)]
@@ -94,6 +102,8 @@ pub(crate) mod throttle {
 	struct Budget {
 		left: u32,
 		at: Instant,
+		/// When the guesses of the last [`DAY`] were paid for (right ones are taken out again).
+		wrong: Vec<Instant>,
 	}
 
 	/// Per secret: one budget for all strangers (`""`), one per known device. An attacker
@@ -114,22 +124,44 @@ pub(crate) mod throttle {
 		let mut g = BUDGETS.lock().unwrap();
 		let b = g
 			.entry(budget_key(secret, src))
-			.or_insert(Budget { left: secret.burst(), at: now });
-		let steps = (now.saturating_duration_since(b.at).as_secs() / REFILL.as_secs()) as u32;
+			.or_insert(Budget { left: secret.burst(), at: now, wrong: Vec::new() });
+		b.wrong.retain(|t| now.saturating_duration_since(*t) < DAY);
+		let slow = secret == Secret::Totp && b.wrong.len() >= SLOW_AFTER;
+		let refill = if slow { REFILL_SLOW } else { REFILL };
+		let steps = (now.saturating_duration_since(b.at).as_secs() / refill.as_secs()) as u32;
 		b.left = b.left.saturating_add(steps).min(secret.burst());
-		b.at = if b.left == secret.burst() { now } else { b.at + REFILL * steps };
+		b.at = if b.left == secret.burst() { now } else { b.at + refill * steps };
 		if b.left == 0 {
 			tracing::warn!(?secret, "auth throttle: too many wrong guesses overall — not checking this one");
 			return false;
 		}
 		b.left -= 1;
+		b.wrong.push(now);
 		true
+	}
+
+	/// After a wrong 2FA code: how many there were in the last day, when the host user should
+	/// hear about it now.
+	pub(crate) fn totp_alert(src: &Source) -> Option<usize> {
+		static TOLD: Mutex<Option<Instant>> = Mutex::new(None);
+		totp_alert_at(src, Instant::now(), &TOLD)
+	}
+
+	pub(super) fn totp_alert_at(src: &Source, now: Instant, told: &Mutex<Option<Instant>>) -> Option<usize> {
+		let wrong = BUDGETS.lock().unwrap().get(&budget_key(Secret::Totp, src))?.wrong.len();
+		let mut told = told.lock().unwrap();
+		if wrong < ALERT_AFTER || told.is_some_and(|t| now.saturating_duration_since(t) < DAY) {
+			return None;
+		}
+		*told = Some(now);
+		Some(wrong)
 	}
 
 	/// The guess was right: give it back.
 	pub(crate) fn give_back(secret: Secret, src: &Source) {
 		if let Some(b) = BUDGETS.lock().unwrap().get_mut(&budget_key(secret, src)) {
 			b.left = (b.left + 1).min(secret.burst());
+			b.wrong.pop();
 		}
 	}
 
@@ -481,11 +513,16 @@ pub(crate) mod preauth {
 		g.remove(pubkey).is_some()
 	}
 
-	/// Drop the recent-auth grace for this device (its pairing was revoked or removed): a
-	/// reconnect within [`RECENT_TTL`] must authenticate again. Live sessions keep their
-	/// refcount — kicking them is the Connections window's job.
+	/// Drop the recent-auth grace for this device (it removed its own pairing): a reconnect
+	/// within [`RECENT_TTL`] must authenticate again. Live sessions keep their refcount.
 	pub(crate) fn forget_recent(pubkey: &[u8; 32]) {
 		RECENT.lock().unwrap().remove(pubkey);
+	}
+
+	/// The host user revoked this device: nothing it has lets a new session in.
+	pub(crate) fn forget(pubkey: &[u8; 32]) {
+		PREAUTHED.lock().unwrap().remove(pubkey);
+		forget_recent(pubkey);
 	}
 
 	/// go_online re-run hook: a fresh serve loop has no live sessions, so clear the set
@@ -1068,6 +1105,7 @@ const TOTP_MAX_TRIES: u32 = 5;
 /// a message it cannot read). Returns whether the code was right.
 pub(crate) async fn host_totp(
 	session: &mut pulsar_core::Session,
+	app: &AppHandle,
 	secret: &str,
 	peer: &str,
 	src: &throttle::Source,
@@ -1100,14 +1138,23 @@ pub(crate) async fn host_totp(
 					tracing::warn!(%peer, "2FA: throttled — rejecting");
 					return false;
 				}
-				if pulsar_core::totp::code_valid_now(secret, &code) {
-					tracing::info!(%peer, "2FA: code accepted");
+				let check = crate::twofa::check_code(secret, &code);
+				if check != CodeCheck::Wrong {
 					throttle::refund(src);
 					throttle::give_back(Secret::Totp, src);
+				}
+				if check == CodeCheck::Right {
+					tracing::info!(%peer, "2FA: code accepted");
 					return true;
 				}
+				// A used code is no guess, but the client hears the same: ask for another one.
 				wrong += 1;
-				tracing::info!(%peer, wrong, "2FA: wrong code");
+				tracing::info!(%peer, wrong, ?check, "2FA: code not accepted");
+				if check == CodeCheck::Wrong {
+					if let Some(n) = throttle::totp_alert(src) {
+						crate::toast::guessing(app, n);
+					}
+				}
 				if wrong >= TOTP_MAX_TRIES {
 					return false;
 				}
@@ -1278,6 +1325,45 @@ mod tests {
 		}
 	}
 
+	/// Guessing without a pause gets about one 2FA code an hour, the host user hears of it once a
+	/// day, and a quiet day brings the full budget back.
+	#[test]
+	fn sustained_2fa_guessing_slows_down_and_alerts_once_a_day() {
+		let now = Instant::now();
+		let told = Mutex::new(None);
+		// A budget of its own (the strangers' one belongs to the test above).
+		let src = &Source::new("guesser", Some(&[11; 32]));
+		let (mut day1, mut rest, mut alerts) = (0, 0, Vec::new());
+		for minute in 0..30 * 1440u64 {
+			let at = now + Duration::from_secs(minute * 60);
+			if throttle::take_at(Secret::Totp, src, at) {
+				*(if minute < 1440 { &mut day1 } else { &mut rest }) += 1;
+				alerts.extend(throttle::totp_alert_at(src, at, &told));
+			}
+		}
+		assert!((40..=45).contains(&day1), "{day1}");
+		assert!(rest <= 29 * 25, "{rest}");
+		assert_eq!(alerts[0], 10);
+		assert!((29..=30).contains(&alerts.len()), "{}", alerts.len());
+		let later = now + Duration::from_secs(32 * 86_400);
+		assert_eq!((0..100).filter(|_| throttle::take_at(Secret::Totp, src, later)).count(), 10);
+	}
+
+	/// A few typos do not raise the alarm, and right codes do not count.
+	#[test]
+	fn typos_do_not_alert() {
+		let (now, told) = (Instant::now(), Mutex::new(None));
+		let src = &Source::new("owner", Some(&[12; 32]));
+		for _ in 0..50 {
+			assert!(throttle::take_at(Secret::Totp, src, now));
+			throttle::give_back(Secret::Totp, src);
+		}
+		for _ in 0..9 {
+			assert!(throttle::take_at(Secret::Totp, src, now));
+			assert_eq!(throttle::totp_alert_at(src, now, &told), None);
+		}
+	}
+
 	/// A known device's lockout does not depend on what others do under its address.
 	#[test]
 	fn known_device_is_not_locked_out_by_its_address() {
@@ -1313,6 +1399,12 @@ mod tests {
 		preauth::set_view_only(&key, true);
 		assert!(preauth::view_only(&key));
 		preauth::forget_recent(&key);
+		assert!(!preauth::is_authorized(&key));
+		// Revoking also ends what a live session gives its device.
+		preauth::add(key, false);
+		preauth::forget_recent(&key);
+		assert!(preauth::is_authorized(&key));
+		preauth::forget(&key);
 		assert!(!preauth::is_authorized(&key));
 	}
 }

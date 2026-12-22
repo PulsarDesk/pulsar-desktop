@@ -54,6 +54,33 @@ pub(crate) fn set_muted(key: &str, muted: bool) {
 	}
 }
 
+/// The session's `on_audio_app_mute`. Left-out apps are host-wide, so a client without control
+/// (`allowed` says no) changes nothing; it gets the unchanged list back, so its menu shows that.
+pub(crate) fn make_on_mute(
+	out: tokio::sync::mpsc::Sender<DataMsg>,
+	allowed: impl Fn() -> bool + Send + 'static,
+) -> impl FnMut(String, bool) + Send + 'static {
+	let mut told: Option<std::time::Instant> = None;
+	move |key, muted| {
+		if !supported() {
+			return;
+		}
+		if allowed() {
+			set_muted(&key, muted);
+			return;
+		}
+		tracing::info!("app sound change refused: this client has no control");
+		// Listing the apps costs a scan of the audio sessions: not per message of a flood.
+		if told.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250)) {
+			told = Some(std::time::Instant::now());
+			let out = out.clone();
+			tokio::task::spawn_blocking(move || {
+				let _ = out.try_send(DataMsg::AudioApps(app_list()));
+			});
+		}
+	}
+}
+
 /// The left-out executables (lower case).
 pub(crate) fn muted() -> BTreeSet<String> {
 	MUTED.lock().unwrap_or_else(|e| e.into_inner()).clone()

@@ -133,6 +133,7 @@ export type PulsarToast = {
 	 * `input-off`: a client's mouse / keyboard cannot reach this host (`name` = the cause;
 	 * click = fix it where possible: macOS Accessibility, Linux uinput udev rule).
 	 * `input-on`: that fix worked (`name` = what was done).
+	 * `guess-2fa`: somebody is guessing 2FA codes (`name` = wrong codes in 24 h); stays until closed.
 	 * `chat-in`: a chat line while the chat is not on screen (`name` = the text, `peer` = who;
 	 * click = open the chat).
 	 * `connected`: a remote session started and the Connections window stayed in the taskbar
@@ -147,6 +148,7 @@ export type PulsarToast = {
 		| 'kbd-perm'
 		| 'pad-off'
 		| 'pq-off'
+		| 'guess-2fa'
 		| 'input-off'
 		| 'input-on'
 		| 'chat-in'

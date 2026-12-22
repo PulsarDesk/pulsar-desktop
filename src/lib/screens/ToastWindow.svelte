@@ -57,7 +57,7 @@
 				? 'x'
 				: k === 'kbd-perm'
 					? 'keyboard'
-					: k === 'pq-off'
+					: k === 'pq-off' || k === 'guess-2fa'
 						? 'shield'
 						: k === 'pad-off'
 						? 'gaming'
@@ -106,6 +106,8 @@
 					? t('toast.kbd-perm-open')
 					: n.kind === 'pad-off' || n.kind === 'pq-off' || n.kind === 'input-off' || n.kind === 'input-on'
 						? n.name
+						: n.kind === 'guess-2fa'
+							? t('toast.guess-2fa-body', { n: n.name })
 						: n.kind === 'chat-in'
 							? t('toast.chat-open')
 							: n.kind === 'connected'
@@ -116,7 +118,7 @@
 				if (e.key === 'Enter' || e.key === ' ') api.toastOpen(n.id).catch(() => {});
 			}}
 		>
-			<span class="ic" class:del={n.kind === 'file-del' || n.kind === 'pq-off' || n.kind === 'pad-off' || n.kind === 'input-off' || n.kind === 'call-missed' || n.kind === 'call-declined' || n.kind === 'call-noanswer'}><Icon name={icon(n.kind)} size={16} /></span>
+			<span class="ic" class:del={n.kind === 'file-del' || n.kind === 'pq-off' || n.kind === 'guess-2fa' || n.kind === 'pad-off' || n.kind === 'input-off' || n.kind === 'call-missed' || n.kind === 'call-declined' || n.kind === 'call-noanswer'}><Icon name={icon(n.kind)} size={16} /></span>
 			<div class="txt">
 				{#if n.kind === 'chat-in'}
 					<div class="ttl">{n.peer || t('toast.chat-in')}</div>
@@ -126,7 +128,7 @@
 					<div class="nm">{n.peer || t('home.remoteDevice')}</div>
 				{:else}
 					<div class="ttl">{t(`toast.${n.kind}`)}</div>
-					<div class="nm" class:wrap={n.kind === 'pad-off' || n.kind === 'pq-off' || n.kind === 'input-off' || n.kind === 'input-on'}>{n.kind === 'kbd-perm' ? t('toast.kbd-perm-body') : n.name}</div>
+					<div class="nm" class:wrap={n.kind === 'pad-off' || n.kind === 'pq-off' || n.kind === 'guess-2fa' || n.kind === 'input-off' || n.kind === 'input-on'}>{n.kind === 'kbd-perm' ? t('toast.kbd-perm-body') : n.kind === 'guess-2fa' ? t('toast.guess-2fa-body', { n: n.name }) : n.name}</div>
 					{#if n.peer}<div class="sub">{t('toast.from', { peer: n.peer })}</div>{/if}
 				{/if}
 			</div>
