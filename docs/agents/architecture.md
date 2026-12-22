@@ -172,13 +172,19 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   the host user gets a toast that stays until closed (`toast::guessing`, once a day). A 2FA
   code lets one session in (`twofa::check_code`); for 90 s after it the same device key is not
   asked again (`twofa::proved`: in memory, not renewed by use, dropped on revoke, unpair, host
-  disconnect and a changed 2FA setting). Devices that are paired, or proved the connect password / 2FA
+  disconnect and a changed access setting). Devices that are paired, or proved the connect password / 2FA
   here before (`known_clients.json`, grants no access), have counters of their own, so
   others cannot lock them out. "Disconnect" on a session also drops its device's 90 s pre-auth
   and 2FA grace (`auth::disconnect`): the next session authenticates again, unless the device is
   paired or the host is unattended. The one-time password stays usable when the connect
   password's budget is empty. With all 3 popup slots taken, a new connection gets no popup but
   can still use a password (`popup_plan`).
+- **Changed access settings** (`access.rs`): when the owner changes or removes the connect password,
+  the one-time password (by hand, not its rotation after a use), unattended access or 2FA, every
+  90 s pre-auth and 2FA grace ends, also the one of a live session (it goes on, but a second pane or
+  a reconnect authenticates again). A session still being let in is refused when what let it in no
+  longer counts (`access::enter`). Paired devices stay. Write these settings only through
+  `access::change`.
 - **Without control** (`ConnInfo::view_only`: "Allow without control", "Start new connections
   without control", Connections window): the host drops input AND refuses files, clipboard
   (both ways), game launch, reverse direction and leaving apps out of the audio, read per

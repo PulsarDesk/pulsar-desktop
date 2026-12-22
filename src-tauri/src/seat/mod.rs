@@ -313,13 +313,14 @@ impl SeatHost for AppSeatHost {
 		}
 		*c.relay_key.lock().unwrap() = s.relay_key.clone();
 		let st = self.app.state::<AppState>();
-		let mut cfg = st.config.lock().unwrap();
-		// The persistent connect password is read per connection: a change applies live.
-		cfg.connect_password = s.connect_password.clone().unwrap_or_default();
-		if let Some(k) = &s.relay_key {
-			let relay = cfg.relay.clone();
-			cfg.set_relay_key(&relay, Some(k.clone()));
-		}
+		crate::access::change(&st.config, |cfg| {
+			// The persistent connect password is read per connection: a change applies live.
+			cfg.connect_password = s.connect_password.clone().unwrap_or_default();
+			if let Some(k) = &s.relay_key {
+				let relay = cfg.relay.clone();
+				cfg.set_relay_key(&relay, Some(k.clone()));
+			}
+		});
 		Ok(())
 	}
 
@@ -327,10 +328,7 @@ impl SeatHost for AppSeatHost {
 		let cx = ctx().ok_or_else(|| WireErr::new("internal", "not in seat mode"))?;
 		let key = cx.relay_key.lock().unwrap().clone();
 		let st = self.app.state::<AppState>();
-		let mut changed = {
-			let mut cfg = st.config.lock().unwrap();
-			merge_config(&mut cfg, &c, key.as_deref())?
-		};
+		let mut changed = crate::access::change(&st.config, |cfg| merge_config(cfg, &c, key.as_deref()))?;
 		*cx.display_name.lock().unwrap() = c.display_name.clone();
 		if cx.lan_discovery.swap(c.lan_discovery, Ordering::Relaxed) != c.lan_discovery {
 			changed.push("lan_discovery");
@@ -424,7 +422,7 @@ impl SeatHost for AppSeatHost {
 
 	fn otp(&self, rotate: bool) -> Result<String, WireErr> {
 		if rotate {
-			crate::commands::rotate_session_password(&self.app);
+			crate::commands::rotate_session_password(&self.app, true);
 		}
 		let pw = crate::commands::current_otp(&self.app);
 		if pw.is_empty() {

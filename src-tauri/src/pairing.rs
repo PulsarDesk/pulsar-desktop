@@ -807,6 +807,7 @@ mod tests {
 	/// control: it is not.
 	#[test]
 	fn a_block_set_before_pairing_is_stored_with_it() {
+		let _g = crate::access::test_lock();
 		use crate::auth::preauth;
 		let p = tmp("block-first");
 		let key = |n: u8| [n; 32];
@@ -952,6 +953,7 @@ mod tests {
 	/// Two devices behind one address (or relay id): the code of one does not cover the other.
 	#[test]
 	fn a_recent_code_covers_only_the_key_that_sent_it() {
+		let _g = crate::access::test_lock();
 		use crate::twofa::{forget_proof, note_proof};
 		let (a, b) = (Some(([0xA1; 32], None)), Some(([0xB1; 32], None)));
 		let all = [AuthVia::Unattended, AuthVia::Paired, AuthVia::Password];

@@ -14,6 +14,7 @@
 
 use tauri::{Emitter, Manager, WindowEvent};
 
+mod access;
 mod adapt_memory;
 mod audio_devices;
 mod audio_io;

@@ -1000,12 +1000,11 @@ pub(crate) async fn bring_online(
 				// captured bool would be stale and new connections would still bypass
 				// auth.  Symmetrically, enabling unattended access while online would
 				// still demand a password until a reconnect.
-				let require_auth = !app_h
-					.state::<AppState>()
-					.config
-					.lock()
-					.unwrap()
-					.unattended_access;
+				let (require_auth, access_changes) = {
+					let st = app_h.state::<AppState>();
+					let cfg = st.config.lock().unwrap();
+					(!cfg.unattended_access, crate::access::changes(&cfg))
+				};
 				// If auth just became required but no OTP exists yet (because
 				// unattended_access was ON when go_online ran, so we set the password
 				// to ""), lazily generate one now and emit it so the Home screen can
@@ -1059,7 +1058,9 @@ pub(crate) async fn bring_online(
 					paired || crate::pairing::is_known(&app_h, k) || crate::pairing::is_paired(&app_h, k, peer_pq.as_ref())
 				});
 				let src = crate::auth::throttle::Source::new(&peer, known.as_ref());
-				let mut fixed_password = false;
+				// The password that let it in, and the connect password it was checked against.
+				let mut proof: Option<crate::access::Proof> = None;
+				let mut custom_pw = String::new();
 				let gate = crate::pairing::gate(
 					require_auth,
 					preauthorized,
@@ -1073,7 +1074,7 @@ pub(crate) async fn bring_online(
 					tracing::warn!(%peer, "auth throttled: rejecting without prompt");
 					false
 				} else if gate == crate::pairing::Gate::Challenge {
-					let custom_pw = app_h
+					custom_pw = app_h
 						.state::<crate::state::AppState>()
 						.config
 						.lock()
@@ -1086,8 +1087,8 @@ pub(crate) async fn bring_online(
 					// guess is counted (an attacker could send one and go silent), the empty
 					// probe ("I have no password yet") is not.
 					match crate::auth::check_password(&mut session, &app_h, provided, &src, &custom_pw).await {
-						crate::auth::PwCheck::Accepted { fixed } => {
-							fixed_password = fixed;
+						crate::auth::PwCheck::Accepted(p) => {
+							proof = Some(p);
 							true
 						}
 						crate::auth::PwCheck::Locked => {
@@ -1107,7 +1108,7 @@ pub(crate) async fn bring_online(
 								peer_pubkey.as_ref(),
 							)
 							.await;
-							fixed_password = outcome.fixed_password;
+							proof = outcome.proof;
 							approved_view_only = outcome.view_only;
 							by_operator = outcome.by_operator;
 							outcome.approved
@@ -1127,27 +1128,28 @@ pub(crate) async fn bring_online(
 					_ if by_operator => crate::pairing::AuthVia::Operator,
 					_ => crate::pairing::AuthVia::Password,
 				};
-				let totp_secret = app_h.state::<AppState>().config.lock().unwrap().totp_secret.clone();
+				let (totp_secret, totp_changes) = {
+					let st = app_h.state::<AppState>();
+					let cfg = st.config.lock().unwrap();
+					(cfg.totp_secret.clone(), crate::access::changes(&cfg))
+				};
 				// Not again right after this device's key sent a code.
 				let device = peer_pubkey.map(|k| (k, peer_pq));
 				// Since when this session rests on what its device did before (pre-auth, a recent
-				// 2FA code) instead of proving it itself; checked again once it is listed.
-				let mut trusted_since = (gate == crate::pairing::Gate::PreAuth && !reverse_back).then_some(auth_began);
+				// 2FA code) instead of proving it itself; checked again once it is listed. With the
+				// count of `access::changes` then.
+				let mut trusted_since =
+					(gate == crate::pairing::Gate::PreAuth && !reverse_back).then_some((auth_began, access_changes));
 				let totp_check = std::time::Instant::now();
 				let totp = crate::pairing::asks_totp(auth_via, &totp_secret, device);
 				if !totp && crate::pairing::needs_totp(auth_via, !totp_secret.is_empty()) {
-					trusted_since = Some(totp_check);
+					trusted_since = Some((totp_check, totp_changes));
 				}
 				let approved = if approved && totp {
 					crate::auth::host_totp(&mut session, &app_h, &totp_secret, &peer, &src, device).await
 				} else {
 					approved
 				};
-				if approved && auth_via == crate::pairing::AuthVia::Paired {
-					if let Some(pk) = peer_pubkey.as_ref() {
-						crate::pairing::touch(&app_h, pk, peer_pq.as_ref());
-					}
-				}
 				// Without control from the start? See `control::Start`.
 				let start = || {
 					let s = control::Start {
@@ -1163,21 +1165,41 @@ pub(crate) async fn bring_online(
 					};
 					(s.view_only(), s.by_hand())
 				};
+				// Same-host co-op: mark this DEVICE authorized so a subsequent same-pubkey
+				// session (2nd pane) skips the OTP + popup. Only on password-gated hosts —
+				// unattended (!require_auth) hosts auto-allow and don't need pre-auth. The
+				// matching `preauth::remove` runs on this session's teardown (both paths).
+				// Refused when the owner changed the access settings meanwhile and what let this
+				// session in no longer counts.
+				let approved = approved && {
+					let (view_only, blocked) = start();
+					let by = crate::access::LetIn {
+						via: auth_via,
+						proof,
+						connect_password: &custom_pw,
+						totp_secret: &totp_secret,
+						inherited: trusted_since.map(|(_, changes)| changes),
+					};
+					let entered = crate::access::enter(&app_h.state::<AppState>().config, &by, || {
+						if let Some(pk) = peer_pubkey.filter(|_| require_auth) {
+							crate::auth::preauth::add(pk, sid, view_only, blocked);
+						}
+					});
+					if !entered {
+						tracing::info!(%peer, "the access settings changed while this session was being let in");
+					}
+					entered
+				};
+				if approved && auth_via == crate::pairing::AuthVia::Paired {
+					if let Some(pk) = peer_pubkey.as_ref() {
+						crate::pairing::touch(&app_h, pk, peer_pq.as_ref());
+					}
+				}
 				if approved {
 					crate::auth::throttle::clear(&src);
 					// Every factor passed: this device keeps its own guess budget from now on.
-					if let Some(k) = peer_pubkey.as_ref().filter(|_| fixed_password || totp) {
+					if let Some(k) = peer_pubkey.as_ref().filter(|_| proof == Some(crate::access::Proof::Fixed) || totp) {
 						crate::pairing::note_known(&app_h, k);
-					}
-					// Same-host co-op: mark this DEVICE authorized so a subsequent same-pubkey
-					// session (2nd pane) skips the OTP + popup. Only on password-gated hosts —
-					// unattended (!require_auth) hosts auto-allow and don't need pre-auth. The
-					// matching `preauth::remove` runs on this session's teardown (both paths).
-					if require_auth {
-						if let Some(pk) = peer_pubkey {
-							let (view_only, blocked) = start();
-							crate::auth::preauth::add(pk, sid, view_only, blocked);
-						}
 					}
 				}
 				if !approved {
@@ -1296,7 +1318,7 @@ pub(crate) async fn bring_online(
 				crate::pairing::end_if_revoked(&app_h, peer_pubkey.as_ref(), auth_began);
 				// The same when the host user disconnected the device while this session was being let
 				// in on its earlier authentication.
-				if let (Some(k), Some(at)) = (&peer_pubkey, trusted_since) {
+				if let (Some(k), Some((at, _))) = (&peer_pubkey, trusted_since) {
 					if crate::auth::preauth::forgotten_since(k, at) {
 						tracing::info!(%peer, "device was disconnected meanwhile: ending its new session");
 						crate::auth::disconnect(&active, &incoming, sid);

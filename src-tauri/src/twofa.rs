@@ -114,7 +114,7 @@ pub(crate) fn forget_proof(key: &[u8; 32]) {
 	PROOFS.forget(key);
 }
 
-/// Ask every device again (the 2FA setting changed, or this host went offline).
+/// Ask every device again (an access setting changed, or this host went offline).
 pub(crate) fn forget_proofs() {
 	PROOFS.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }

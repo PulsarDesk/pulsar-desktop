@@ -53,10 +53,8 @@ pub(crate) async fn set_config(
 	// The one-time password can only be off while a connect password is set; removing the
 	// password turns it back on (the UI applies the same rule, this is the backstop).
 	config.enforce_otp_rule();
-	let old = std::mem::replace(&mut *state.config.lock().unwrap(), config.clone());
-	if old.totp_secret != config.totp_secret {
-		crate::twofa::forget_proofs();
-	}
+	// New access settings also end what earlier logins still allow (see `access`).
+	crate::access::change(&state.config, |c| *c = config.clone());
 	// The one-time password follows the unattended / one-time-password switches at once.
 	sync_otp(&app);
 	// The LAN beacon follows the device name and the unattended switch at once (an unattended
@@ -268,12 +266,12 @@ pub(crate) async fn session_password(state: State<'_, AppState>) -> Result<Strin
 /// one-time password switched off).
 #[tauri::command]
 pub(crate) async fn new_password(state: State<'_, AppState>) -> Result<String, String> {
-	let pw = if state.config.lock().unwrap().otp_active() {
-		gen_password()
-	} else {
-		String::new()
-	};
-	*state.password.lock().unwrap() = pw.clone();
+	let cfg = state.config.lock().unwrap();
+	let pw = if cfg.otp_active() { gen_password() } else { String::new() };
+	let old = std::mem::replace(&mut *state.password.lock().unwrap(), pw.clone());
+	if !old.is_empty() {
+		crate::access::otp_replaced(&cfg);
+	}
 	Ok(pw)
 }
 
@@ -305,17 +303,22 @@ pub(crate) fn sync_otp(app: &AppHandle) {
 /// reconnect. NOT called for the persistent connect password (that one is
 /// intentionally reusable) — only when the rotating OTP was the credential that
 /// matched. No-op when no OTP is in use (unattended access or the one-time password
-/// switched off left it empty — no code to rotate).
-pub(crate) fn rotate_session_password(app: &AppHandle) {
+/// switched off left it empty — no code to rotate). `by_owner`: replaced by hand (the seat
+/// manager), which also ends the graces like [`new_password`].
+pub(crate) fn rotate_session_password(app: &AppHandle, by_owner: bool) {
 	use tauri::{Emitter, Manager};
 	let state = app.state::<AppState>();
 	let fresh = {
+		let cfg = state.config.lock().unwrap();
 		let mut g = state.password.lock().unwrap();
 		if g.is_empty() {
 			return; // no OTP in use (unattended / switched off) — nothing to rotate
 		}
 		let pw = gen_password();
 		*g = pw.clone();
+		if by_owner {
+			crate::access::otp_replaced(&cfg);
+		}
 		pw
 	};
 	// Reuse the existing UI refresh channel: the Home screen polls `session_password`,
@@ -344,12 +347,13 @@ pub(crate) fn current_otp(app: &AppHandle) -> String {
 /// Atomically compare-and-consume the one-time password: if `provided` matches
 /// the live OTP, rotate it under the same lock so that a concurrent task cannot
 /// also match the same value (eliminating the read→compare→rotate TOCTOU race).
-/// Returns `true` only for the one caller that actually performed the swap.
+/// Returns `Some` only for the one caller that actually performed the swap, with the count of
+/// `access::otp_changes` the code was good at.
 /// The persistent connect password is NOT handled here — only the rotating OTP.
-pub(crate) fn try_consume_otp(app: &AppHandle, provided: &str) -> bool {
+pub(crate) fn try_consume_otp(app: &AppHandle, provided: &str) -> Option<u64> {
 	use tauri::{Emitter, Manager};
 	let state = app.state::<AppState>();
-	let fresh = {
+	let (fresh, changes) = {
 		let mut g = state.password.lock().unwrap();
 		// The ONE-TIME password is shown as `uk66-379t` (lowercase, dash after the 4th char). Match
 		// it case- and dash-insensitively so the user can type `UK66379T` / `uk66 379t` / no dash and
@@ -357,15 +361,15 @@ pub(crate) fn try_consume_otp(app: &AppHandle, provided: &str) -> bool {
 		// adds no new valid codes (no entropy loss) and the per-peer/global throttle still applies.
 		// The PERSISTENT connect password is compared EXACTLY elsewhere (auth.rs) and is untouched.
 		if g.is_empty() || !crate::auth::secret_eq(&norm_otp(provided), &norm_otp(&g)) {
-			return false;
+			return None;
 		}
 		let pw = gen_password();
 		*g = pw.clone();
-		pw
+		(pw, crate::access::otp_changes())
 	};
 	let _ = app.emit("session-password", fresh);
 	crate::seat::otp_changed();
-	true
+	Some(changes)
 }
 
 /// Publish the host's games so connecting clients can list/launch them.

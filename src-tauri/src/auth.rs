@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 use tokio::sync::oneshot;
 
 use self::throttle::Secret;
+use crate::access::Proof;
 use crate::events::{AuthPrompt, SessionEvent};
 use crate::state::AppState;
 use crate::twofa::CodeCheck;
@@ -361,8 +362,8 @@ pub(crate) mod throttle {
 /// The result of [`check_password`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PwCheck {
-	/// Right; `fixed` = it was the connect password (else the one-time password, now used up).
-	Accepted { fixed: bool },
+	/// Right.
+	Accepted(Proof),
 	Wrong,
 	/// This source is locked out: nothing was checked.
 	Locked,
@@ -395,18 +396,18 @@ pub(crate) async fn check_password(
 	// attempts can never both use the same code.
 	let otp = crate::commands::current_otp(app);
 	let cred = attempt.verify(session, &otp, fixed).await;
-	let otp_used = cred == Credential::OneTime && crate::commands::try_consume_otp(app, &otp);
-	if crate::pairing::password_ok(cred, otp_used, !otp.is_empty() || paid) {
+	let otp_used = if cred == Credential::OneTime { crate::commands::try_consume_otp(app, &otp) } else { None };
+	if crate::pairing::password_ok(cred, otp_used.is_some(), !otp.is_empty() || paid) {
 		throttle::refund(src);
 		if paid {
 			throttle::give_back(Secret::Password, src);
 		}
-		return PwCheck::Accepted { fixed: cred == Credential::Fixed };
+		return PwCheck::Accepted(otp_used.map_or(Proof::Fixed, Proof::OneTime));
 	}
 	// Also count it against the source-independent limit of the one-time password: rotate it
 	// after enough TOTAL wrong guesses, whatever ids they came from.
 	if throttle::note_global_failure() {
-		crate::commands::rotate_session_password(app);
+		crate::commands::rotate_session_password(app, false);
 	}
 	PwCheck::Wrong
 }
@@ -549,7 +550,7 @@ pub(crate) mod preauth {
 		FORGOTTEN.lock().unwrap().get(pubkey).is_some_and(|t| *t >= at)
 	}
 
-	/// go_online re-run hook: a fresh serve loop has no live sessions, so clear the set
+	/// The owner changed the access settings (`access`). Also the go_online re-run hook: a fresh serve loop has no live sessions, so clear the set
 	/// (mirrors `reset_redirect_all`). Prevents a stranded pre-auth entry from a session
 	/// whose teardown was skipped by an abort surviving across reconnects.
 	pub(crate) fn clear_all() {
@@ -768,9 +769,9 @@ pub(crate) async fn respond_request(
 /// Result of [`race_host_auth`]: whether the connection was approved, and how.
 pub(crate) struct RaceOutcome {
 	pub approved: bool,
-	/// The connect password let it in (not the one-time password, which is already used up
-	/// and rotated here, nor a passwordless Allow).
-	pub fixed_password: bool,
+	/// The password that let it in (a one-time password is already used up and rotated here).
+	/// None for a passwordless Allow.
+	pub proof: Option<Proof>,
 	/// The operator picked "Allow view-only" — the session is accepted but starts
 	/// with control revoked. False for every non-popup path (password, auto-allow).
 	pub view_only: bool,
@@ -808,7 +809,7 @@ pub(crate) async fn race_host_auth(
 		);
 	}
 	if plan == PopupPlan::Refuse {
-		return RaceOutcome { approved: false, fixed_password: false, view_only: false, by_operator: false };
+		return RaceOutcome { approved: false, proof: None, view_only: false, by_operator: false };
 	}
 
 	let id = next_req.fetch_add(1, Ordering::SeqCst);
@@ -851,23 +852,23 @@ pub(crate) async fn race_host_auth(
 	let absolute_deadline = tokio::time::sleep(MAX_TOTAL);
 	tokio::pin!(absolute_deadline);
 
-	// (approved, fixed_password, view_only, by_operator)
-	let result: (bool, bool, bool, bool) = loop {
+	// (approved, proof, view_only, by_operator)
+	let result: (bool, Option<Proof>, bool, bool) = loop {
 		tokio::select! {
 			biased;
 			d = &mut rx => break match d {
-				Ok(dec) if dec.allow => (true, false, dec.view_only, true),
-				_ => (false, false, false, false),
+				Ok(dec) if dec.allow => (true, None, dec.view_only, true),
+				_ => (false, None, false, false),
 			},
 			// Idle timeout: client sent no useful message recently → deny.
 			_ = &mut idle_deadline => {
 				tracing::debug!(%peer, "auth: idle timeout — auto-denying");
-				break (false, false, false, false);
+				break (false, None, false, false);
 			}
 			// Absolute budget exhausted: deny regardless of activity.
 			_ = &mut absolute_deadline => {
 				tracing::warn!(%peer, "auth: absolute time budget exhausted — denying");
-				break (false, false, false, false);
+				break (false, None, false, false);
 			}
 			msg = recv_client_auth(session) => {
 				match msg {
@@ -880,10 +881,10 @@ pub(crate) async fn race_host_auth(
 						// connect password (Settings → Security) unlocks the session.
 						// The connect password is a snapshot: it is never rotated.
 						match check_password(session, app, attempt, src, custom_pw).await {
-							PwCheck::Accepted { fixed } => break (true, fixed, false, false),
-							PwCheck::Locked => break (false, false, false, false),
+							PwCheck::Accepted(proof) => break (true, Some(proof), false, false),
+							PwCheck::Locked => break (false, None, false, false),
 							PwCheck::Wrong if throttle::locked_out(src).is_some() => {
-								break (false, false, false, false);
+								break (false, None, false, false);
 							}
 							PwCheck::Wrong => {}
 						}
@@ -895,7 +896,7 @@ pub(crate) async fn race_host_auth(
 					// absolute deadline above is the only bound for a pure-keepalive
 					// attacker; the idle deadline auto-denies once keepalives stop.
 					ClientAuth::Keepalive => {}
-					ClientAuth::Gone => break (false, false, false, false),
+					ClientAuth::Gone => break (false, None, false, false),
 				}
 			}
 		}
@@ -910,7 +911,7 @@ pub(crate) async fn race_host_auth(
 	}
 	RaceOutcome {
 		approved: result.0,
-		fixed_password: result.1,
+		proof: result.1,
 		view_only: result.2,
 		by_operator: result.3,
 	}
@@ -1415,6 +1416,7 @@ mod tests {
 	/// A follow-up session of a device let in without control starts without control.
 	#[test]
 	fn preauth_remembers_view_only() {
+		let _g = crate::access::test_lock();
 		use super::preauth;
 		let key = [42; 32];
 		preauth::add(key, 1, true, false);
@@ -1439,6 +1441,7 @@ mod tests {
 	/// shortly after the last one ended by itself (network drop, client restart, library launch).
 	#[test]
 	fn preauth_covers_a_second_pane_and_a_quick_reconnect() {
+		let _g = crate::access::test_lock();
 		use super::preauth;
 		let key = [43; 32];
 		let began = Instant::now();
@@ -1455,6 +1458,7 @@ mod tests {
 	/// pane is left alone, and a session that authenticated since keeps its place.
 	#[test]
 	fn a_disconnected_device_must_authenticate_again() {
+		let _g = crate::access::test_lock();
 		use super::{disconnect, preauth};
 		use crate::state::{ConnInfo, ConnMode};
 		use std::collections::HashMap;
