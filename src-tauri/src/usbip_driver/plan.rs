@@ -6,6 +6,18 @@ use super::files::{Arch, FileSet, VERSION};
 /// The oldest Windows the filter's INF accepts (`10.0...18362`, version 1903).
 pub const MIN_BUILD: u32 = 18362;
 
+/// The device id Pulsar gives its controller: `ROOT\PULSAR_USBIP\0000`. The official installer,
+/// and programs that copy it, make `ROOT\USB\nnnn`, and Windows gives a freed number to the next
+/// one. With a name of our own, somebody else's controller can never be taken for ours.
+pub const NODE_NAME: &str = "PULSAR_USBIP";
+
+/// Whether this controller is one Pulsar created.
+pub fn is_ours(node: &str) -> bool {
+	let mut parts = node.split('\\');
+	parts.next().is_some_and(|p| p.eq_ignore_ascii_case("ROOT"))
+		&& parts.next().is_some_and(|p| p.eq_ignore_ascii_case(NODE_NAME))
+}
+
 /// How a setup or removal ended. The installers get [`code`](Self::code), the settings
 /// [`name`](Self::name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,13 +171,10 @@ pub struct Facts {
 }
 
 impl Facts {
-	/// Our controller, when it is there.
+	/// Our controller, when it is there. Its name says so, so a setup that died before it wrote
+	/// the record is recognised too.
 	pub fn our_node(&self) -> Option<&str> {
-		let ours = self.marker.as_ref()?.node.as_deref()?;
-		self.nodes
-			.iter()
-			.map(String::as_str)
-			.find(|n| n.eq_ignore_ascii_case(ours))
+		self.nodes.iter().map(String::as_str).find(|n| is_ours(n))
 	}
 }
 
@@ -198,7 +207,9 @@ pub fn setup(f: &Facts, repair: bool) -> Setup {
 			Err(o) => Setup::Refuse(o),
 		};
 	}
-	if f.our_node().is_none() {
+	// Nobody's but ours: a driver update goes to every controller on the PC, so with another
+	// program's next to ours it would change that one as well.
+	if f.our_node().is_none() || f.nodes.len() > 1 {
 		return if repair && !f.works {
 			Setup::Refuse(Outcome::OtherProgram)
 		} else {
@@ -248,7 +259,7 @@ pub enum Remove {
 
 /// When Pulsar is uninstalled and the user asked for the driver to go too.
 pub fn remove(f: &Facts) -> Remove {
-	if f.marker.is_none() {
+	if f.marker.is_none() && f.our_node().is_none() {
 		return Remove::Nothing;
 	}
 	if f.attached.unwrap_or(0) > 0 {
@@ -267,6 +278,19 @@ pub fn remove(f: &Facts) -> Remove {
 	Remove::All
 }
 
+/// How a removal ended. `left`: packages of ours are still in Windows; `refused`: Windows
+/// rejected deleting one. It finishes a removal it accepted at the next start, but nothing
+/// tries a refused one again, so that is never "after a restart".
+pub fn removed(left: bool, refused: bool, restart: bool) -> Outcome {
+	if left && (refused || !restart) {
+		Outcome::Failed
+	} else if restart {
+		Outcome::RestartNeeded
+	} else {
+		Outcome::Done
+	}
+}
+
 /// `a < b` for dotted versions; a missing or odd part counts as 0.
 pub fn older(a: &str, b: &str) -> bool {
 	let parse = |s: &str| -> Vec<u64> {
@@ -283,7 +307,7 @@ pub fn older(a: &str, b: &str) -> bool {
 mod tests {
 	use super::*;
 
-	const OURS: &str = r"ROOT\USB\0001";
+	const OURS: &str = r"ROOT\PULSAR_USBIP\0000";
 	const THEIRS: &str = r"ROOT\USB\0002";
 
 	/// A clean PC that can take the driver.
@@ -366,7 +390,7 @@ mod tests {
 		assert_eq!(setup(&busy, false), Setup::Nothing);
 		assert_eq!(remove(&busy), Remove::Keep(Outcome::InUse));
 		// Two devices, none of them ours; or ours is the only one: hands off.
-		let f2 = Facts { marker: None, ..f.clone() };
+		let f2 = Facts { nodes: vec![r"ROOT\USB\0000".into(), THEIRS.into()], ..f.clone() };
 		assert_eq!(setup(&f2, false), Setup::Nothing);
 		let f3 = Facts { nodes: vec![OURS.into()], ..f };
 		assert_eq!(setup(&f3, false), Setup::Nothing);
@@ -381,6 +405,43 @@ mod tests {
 		assert_eq!(remove(&f), Remove::Nothing);
 		let both = Facts { nodes: vec![OURS.into(), THEIRS.into()], ..installed(VERSION) };
 		assert_eq!(remove(&both), Remove::Keep(Outcome::OtherProgram));
+	}
+
+	#[test]
+	fn another_programs_controller_next_to_ours_is_never_updated() {
+		let f = Facts { nodes: vec![OURS.into(), THEIRS.into()], ..installed("0.9.7.9") };
+		assert_eq!(setup(&f, false), Setup::Nothing);
+		assert_eq!(setup(&f, true), Setup::Nothing);
+		let dead = Facts { works: false, attached: None, ..f };
+		assert_eq!(setup(&dead, false), Setup::Nothing);
+		assert_eq!(setup(&dead, true), Setup::Refuse(Outcome::OtherProgram));
+	}
+
+	/// Ours was removed (by the official uninstaller, say) and another program's controller got
+	/// the id the record still names.
+	#[test]
+	fn an_id_in_an_old_record_does_not_make_a_controller_ours() {
+		let mut f = Facts { nodes: vec![THEIRS.into()], ..installed("0.9.7.9") };
+		f.marker.as_mut().unwrap().node = Some(THEIRS.into());
+		assert_eq!(f.our_node(), None);
+		assert_eq!(setup(&f, false), Setup::Nothing);
+		assert_eq!(remove(&f), Remove::Keep(Outcome::OtherProgram));
+	}
+
+	#[test]
+	fn a_setup_that_died_before_its_record_is_still_ours() {
+		let f = Facts { marker: None, works: false, attached: None, ..installed(VERSION) };
+		assert_eq!(setup(&f, false), Setup::Nothing);
+		assert_eq!(setup(&f, true), Setup::Again);
+		assert_eq!(remove(&f), Remove::All);
+	}
+
+	#[test]
+	fn names_of_our_controller() {
+		assert!(is_ours(OURS) && is_ours(&OURS.to_lowercase()));
+		for id in [THEIRS, r"ROOT\PULSAR_USBIP2\0000", r"USB\PULSAR_USBIP\0000", "PULSAR_USBIP", ""] {
+			assert!(!is_ours(id), "{id}");
+		}
 	}
 
 	#[test]
@@ -419,6 +480,15 @@ mod tests {
 		// Our device is gone and another one is there.
 		let f = Facts { nodes: vec![THEIRS.into()], attached: None, ..installed(VERSION) };
 		assert_eq!(remove(&f), Remove::Keep(Outcome::OtherProgram));
+	}
+
+	#[test]
+	fn a_package_windows_refused_to_delete_is_not_gone_after_a_restart() {
+		assert_eq!(removed(false, false, false), Outcome::Done);
+		assert_eq!(removed(false, false, true), Outcome::RestartNeeded);
+		assert_eq!(removed(true, false, true), Outcome::RestartNeeded);
+		assert_eq!(removed(true, true, true), Outcome::Failed);
+		assert_eq!(removed(true, false, false), Outcome::Failed);
 	}
 
 	#[test]

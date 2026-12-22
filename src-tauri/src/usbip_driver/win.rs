@@ -678,9 +678,10 @@ fn create_node() -> Result<String, String> {
 		}
 		let l = DevList(l);
 		let mut d = devinfo();
+		// The name part of `ROOT\<name>\nnnn`, see `plan::NODE_NAME`.
 		if SetupDiCreateDeviceInfoW(
 			l.0,
-			wide("USB").as_ptr(),
+			wide(plan::NODE_NAME).as_ptr(),
 			&CLASS,
 			std::ptr::null(),
 			std::ptr::null_mut(),
@@ -715,7 +716,8 @@ fn create_node() -> Result<String, String> {
 	}
 }
 
-/// Put our package's driver on every device with our hardware id (there is only ours).
+/// Put our package's driver on every device with our hardware id. (`plan::setup` gets here only
+/// when there is no other one than ours.)
 fn update_driver(inf: &Path) -> Result<bool, String> {
 	let mut reboot: BOOL = 0;
 	let ok = unsafe {
@@ -803,13 +805,15 @@ fn install_checked(f: &Facts, dir: &Path) -> Result<bool, String> {
 
 	// 1. Hand both packages to Windows. It checks the signature here, before any device is
 	//    touched, so a refusal costs nothing.
-	let mut m = Marker { version: files::VERSION.into(), node: old.node.clone(), packages: vec![] };
+	let mut m = Marker { version: files::VERSION.into(), node: f.our_node().map(str::to_string), packages: vec![] };
 	let before: Vec<Option<String>> = infs.iter().map(|n| find_package(&sha(n))).collect();
 	let mut added = Vec::new();
 	for (n, before) in infs.iter().zip(&before) {
 		if let Err(e) = pnputil(&["/add-driver", &path(n)]) {
 			for p in &added {
-				delete_package(p);
+				if let Err(e) = delete_package(p) {
+					note!("{e}");
+				}
 			}
 			return Err(e);
 		}
@@ -867,8 +871,15 @@ fn install_checked(f: &Facts, dir: &Path) -> Result<bool, String> {
 			return Err(e);
 		}
 	}
-	for p in &stale {
-		restart |= delete_package(p);
+	// An old package that does not go stays in the record, for the next setup or removal.
+	for p in stale.iter() {
+		match delete_package(p) {
+			Ok(r) => restart |= r,
+			Err(e) => {
+				note!("{e}");
+				m.packages.push(p.clone());
+			}
+		}
 	}
 	write_marker(&m).map_err(|e| format!("writing the record: {e}"))?;
 	restart |= nodes()
@@ -878,15 +889,12 @@ fn install_checked(f: &Facts, dir: &Path) -> Result<bool, String> {
 }
 
 /// Delete a package Pulsar added, from Windows and from the devices that use it; whether a
-/// restart is needed. Never forced: a package in use stays.
-fn delete_package(p: &Package) -> bool {
+/// restart is needed. Never forced: a package in use stays, and that is an error.
+fn delete_package(p: &Package) -> Result<bool, String> {
 	if !package_is_ours(p) {
-		return false;
+		return Ok(false);
 	}
-	pnputil(&["/delete-driver", &p.oem, "/uninstall"]).unwrap_or_else(|e| {
-		note!("{e}");
-		false
-	})
+	pnputil(&["/delete-driver", &p.oem, "/uninstall"])
 }
 
 fn remove_our_node(id: &str) -> Outcome {
@@ -912,8 +920,8 @@ fn remove_our_node(id: &str) -> Outcome {
 }
 
 fn remove_all(f: &Facts) -> Outcome {
-	let Some(m) = &f.marker else { return Outcome::Nothing };
-	let mut restart = false;
+	let m = f.marker.clone().unwrap_or_default();
+	let (mut restart, mut refused) = (false, false);
 	if let Some(id) = f.our_node() {
 		match remove_node(id) {
 			Ok(r) => restart |= r,
@@ -925,24 +933,26 @@ fn remove_all(f: &Facts) -> Outcome {
 		}
 	}
 	for p in &m.packages {
-		restart |= delete_package(p);
+		match delete_package(p) {
+			Ok(r) => restart |= r,
+			Err(e) => {
+				note!("{e}");
+				refused = true;
+			}
+		}
 	}
 	let left: Vec<Package> = m.packages.iter().filter(|p| package_is_ours(p)).cloned().collect();
+	let o = plan::removed(!left.is_empty(), refused, restart);
 	if left.is_empty() {
 		delete_marker();
 	} else {
 		note!("still in Windows: {left:?}");
-		let _ = write_marker(&Marker { node: None, packages: left, ..m.clone() });
-		if !restart {
+		let _ = write_marker(&Marker { node: None, packages: left, ..m });
+		if o == Outcome::Failed {
 			note_setupapi_lines();
-			return Outcome::Failed;
 		}
 	}
-	if restart {
-		Outcome::RestartNeeded
-	} else {
-		Outcome::Done
-	}
+	o
 }
 
 /// Only one setup at a time on this PC (two installers, or "Repair" during an update).
@@ -1058,9 +1068,9 @@ pub(super) fn startup() {
 	}
 	drop(k);
 	if read_marker().is_some() && official() {
-		let f = facts();
-		if let Setup::RemoveOurNode(id) = plan::setup(&f, false) {
-			let Some(_lock) = Lock::take() else { return };
+		// Locked before looking: a setup that runs now changes what there is to see.
+		let Some(_lock) = Lock::take() else { return };
+		if let Setup::RemoveOurNode(id) = plan::setup(&facts(), false) {
 			note!("the official usbip-win2 is installed next to ours; removing our device {id}");
 			save_log(remove_our_node(&id));
 		}

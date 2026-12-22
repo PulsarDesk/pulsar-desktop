@@ -83,6 +83,9 @@ are `Outcome::code`. Rules:
   /add-driver` for both; install the filter (Windows restarts the USB hubs: mouse and keyboard
   can stop for a second or two); create the controller device; put the driver on it; wait until
   it answers. A failure takes the new device away again.
+- Our controller is `ROOT\PULSAR_USBIP\nnnn`. The official one is `ROOT\USB\nnnn`, a number Windows
+  gives again, so only the name tells ours from another program's. With another program's
+  controller next to ours nothing is updated: a driver update goes to all of them.
 - What was installed is written to `HKLM\SOFTWARE\Pulsar\UsbipDriver`: version, device id, the
   `oemNN.inf` names with their hashes (only packages that were not there before), and a log of
   the last run (`--usbip-status` prints it; the setupapi lines are in it).
