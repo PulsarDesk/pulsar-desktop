@@ -37,7 +37,8 @@ only on the client). Single files always get a number.
   `newcopy`, `cancel`). The text says that updating replaces files that differ, newer ones at the
   target too, and deletes nothing: keep that in every language.
 - No Files window on screen: a `file-ask` notice, one per session, that stays until the answer. A
-  click opens the window.
+  click opens the window. Closing or minimizing the window with a question open brings the notice
+  (`transfers::ask`), the end of the session takes it away.
 - It survives a restart. The next session with the device brings it back, with the notice.
 - The host may let a client update (`Config::overwrite`, `fs_browse::updatable_in`): below the
   folder the copy goes to, never Pulsar's own folders. When that folder is HOME or above it, not

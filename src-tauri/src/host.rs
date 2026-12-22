@@ -3011,7 +3011,7 @@ pub(crate) async fn bring_online(
 							.entry(peer.clone())
 							.or_insert((None, None))
 							.0 = Some(name.clone());
-						crate::transfers::set_name(crate::transfers::Side::Host, sid, &name);
+						crate::transfers::set_name(&app_h, crate::transfers::Side::Host, sid, &name);
 						let _ = app_h.emit("peer-name", (peer.clone(), name));
 					}
 				};

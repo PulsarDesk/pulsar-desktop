@@ -933,7 +933,7 @@ pub(super) async fn hold_session(
 							DataMsg::PeerName(name) => {
 								// The host's display name — the UI updates the session target
 								// chip and the recents cache. Kept for the file toasts too.
-								crate::transfers::set_name(crate::transfers::Side::Play, id, &name);
+								crate::transfers::set_name(&app_ev, crate::transfers::Side::Play, id, &name);
 								replay_tap.host_name(&name);
 								crate::call::set_peer_name(crate::call::CallKey::Client(id), &name);
 								// The renderer labels the host pointer with it (issue #7).
@@ -1901,6 +1901,8 @@ pub(super) async fn hold_session(
 	// frontend so it tears the session down — release the evdev/input grab + drop the tab —
 	// instead of freezing on mpv's last frame with the keyboard/mouse still captured.
 	let _ = app_ev.emit("play-ended", id);
+	// Its copies wait for the next session, and so do their questions: no notice for the window below.
+	drop(files);
 	// The session's file-manager window (if open) dies with the session.
 	crate::files_window::close(&app_ev, id);
 	let _ = pulsar_core::service::send_bye(&mut sess).await;

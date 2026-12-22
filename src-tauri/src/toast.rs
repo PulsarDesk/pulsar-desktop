@@ -83,6 +83,10 @@ pub(crate) fn file_note(app: &AppHandle, kind: &'static str, name: &str, peer: &
 /// A folder that is copied exists at the target, and the Files window of `play`, which asks what to
 /// do, is not on screen. One notice for all that this session asks.
 pub(crate) fn file_question(app: &AppHandle, name: &str, peer: &str, play: u64) {
+	let same = |t: &Toast| asks(t, play) && t.name == name && t.peer == peer;
+	if TOASTS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(same) {
+		return;
+	}
 	retain(|t| !asks(t, play));
 	insert(app, Toast {
 		id: 0,
@@ -104,6 +108,26 @@ pub(crate) fn question_over(app: &AppHandle, play: u64) {
 	if retain(|t| !asks(t, play)) {
 		sync(app);
 	}
+}
+
+/// The host of `play` said its name: its question carries it, and so does the window a click opens.
+pub(crate) fn question_from(app: &AppHandle, play: u64, peer: &str) {
+	let changed = {
+		let mut g = TOASTS.lock().unwrap_or_else(|e| e.into_inner());
+		name_question(&mut g, play, peer)
+	};
+	if changed {
+		sync(app);
+	}
+}
+
+fn name_question(list: &mut [Toast], play: u64, peer: &str) -> bool {
+	let mut changed = false;
+	for t in list.iter_mut().filter(|t| asks(t, play) && t.peer != peer) {
+		t.peer = peer.into();
+		changed = true;
+	}
+	changed
 }
 
 fn asks(t: &Toast, play: u64) -> bool {
@@ -542,7 +566,7 @@ fn file_uri(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::{asks, chat_preview, make_room, Toast, MAX_VISIBLE};
+	use super::{asks, chat_preview, make_room, name_question, Toast, MAX_VISIBLE};
 
 	fn toast(id: u64, kind: &'static str) -> Toast {
 		Toast {
@@ -582,6 +606,15 @@ mod tests {
 		assert_eq!(list[0].id, 1);
 		assert!(asks(&list[0], 4) && !asks(&list[0], 5));
 		assert!(!asks(&Toast { play: Some(4), ..toast(2, "file-stop") }, 4));
+	}
+
+	#[test]
+	fn a_question_gets_the_name_the_host_says_later() {
+		let ask = |id, play| Toast { play: Some(play), ..toast(id, "file-ask") };
+		let mut list = vec![ask(1, 4), ask(2, 5), Toast { play: Some(4), ..toast(3, "file-stop") }];
+		assert!(name_question(&mut list, 4, "Salon PC"));
+		assert_eq!(list.iter().map(|t| t.peer.as_str()).collect::<Vec<_>>(), ["Salon PC", "", ""]);
+		assert!(!name_question(&mut list, 4, "Salon PC"), "nothing new to show");
 	}
 
 	#[test]

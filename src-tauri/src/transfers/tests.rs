@@ -462,6 +462,29 @@ async fn a_question_is_told_once_per_session() {
 	assert!(h.items.iter().all(|i| i.status.question.is_none()));
 }
 
+/// A Files window that is closed or minimized leaves its question to a notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_outlives_the_window_that_showed_it() {
+	let r = rig("leave").await;
+	let q = asked(&r).await;
+	let mut h = Hub::default();
+	for (session, peer) in [(1, q.peer.as_str()), (2, q.peer.as_str()), (3, "another")] {
+		let (peer, name, t) = (peer.into(), format!("pc {session}"), r.client.clone());
+		h.engines.push(Engine { side: Side::Play, session, peer, label: String::new(), name, t, refused: None });
+	}
+	h.update(Side::Play, 1, q.clone());
+	assert_eq!(h.question(1), Some(("Oyun".into(), "pc 1".into(), vec![1, 2])));
+	assert!(h.question(2).is_some() && h.question(3).is_none(), "every window on that device, and no other");
+	// A window that goes is still there for Tauri; another one on the same device shows it as well.
+	assert!(on_screen(&[1, 2], None, |s| s == 1));
+	assert!(!on_screen(&[1, 2], Some(1), |s| s == 1));
+	assert!(on_screen(&[1, 2], Some(1), |_| true));
+	h.engines.retain(|e| e.session != 1);
+	assert!(h.question(1).is_none(), "its session is over");
+	h.update(Side::Play, 2, Status { question: None, ..q });
+	assert!(h.question(2).is_none(), "answered");
+}
+
 /// The pairing is removed while a copy asks, or is paused: it leaves the list also when the engine had
 /// nothing left to report about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

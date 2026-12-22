@@ -5,7 +5,7 @@
 //! carries the peer so multiple sessions stay distinguishable; the window is
 //! force-closed when its session ends (`play-ended` in `play/hold.rs`).
 
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 fn label(id: u64) -> String {
 	format!("files-{id}")
@@ -39,6 +39,18 @@ pub(crate) async fn open_files_window(app: AppHandle, id: u64, peer: String) -> 
 			.build()
 		{
 			Ok(win) => {
+				let app = handle.clone();
+				win.on_window_event(move |ev| {
+					let leaving = match ev {
+						WindowEvent::Destroyed => true,
+						// Minimized, or back again.
+						WindowEvent::Focused(_) | WindowEvent::Resized(_) => false,
+						_ => return,
+					};
+					// Not from here: a notice may need a new window, which this thread makes.
+					let app = app.clone();
+					tauri::async_runtime::spawn(async move { crate::transfers::ask(&app, id, leaving) });
+				});
 				let _ = win.set_focus();
 			}
 			Err(e) => tracing::warn!(%e, "files window failed to open"),

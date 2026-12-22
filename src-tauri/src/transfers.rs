@@ -103,6 +103,15 @@ impl Hub {
 		self.engines.iter().filter(|e| e.side == side && e.peer == peer).map(|e| e.session).collect()
 	}
 
+	/// What waits for this user's answer about the device of client session `session`: the newest
+	/// such copy, the device's name, and the sessions whose windows show it.
+	fn question(&self, session: u64) -> Option<(String, String, Vec<u64>)> {
+		let e = self.engine(Side::Play, session)?;
+		let mut items = self.items.iter().rev();
+		let i = items.find(|i| i.side == Side::Play && i.status.peer == e.peer && asks(&i.status))?;
+		Some((i.status.name.clone(), e.name.clone(), self.sessions(Side::Play, &e.peer)))
+	}
+
 	/// What is not over yet with a device.
 	fn open<'a>(&'a self, side: Side, peer: &'a str) -> impl Iterator<Item = &'a Item> {
 		self.items.iter().filter(move |i| i.side == side && i.status.peer == peer && !over(i.status.state))
@@ -227,13 +236,40 @@ fn told(app: &AppHandle, side: Side, session: u64, s: Status) {
 	if side == Side::Play {
 		// (Not for a session that has just ended: nothing would take that notice away again.)
 		let live = c.sessions.contains(&session);
-		if c.asks && live && !c.sessions.iter().any(|s| crate::files_window::is_open(app, *s)) {
-			crate::toast::file_question(app, &c.status.name, &c.peer_name, session);
+		if c.asks && live {
+			ask(app, session, false);
 		}
 		if c.answered {
 			c.sessions.iter().for_each(|s| crate::toast::question_over(app, *s));
 		}
 	}
+}
+
+/// Whatever waits for this user's answer in client session `session` is in a Files window on screen,
+/// or a notice asks. `leaving`: this session's window is just being closed.
+pub(crate) fn ask(app: &AppHandle, session: u64, leaving: bool) {
+	// (Not under the lock: looking at a window waits for the main thread, which may want it.)
+	let found = hub().question(session);
+	let Some((name, peer, sessions)) = found else {
+		return crate::toast::question_over(app, session);
+	};
+	let seen = on_screen(&sessions, leaving.then_some(session), |s| crate::files_window::is_open(app, s));
+	// One notice, however many windows there are on this device.
+	sessions.iter().filter(|s| seen || **s != session).for_each(|s| crate::toast::question_over(app, *s));
+	if seen {
+		return;
+	}
+	crate::toast::file_question(app, &name, &peer, session);
+	// Answered, or the session ended, in the meantime: nothing else would take the notice away.
+	let still = hub().question(session).is_some();
+	if !still {
+		crate::toast::question_over(app, session);
+	}
+}
+
+/// Does one of these sessions show its Files window? One that is `leaving` is still listed as open.
+fn on_screen(sessions: &[u64], leaving: Option<u64>, open: impl Fn(u64) -> bool) -> bool {
+	sessions.iter().any(|s| Some(*s) != leaving && open(*s))
 }
 
 /// A client from before this protocol sent a file without control. It would show it as sent, so it
@@ -521,9 +557,13 @@ fn host_accepts(o: &Offer, home: Option<&Path>, own: &Path) -> Result<Target, Re
 }
 
 /// The peer said its name.
-pub(crate) fn set_name(side: Side, session: u64, name: &str) {
+pub(crate) fn set_name(app: &AppHandle, side: Side, session: u64, name: &str) {
 	if let Some(e) = hub().engines.iter_mut().find(|e| e.side == side && e.session == session) {
 		e.name = name.into();
+	}
+	if side == Side::Play {
+		// A question an earlier session left is asked before the host says its name.
+		crate::toast::question_from(app, session, name);
 	}
 }
 
