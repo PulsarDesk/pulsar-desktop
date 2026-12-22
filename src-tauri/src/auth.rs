@@ -420,16 +420,19 @@ pub(crate) async fn check_password(
 /// Keyed on the peer's STATIC X25519 PUBLIC KEY (`Session::peer_pubkey`), NOT the
 /// spoofable relay device id — so a malicious relay substituting a different peer
 /// behind a known id is NOT silently pre-authorized (preserves the no-MITM property).
-/// A refcount (live-session count per pubkey) so the entry is dropped only when the
+/// The live sessions are kept per pubkey, so the entry is dropped only when the
 /// LAST session for that device ends; unattended hosts (`!require_auth`) never reach
 /// this path (they auto-allow), so this purely affects password-gated hosts.
+///
+/// When the host user disconnects or revokes the device, all of it goes ([`forget`]).
 pub(crate) mod preauth {
-	use std::collections::HashMap;
+	use std::collections::{HashMap, HashSet};
 	use std::sync::{LazyLock, Mutex};
 	use std::time::{Duration, Instant};
 
-	/// pubkey → number of live authorized sessions for that device.
-	static PREAUTHED: LazyLock<Mutex<HashMap<[u8; 32], usize>>> =
+	/// pubkey → the live authorized sessions (`sid`) of that device. By id, not a count: one that
+	/// was forgotten must not take a newer session's place away when it ends.
+	static PREAUTHED: LazyLock<Mutex<HashMap<[u8; 32], HashSet<u64>>>> =
 		LazyLock::new(|| Mutex::new(HashMap::new()));
 
 	/// pubkey → last successful-auth time. A games-FETCH authorizes a short-lived session that
@@ -448,7 +451,7 @@ pub(crate) mod preauth {
 	/// OR a successful auth within [`RECENT_TTL`] (the fetch→launch gap)? Called at auth time to
 	/// decide whether to skip the OTP consume + Allow/Deny popup.
 	pub(crate) fn is_authorized(pubkey: &[u8; 32]) -> bool {
-		if PREAUTHED.lock().unwrap().get(pubkey).is_some_and(|n| *n > 0) {
+		if PREAUTHED.lock().unwrap().contains_key(pubkey) {
 			return true;
 		}
 		RECENT
@@ -471,24 +474,23 @@ pub(crate) mod preauth {
 		}
 	}
 
-	/// Record that a session for this device became authorized (increment its refcount + stamp
+	/// Record that session `sid` of this device became authorized (list it + stamp
 	/// the recent-auth time so a follow-up connect within [`RECENT_TTL`] skips re-auth).
 	/// Call once per accepted session, AFTER approval.
-	pub(crate) fn add(pubkey: [u8; 32], view_only: bool) {
+	pub(crate) fn add(pubkey: [u8; 32], sid: u64, view_only: bool) {
 		// The flag first: a session connecting meanwhile must not see the device authorized
 		// without also seeing that it may only watch.
 		RECENT.lock().unwrap().insert(pubkey, (Instant::now(), view_only));
-		*PREAUTHED.lock().unwrap().entry(pubkey).or_insert(0) += 1;
+		PREAUTHED.lock().unwrap().entry(pubkey).or_default().insert(sid);
 	}
 
-	/// Drop one authorized session for this device (decrement; remove the entry at 0).
-	/// Call once on session teardown, only if `add` ran for it. Idempotent-safe: a
-	/// missing/zero entry stays removed.
-	pub(crate) fn remove(pubkey: &[u8; 32]) {
+	/// Drop session `sid` of this device (and the entry with its last one). Called on session
+	/// teardown; a session that is not listed (any more) changes nothing.
+	pub(crate) fn remove(pubkey: &[u8; 32], sid: u64) {
 		let mut g = PREAUTHED.lock().unwrap();
-		if let Some(n) = g.get_mut(pubkey) {
-			*n = n.saturating_sub(1);
-			if *n == 0 {
+		if let Some(live) = g.get_mut(pubkey) {
+			live.remove(&sid);
+			if live.is_empty() {
 				g.remove(pubkey);
 			}
 		}
@@ -514,16 +516,31 @@ pub(crate) mod preauth {
 	}
 
 	/// Drop the recent-auth grace for this device (it removed its own pairing): a reconnect
-	/// within [`RECENT_TTL`] must authenticate again. Live sessions keep their refcount.
+	/// within [`RECENT_TTL`] must authenticate again. Live sessions stay listed.
 	pub(crate) fn forget_recent(pubkey: &[u8; 32]) {
 		RECENT.lock().unwrap().remove(pubkey);
 		crate::twofa::forget_proof(pubkey);
 	}
 
-	/// The host user revoked this device: nothing it has lets a new session in.
+	/// Devices passed to [`forget`], and when (see [`forgotten_since`]).
+	static FORGOTTEN: LazyLock<Mutex<HashMap<[u8; 32], Instant>>> =
+		LazyLock::new(|| Mutex::new(HashMap::new()));
+
+	/// The host user disconnected or revoked this device: nothing it did before lets a new
+	/// session in, not even another pane that is still open.
 	pub(crate) fn forget(pubkey: &[u8; 32]) {
+		// Marked last, under a lock held all along: a session that was let in by what goes away
+		// here waits in `forgotten_since` and finds the mark.
+		let mut marks = FORGOTTEN.lock().unwrap();
 		PREAUTHED.lock().unwrap().remove(pubkey);
 		forget_recent(pubkey);
+		marks.insert(*pubkey, Instant::now());
+	}
+
+	/// Was the device forgotten at or after `at`? For a session that was let in without proving
+	/// anything itself, on what the device did before `at`.
+	pub(crate) fn forgotten_since(pubkey: &[u8; 32], at: Instant) -> bool {
+		FORGOTTEN.lock().unwrap().get(pubkey).is_some_and(|t| *t >= at)
 	}
 
 	/// go_online re-run hook: a fresh serve loop has no live sessions, so clear the set
@@ -1394,9 +1411,9 @@ mod tests {
 	fn preauth_remembers_view_only() {
 		use super::preauth;
 		let key = [42; 32];
-		preauth::add(key, true);
+		preauth::add(key, 1, true);
 		assert!(preauth::is_authorized(&key) && preauth::view_only(&key));
-		preauth::remove(&key);
+		preauth::remove(&key, 1);
 		assert!(preauth::is_authorized(&key) && preauth::view_only(&key));
 		preauth::set_view_only(&key, false);
 		assert!(!preauth::view_only(&key));
@@ -1405,10 +1422,70 @@ mod tests {
 		preauth::forget_recent(&key);
 		assert!(!preauth::is_authorized(&key));
 		// Revoking also ends what a live session gives its device.
-		preauth::add(key, false);
+		preauth::add(key, 2, false);
 		preauth::forget_recent(&key);
 		assert!(preauth::is_authorized(&key));
 		preauth::forget(&key);
+		assert!(!preauth::is_authorized(&key));
+	}
+
+	/// What today's quick reconnects rely on: a second pane while one is open, and a new session
+	/// shortly after the last one ended by itself (network drop, client restart, library launch).
+	#[test]
+	fn preauth_covers_a_second_pane_and_a_quick_reconnect() {
+		use super::preauth;
+		let key = [43; 32];
+		let began = Instant::now();
+		preauth::add(key, 1, false);
+		preauth::add(key, 2, false);
+		preauth::remove(&key, 1);
+		assert!(preauth::is_authorized(&key));
+		preauth::remove(&key, 2);
+		assert!(preauth::is_authorized(&key), "a session that ended by itself leaves the 90 s");
+		assert!(!preauth::forgotten_since(&key, began));
+	}
+
+	/// The host user disconnects one of two panes: the device has to authenticate again, the other
+	/// pane is left alone, and a session that authenticated since keeps its place.
+	#[test]
+	fn a_disconnected_device_must_authenticate_again() {
+		use super::{disconnect, preauth};
+		use crate::state::{ConnInfo, ConnMode};
+		use std::collections::HashMap;
+		let key = [44; 32];
+		let other = [45; 32];
+		let device = Some((key, None));
+		let conn = |peer_key| ConnInfo {
+			peer: "1".into(),
+			since_ms: 0,
+			mode: ConnMode::Remote,
+			view_only: false,
+			peer_key: Some(peer_key),
+			cursor_label: true,
+		};
+		let active = Mutex::new(HashMap::from([(1, conn(key)), (2, conn(key)), (3, conn(other))]));
+		let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+		let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+		let incoming = Mutex::new(HashMap::from([(1, ("1".to_string(), tx1)), (2, ("1".to_string(), tx2))]));
+		let began = Instant::now();
+		preauth::add(key, 1, false);
+		preauth::add(key, 2, false);
+		preauth::add(other, 3, false);
+		crate::twofa::note_proof(device, "S");
+		disconnect(&active, &incoming, 1);
+		assert!(rx1.try_recv().is_ok() && rx2.try_recv().is_err(), "only that pane ends");
+		assert!(!preauth::is_authorized(&key) && !crate::twofa::proved(device, "S"));
+		assert!(preauth::is_authorized(&other), "another device is not touched");
+		// A session let in on the old pre-authorization while this happened is caught by the mark.
+		assert!(preauth::forgotten_since(&key, began));
+		assert!(!preauth::forgotten_since(&key, Instant::now() + Duration::from_millis(1)));
+		// It logs in again; the old panes ending do not take that away.
+		preauth::add(key, 4, false);
+		preauth::remove(&key, 1);
+		preauth::remove(&key, 2);
+		preauth::forget_recent(&key);
+		assert!(preauth::is_authorized(&key));
+		preauth::remove(&key, 4);
 		assert!(!preauth::is_authorized(&key));
 	}
 }
@@ -1428,20 +1505,31 @@ pub(crate) async fn submit_password(
 
 /// Host: forcibly disconnect a connected SESSION by its session id. The connections
 /// window passes the row's `sid` so kicking pane B of a same-host co-op pair leaves
-/// pane A (a different sid from the same device) untouched.
+/// pane A (a different sid from the same device) untouched. The device's next session has to
+/// authenticate again (a paired one still needs no password).
 #[tauri::command]
 pub(crate) async fn disconnect_peer(
 	state: State<'_, AppState>,
 	sid: u64,
 ) -> Result<(), String> {
-	// The host user wants it gone: its last 2FA code does not bring it back.
-	if let Some(k) = crate::state::peer_key(&state.active, sid) {
-		crate::twofa::forget_proof(&k);
+	disconnect(&state.active, &state.incoming, sid);
+	Ok(())
+}
+
+/// End session `sid`. The host user wants its device gone, so neither its pre-authorization nor
+/// its last 2FA code brings it back ([`preauth::forget`]).
+pub(crate) fn disconnect(
+	active: &Mutex<HashMap<u64, crate::state::ConnInfo>>,
+	incoming: &Mutex<HashMap<u64, (String, oneshot::Sender<()>)>>,
+	sid: u64,
+) {
+	if let Some(k) = crate::state::peer_key(active, sid) {
+		preauth::forget(&k);
 	}
-	if let Some((_peer, tx)) = state.incoming.lock().unwrap().remove(&sid) {
+	let session = incoming.lock().unwrap().remove(&sid);
+	if let Some((_peer, tx)) = session {
 		let _ = tx.send(());
 	}
-	Ok(())
 }
 
 /// Host: forcibly disconnect EVERY connected session. Called when the app enters gaming mode
@@ -1452,7 +1540,7 @@ pub(crate) async fn disconnect_all_peers(
 	app: AppHandle,
 	state: State<'_, AppState>,
 ) -> Result<(), String> {
-	crate::twofa::forget_proofs();
+	preauth::clear_all();
 	let entries: Vec<_> = state.incoming.lock().unwrap().drain().collect();
 	for (_sid, (_peer, tx)) in entries {
 		let _ = tx.send(());

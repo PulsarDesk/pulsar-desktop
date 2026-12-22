@@ -371,8 +371,8 @@ struct SessionCleanupGuard {
 	active: Arc<Mutex<std::collections::HashMap<u64, crate::state::ConnInfo>>>,
 	peer_meta: Arc<Mutex<std::collections::HashMap<String, (Option<String>, Option<String>)>>>,
 	peer: String,
-	/// Same-host co-op pre-auth bookkeeping: the peer's pubkey + whether we registered a
-	/// pre-auth entry for it. Dropping the LAST live session for this pubkey removes the
+	/// Same-host co-op pre-auth bookkeeping: the peer's pubkey, when we registered a
+	/// pre-auth entry for this session. Dropping the LAST live session for this pubkey removes the
 	/// entry (so a future connect from this device must re-authenticate). Removal is done
 	/// HERE (the guard always drops, on both the normal and abort paths) — exactly once.
 	preauth_pubkey: Option<[u8; 32]>,
@@ -464,13 +464,13 @@ impl Drop for SessionCleanupGuard {
 		// This session's streamed window (macOS: its ScreenCaptureKit source) is forgotten.
 		#[cfg(not(windows))]
 		window_src::end(self.sid);
-		// Same-host co-op pre-auth: drop this session's pre-auth refcount. Done HERE only
-		// (the guard always drops, on both the normal and abort paths) so the decrement
+		// Same-host co-op pre-auth: drop this session's pre-auth entry. Done HERE only
+		// (the guard always drops, on both the normal and abort paths) so it
 		// happens exactly once — the normal teardown tail does NOT also remove it. When the
 		// LAST session for this device ends the entry is removed, so a future connect from
 		// it must re-authenticate. None when this was an unattended (no-auth) session.
 		if let Some(pk) = self.preauth_pubkey {
-			crate::auth::preauth::remove(&pk);
+			crate::auth::preauth::remove(&pk, self.sid);
 		}
 		// C3: Emit a `disconnected` SessionEvent and clean up the bookkeeping maps
 		// even when this session task was cancelled by `JoinHandle::abort()` (the
@@ -1130,7 +1130,14 @@ pub(crate) async fn bring_online(
 				let totp_secret = app_h.state::<AppState>().config.lock().unwrap().totp_secret.clone();
 				// Not again right after this device's key sent a code.
 				let device = peer_pubkey.map(|k| (k, peer_pq));
+				// Since when this session rests on what its device did before (pre-auth, a recent
+				// 2FA code) instead of proving it itself; checked again once it is listed.
+				let mut trusted_since = (gate == crate::pairing::Gate::PreAuth && !reverse_back).then_some(auth_began);
+				let totp_check = std::time::Instant::now();
 				let totp = crate::pairing::asks_totp(auth_via, &totp_secret, device);
+				if !totp && crate::pairing::needs_totp(auth_via, !totp_secret.is_empty()) {
+					trusted_since = Some(totp_check);
+				}
 				let approved = if approved && totp {
 					crate::auth::host_totp(&mut session, &app_h, &totp_secret, &peer, &src, device).await
 				} else {
@@ -1166,7 +1173,7 @@ pub(crate) async fn bring_online(
 					// matching `preauth::remove` runs on this session's teardown (both paths).
 					if require_auth {
 						if let Some(pk) = peer_pubkey {
-							crate::auth::preauth::add(pk, starts_view_only());
+							crate::auth::preauth::add(pk, sid, starts_view_only());
 						}
 					}
 				}
@@ -1283,6 +1290,14 @@ pub(crate) async fn bring_online(
 
 				// Its pairing was revoked while it was still connecting: end it like the live ones.
 				crate::pairing::end_if_revoked(&app_h, peer_pubkey.as_ref(), auth_began);
+				// The same when the host user disconnected the device while this session was being let
+				// in on its earlier authentication.
+				if let (Some(k), Some(at)) = (&peer_pubkey, trusted_since) {
+					if crate::auth::preauth::forgotten_since(k, at) {
+						tracing::info!(%peer, "device was disconnected meanwhile: ending its new session");
+						crate::auth::disconnect(&active, &incoming, sid);
+					}
+				}
 				crate::pairing::session_listed(&app_h, peer_pubkey.as_ref());
 
 				// Media-over-session: a send-only session handle for the RTP forwarder

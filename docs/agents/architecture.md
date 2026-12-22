@@ -174,7 +174,9 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   asked again (`twofa::proved`: in memory, not renewed by use, dropped on revoke, unpair, host
   disconnect and a changed 2FA setting). Devices that are paired, or proved the connect password / 2FA
   here before (`known_clients.json`, grants no access), have counters of their own, so
-  others cannot lock them out. The one-time password stays usable when the connect
+  others cannot lock them out. "Disconnect" on a session also drops its device's 90 s pre-auth
+  and 2FA grace (`auth::disconnect`): the next session authenticates again, unless the device is
+  paired or the host is unattended. The one-time password stays usable when the connect
   password's budget is empty. With all 3 popup slots taken, a new connection gets no popup but
   can still use a password (`popup_plan`).
 - **Without control** (`ConnInfo::view_only`: "Allow without control", "Start new connections
