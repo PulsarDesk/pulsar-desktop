@@ -74,7 +74,8 @@ untested in a real Linux / macOS session):** Linux and macOS clients ask for RFI
 [client-video.md](client-video.md) "Loss recovery — reference-frame invalidation".
 
 **Linux AMD / Intel host, in-process VA-API / QSV (2026-11-15, LOCAL, untested on Linux
-hardware, not compiled for Linux here):** X11 hosts on `*_vaapi` / `*_qsv` run inside the app
+hardware, not compiled for Linux here; only in builds with the `libav` cargo feature, which
+releases no longer use — X11 hosts encode through GStreamer, see host-encode.md):** X11 hosts on `*_vaapi` / `*_qsv` run inside the app
 (`host/libav.rs`) on the screen GPU's render node (`drm_node.rs`); a bitrate step re-opens the
 encoder alone at the next IDR instead of restarting ffmpeg, and the CLI fallback absorbs small
 steps on Linux too. See [host-encode.md](host-encode.md) "Linux X11". Windows (AMD/Intel: the

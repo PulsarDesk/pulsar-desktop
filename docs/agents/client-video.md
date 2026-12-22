@@ -6,10 +6,26 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
 The old in-webview WebCodecs video path (`h264.ts`) was **removed — too slow**.
 Video renders **natively on every platform** via the separate `pulsar-render`
-process: Linux rkmpp/EGL zero-copy, Windows MF+D3D11 zero-copy (DXVA), macOS
+process: Linux GStreamer (VA-API dmabuf → EGL zero-copy, else a system-memory upload; rkmpp
+through libavcodec on Rockchip builds), Windows MF+D3D11 zero-copy (DXVA), macOS
 VideoToolbox+Metal zero-copy (mpv only as a fallback — see "macOS renderer" below). The egui overlay draws on the video natively. Audio is native
 too (`src-tauri/src/native_audio.rs`, libopus + SDL3; see audio.md), so no media
 reaches the webview. Don't resurrect a webview video path.
+
+**Linux decode backends** (`crates/pulsar-render/Cargo.toml` features):
+
+- `gst` (default; every release bundle): GStreamer. `gst_probe.rs` picks a decoder per codec by
+  really decoding a canned keyframe (order: `va*dec` on the display GPU → `vaapi*dec` →
+  `nv*dec` → VA on another GPU / V4L2 → software `avdec_*`, `openh264dec`, `libde265dec`,
+  `dav1ddec`, `av1dec`), `video_gst.rs` runs it. It links no FFmpeg, so one build runs on every distro (issue #24), but
+  the decoder PLUGINS must be installed or bundled.
+- `libav` (`--no-default-features --features libav`): libavcodec linked directly (`decode.rs` +
+  the libav half of `video.rs`). Only the Rockchip renderers use it: `pulsar-render-rkmpp`
+  (`scripts/rkmpp/`) and the opi5 `.deb` (`scripts/opi5-image/`). A plain
+  `cargo build -p pulsar-render` there has no rkmpp decoder.
+
+`pulsar --selftest` FAILS when H.264 has no working decoder (every OS); the platform smoke and
+the AppImage smoke test stop the release on it.
 
 ## 4:4:4 streams (2026-11-15, LOCAL, not tested in a real session)
 
@@ -29,13 +45,13 @@ chroma"). Per renderer:
   `444f`/`444v` (Metal samples the full-size CbCr plane like NV12's), else falls back to the
   4:2:0 formats; the probe decodes the fixture first. Untested on a Mac.
 - **Linux** (`video.rs`): a keyframe whose SPS (`stream::chroma`) says 4:4:4 → the decoder
-  switches to libavcodec in software (`decode::yuv444_decoder`: validated once per process —
+  switches to a software decoder (`decode::yuv444_decoder`: validated once per process —
   warmed before the first keyframe when `PULSAR_YUV444` is set — so the switch only opens it)
   and its yuv444p goes through the planar GL upload. A later keyframe that says 4:2:0 (the
   host's encoder rebuilt without 4:4:4) switches back to the hardware decoder it replaced. The
   software decode is effectively single-threaded (slice threads; NVENC writes one slice), so
   the app asks for 4:4:4 only within the measured `max_px_s` of `--probe-444` (host-encode.md). VAAPI / CUDA stay out for 4:4:4: their packed
-  4:4:4 surfaces and the NV12 interop/readback have no presenter. With
+  4:4:4 surfaces and the NV12 interop/readback have no presenter. `libav` builds only: with
   `PULSAR_LINUX_DEMUX=ffmpeg` the SPS may sit in the SDP instead of in-band — then nothing
   switches, and a hardware decoder that accepts 4:4:4 hands out frames no presenter shows (one
   that refuses it falls back to software inside libavcodec). Not compiled on Windows: CI / the
@@ -101,11 +117,12 @@ constants (`yuv_consts`, shared with macOS) and the EGL / KMS hint values.
   yet built or booted; see the verify checklist in its README.
 - **Generic linux-arm64 release on Rockchip boards (`pulsar-render-rkmpp`, 2026-11-15, NOT yet
   built by CI nor run on a board):**
-  - The generic arm64 `pulsar-render` links Ubuntu 22.04's libavcodec58, which has no rkmpp,
-    so on an RK3588 it decodes in software.
+  - The generic arm64 `pulsar-render` decodes through GStreamer, which has no rkmpp decoder
+    here, so on an RK3588 it decodes in software.
   - So the release workflow's linux-arm64 job also runs `scripts/rkmpp/build-rkmpp-render.sh`.
     It builds Rockchip MPP, dav1d and a minimal ffmpeg-rockchip (nyanmisaka, FFmpeg 7.1,
-    threaded, pinned SHAs) into a private prefix and builds the SAME renderer source against it.
+    threaded, pinned SHAs) into a private prefix and builds the SAME renderer source against it
+    with the `libav` backend.
   - ffmpeg-rockchip 7.x declares the rkmpp decoders' DRM_PRIME output only in their hw configs
     (no `pix_fmts`), so tier 0 in `decode.rs` also accepts a hardware decoder whose hw config
     offers DRM_PRIME with internal setup. The build fails unless `pulsar-render-rkmpp
@@ -121,10 +138,10 @@ constants (`yuv_consts`, shared with macOS) and the EGL / KMS hint values.
     2. an MPP node exists (`/dev/mpp_service`, or `/dev/vpu_service` / `/dev/vpu-service` on
        old vendor kernels);
     3. `PULSAR_PREFER_SYSTEM_FFMPEG` is not `1`/`on`/`true` (that keeps `pulsar-render` on the
-       board's own ffmpeg, as before);
+       generic renderer);
     4. the GENERIC `pulsar-render --probe`, with its usual lib env, puts no codec on a
-       zero-copy `*_rkmpp` decoder. A board whose system libavcodec58 already has rkmpp keeps
-       the generic renderer;
+       zero-copy `*_rkmpp` decoder (the GStreamer renderer never does; a `libav` build on a
+       board whose system libavcodec has rkmpp would);
     5. the variant's own `--probe` puts at least one codec on a zero-copy `*_rkmpp` decoder.
     Otherwise `pulsar-render` runs as before: x64, other arm64 boards, mainline-kernel
     Rockchip boards, and boards without access to the MPP nodes. The probe that decided is kept
@@ -148,8 +165,8 @@ constants (`yuv_consts`, shared with macOS) and the EGL / KMS hint values.
   - To try it without a release: run the manual **Rockchip renderer check** workflow
     (`.github/workflows/rkmpp-check.yml`). It uploads the staged files; its header says how to
     probe them on a board.
-  - Still separate: the opi5 `.deb`/image (PPA ffmpeg, its own update channel) and the bundled
-    ffmpeg CLI (host capture/encode; on RK3588 the host encodes through gst `mpph26xenc`).
+  - Still separate: the opi5 `.deb`/image (PPA ffmpeg, its own update channel). On RK3588 the
+    host encodes through gst `mpph26xenc`.
 
 - **WebKitGTK can't hardware-decode** the stream. Video MUST be native:
   historically `mpv --wid=<XID>` with `--hwdec` → `h264_rkmpp`/`hevc_rkmpp`
@@ -168,14 +185,14 @@ constants (`yuv_consts`, shared with macOS) and the EGL / KMS hint values.
     packets skip the IP stack and netfilter.
   - `write_sdp` names that socket in the SDP as `a=x-pulsar-unix:`. The renderer binds it.
   - `video.rs` runs `stream::rtp` (the Windows reorder buffer and depacketizer) on that
-    socket. It feeds the access units straight into `avcodec_send_packet`, with no
-    libavformat.
+    socket. It feeds the access units straight into the decoder (`appsrc`, or
+    `avcodec_send_packet` in a `libav` build), with no libavformat.
   - The renderer prints `vidsink-needidr` and `vidsink-rfi` like on Windows, and takes
     `ir` and `rfi` on stdin.
   - If nobody has bound the socket (an mpv fallback consumer), the app falls back to UDP
     per packet.
-  - `PULSAR_LINUX_DEMUX=ffmpeg` (app env, inherited by the renderer) restores the old
-    path: loopback UDP and libavformat's SDP/RTP demux with its jitter buffer.
+  - `libav` builds only: `PULSAR_LINUX_DEMUX=ffmpeg` (app env, inherited by the renderer)
+    restores the old path: loopback UDP and libavformat's SDP/RTP demux with its jitter buffer.
 - **Control on Linux** = `kbdhook/linux.rs`: grabs local keyboard+mouse via
   **evdev (EVIOCGRAB)**, hotplug-aware. **Leave combo: Ctrl+Shift+Q**; fullscreen **Ctrl+Shift+F11**.
 - **Rendezvous gotcha:** a host serving LAN clients must register with its
@@ -282,7 +299,7 @@ no recovery tag there).
 
 - **Which clients** (`play.rs` `rfi_client`, 2026-11-15; Windows-only before): every desktop OS
   when the session's renderer is `pulsar-render` — Windows (Media Foundation), macOS
-  (VideoToolbox) and Linux (libavcodec / rkmpp) all run the same `stream/rtp.rs` reorder buffer
+  (VideoToolbox) and Linux (GStreamer / rkmpp) all run the same `stream/rtp.rs` reorder buffer
   + depacketizer (hole reports, release-at-tag, the reorder-aware report delay). Not on Linux's
   `PULSAR_LINUX_DEMUX=ffmpeg` libavformat demux, and not with the mpv fallback: it never
   reports a hole, and `hold.rs` skips the keyframe request on an unrepaired loss while RFI is on

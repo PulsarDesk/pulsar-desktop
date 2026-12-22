@@ -55,7 +55,7 @@ succeeds, so a host without usbip-win2 just does not offer the virtual DualSense
 `USBip-0.9.8.1-x64.exe` / `USBip-0.9.8.1-arm64.exe`. `fetch-drivers.mjs` pins URL + the
 sha256 GitHub publishes, fetches ONLY the target arch into `resources/usbip/USBip-<arch>.exe`
 (deletes the other arch's file) and fails on a hash mismatch. `tauri.windows.conf.json`
-bundles `resources/usbip/*`. CI passes `${{ matrix.ffmpeg }}` (`--arch arm64` for the
+bundles `resources/usbip/*`. CI passes `${{ matrix.fetch_args }}` (`--arch arm64` for the
 cross-built ARM64 job). Bump the version in three places together: `fetch-drivers.mjs`
 (`USBIP_VERSION` + both sha256), `installer-hooks.nsh` (`USBIP_VERSION`),
 `crates/pulsar-setup/src/drivers.rs` (`USBIP_VERSION`).
@@ -114,7 +114,9 @@ Leftovers: the NSIS post-install hook deletes files older releases shipped (`res
 `resources\ffplay.exe`) and `pulsar.old-*.exe`; at every start the app itself deletes
 `pulsar.old-*` / `*.old` exes and `ffplay.exe` next to it (`update_guard::remove_install_leftovers`,
 best effort, never the running exe; needs write access, so a non-elevated start in Program Files
-leaves them for the next elevated one).
+leaves them for the next elevated one). It does not delete `ffmpeg.exe`: a dev copy may sit
+there on purpose. Other packages need nothing: dpkg / rpm delete files the new version no longer
+owns, the macOS updater swaps the whole `.app`, an AppImage is one file.
 A local full `tauri build` needs it too:
 `cargo build --release -p pulsar-setup && cp target/release/pulsar-setup.exe src-tauri/resources/pulsar-update.exe`.
 Mock run for screenshots: `pulsar-setup --updating 0.0.0 --mock-updating`.

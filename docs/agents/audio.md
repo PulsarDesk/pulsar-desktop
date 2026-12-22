@@ -174,8 +174,8 @@ and host too). Host: the phone button on a row
 of the connections window. Client: in-session menu → Audio, first row. Signalling is
 `DataMsg::Call(CallSignal)` (pulsar-core: `Ring` / `Accept` / `Decline` / `Cancel` / `End`; old
 peers ignore it, so a ring to them rings out → "No answer"). The callee hears the ringtone
-(`ringtone.rs`: synthesized `classic` / `chime` / `pulse`, `none`, or a `custom` file decoded by
-the bundled ffmpeg; Settings → Display → Audio, `ui.ringtone` / `ui.ringtonePath`, pushed with
+(`ringtone.rs`: synthesized `classic` / `chime` / `pulse`, `none`, or a `custom` file decoded
+in-process with symphonia, an ffmpeg on PATH only for formats it lacks; Settings → Display → Audio, `ui.ringtone` / `ui.ringtonePath`, pushed with
 `set_ringtone`) and gets a sticky toast card with Answer / Decline (`toast.rs` `call_card`,
 `ToastWindow.svelte`) on both sides; the client also gets a banner over the video and the
 menu rows (`callstate <idle|out|in|active> <since_ms> <name>` renderer line,

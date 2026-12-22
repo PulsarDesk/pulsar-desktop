@@ -65,7 +65,17 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   never converts. The client's labelled ghost pointer region (`ghost_region`) is still None on
   macOS. The streamed display is process-wide: two
   sessions streaming different displays map the pointer onto the one published last.
-- **Linux X11** — the ffmpeg **libraries in-process** (`src-tauri/src/host/libav.rs`:
+- **Linux X11 (default build)** — **in-process GStreamer**: `ximagesrc` → the gst encoder
+  family this box validated (`process::pick_gst`: MPP → VA-API → NVIDIA → x264) → RTP; the
+  runners are described under "Linux X11 through GStreamer" below. Live bitrate, keyframe on
+  request, short-GOP recovery; H.264 / HEVC, no AV1. The app links no FFmpeg (issue #24: a
+  .deb linked against one libavcodec soname did not install on other distros). The ffmpeg CLI
+  below is used only when no gst encoder validates AND an ffmpeg is installed. The AppImage
+  bundles `ximagesrc` / `videoscale`; the .deb requires the plugin packages
+  (`scripts/deb/runtime-dependencies.py`). **Lost against the libav engine:** the NVENC SDK
+  encoder with reference-frame invalidation on X11 (gst `nvh26Xenc` has none; Wayland keeps it).
+- **Linux X11 with the cargo feature `libav`** (`pulsar-tauri`, OFF in every release; checked by
+  the manual `libav-check.yml` workflow) — the ffmpeg **libraries in-process** (`src-tauri/src/host/libav.rs`:
   x11grab → libavfilter → libavcodec x264/x265/SVT-AV1/NVENC/VA-API/QSV → libavformat RTP;
   live bitrate, forced IDR on request, short-GOP recovery; `PULSAR_LIBAV_HOST=0` disables).
   Falls back to the ffmpeg CLI below when it cannot start or for Vulkan (an HDR request is SDR
@@ -117,8 +127,8 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   - **NVENC there goes through the NVENC SDK** (2026-11-14, untested on Linux hardware):
     `pulsar_capture::NvencCuda` (`crates/pulsar-capture/src/encode/cuda_enc.rs`) instead of
     libavcodec's `h264_nvenc`. See "Linux NVENC SDK" below.
-- **Linux X11 with a GStreamer-only HW encoder** (RK3588 / Orange Pi 5: `mpph26Xenc`; also
-  gst VA-API/NVENC when ffmpeg has none) — `handlers.rs` "x11 gst" branch, runners in
+- **Linux X11 through GStreamer** (every X11 host in the default build; with the `libav`
+  feature only for encoders ffmpeg lacks, e.g. RK3588 `mpph26Xenc`) — `handlers.rs` "x11 gst" branch, runners in
   `host/x11_gst.rs`. Two runners (2026-11-15, untested on the Pi):
   - **In-process** (`pulsar_core::capture::start_pipeline`, core `capture/live.rs`) for every
     `ximagesrc` pipeline (whole screen / monitor region / one window): the description runs
@@ -196,7 +206,7 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
     ~3 ms, CUDA upload + scale_cuda + NVENC ~4 ms per frame — the chain keeps 120 fps but costs a
     few ms of latency the zero-copy branch and the native capture paths (DXGI/WGC + NVENC SDK,
     first on Windows) do not pay. `scale_d3d11` would keep the frame on the capture GPU, but on
-    the bundled BtbN build it cannot create its output texture (E_INVALIDARG, measured
+    the BtbN build it cannot create its output texture (E_INVALIDARG, measured
     2026-11-15 on the RTX 3080 Laptop and on the Vega iGPU).
 - **Wayland (KDE/GNOME)** — pulsar-core `capture` (Linux-only module): XDG
   ScreenCast portal (`ashpd`) → PipeWire → **in-process** GStreamer
@@ -223,7 +233,7 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   the GPU path in the next slot; a broken one (parse error, no frame) is remembered for the
   process, so re-streams and reconnects don't pay the 3 s again. Not done: NVENC/x264/gstreamer-vaapi keep the
   CPU convert (NVENC's ARGB input and `cudaconvert` would belong to the encoder work); the
-  X11 libav path still scales on the CPU.
+  X11 paths still convert and scale on the CPU.
   **AppImage:** the binary links libgstreamer, so linuxdeploy bundles Ubuntu 22.04's
   1.20 core — a distro's newer plugins can't load into it (no elements → black screen on
   every non-Debian Wayland host). `release.yml` therefore bundles the pipeline's plugins
@@ -237,16 +247,17 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   (`__vaDriverInit_1_24`), so `main.rs::appimage_host_libs` re-execs once with the host's
   libva in `LD_PRELOAD` (bundled copy stays as the no-libva fallback) — that is what makes
   the bundled `vaapih264enc` and pulsar-render's VA-API decode work. The same re-exec preloads the host's `libGLESv2.so.2`: linuxdeploy bundles 22.04's copy but not `libEGL`, and that mix left the WebKitGTK window white on newer Mesa (Arch, SteamOS: issues #15/#16). libjack is bundled by
-  hand (on linuxdeploy's excludelist, but libavdevice/libmpv need it to load at all).
+  hand (it is on linuxdeploy's excludelist; libavdevice/libmpv needed it while the app linked them).
   An encoder the bundled stack can't open is re-probed on the SYSTEM gst
   (`process.rs::gst_probe`); if it works there the stream runs as a system `gst-launch-1.0`
   child (`gst_on_system` → `capture::start(.., system_gst)`, no live bitrate) — that's how
   an AppImage gets `vah264enc` (gst ≥1.22) or an `nvh264enc` new enough for 5xx+ NVIDIA
   drivers (the bundled 1.20 one fails: "Could not configure supporting library").
   pulsar-render gets `$APPDIR/usr/lib` via `apply_render_lib_env` (linuxdeploy gives it a
-  bare `$ORIGIN` RUNPATH → its libav*.58 resolved from the host). A capture that fails to
+  bare `$ORIGIN` RUNPATH → its libraries would resolve from the host). A capture that fails to
   start or dies mid-stream is sent to the client as a `!` stats line (its video error).
-  **Check:** `Pulsar.AppImage --selftest` (`src-tauri/src/selftest.rs`); CI runs it in
+  **Check:** `Pulsar.AppImage --selftest` (`src-tauri/src/selftest.rs`: required = the renderer
+  with a working H.264 decoder, gst x264, `ximagesrc` + `videoscale`); CI runs it in
   clean distro containers (`scripts/appimage/smoke.sh`) before publishing.
 
 All paths emit **RTP/H.264(+HEVC/AV1) over UDP**.
@@ -345,7 +356,7 @@ client's decoder after an unused-reference gap), display rotation.
 
 ## Streaming quality per OS (2026-11-15)
 
-| | Windows NVENC | Windows MF (Qualcomm/AMD/Intel) | Linux X11 (libav) | Linux Wayland (gst) | macOS (SCK + VT) |
+| | Windows NVENC | Windows MF (Qualcomm/AMD/Intel) | Linux X11 (`libav` feature builds; the default gst path = the Wayland column) | Linux Wayland (gst) | macOS (SCK + VT) |
 | --- | --- | --- | --- | --- | --- |
 | Emission | on arrival | on arrival (output thread) | as encoded (`av_interleaved_write_frame`) | as encoded (pipewiresrc, damage-driven) | on arrival (VT callback) |
 | RTP clock | capture time | capture time | **capture time now** (`host/capture_clock.rs`; was a frame counter — the 2026-11-08 drift) | buffer pts (capture) | capture time |
@@ -378,8 +389,8 @@ stream only ever reaches a client that shows it:
    no on AMD Vega and Snapdragon X (Adreno); H.264 4:4:4 nowhere (the Microsoft H.264 decoder
    has no 4:4:4: `CopyDecodedFrame failed`). A hybrid laptop's renderer uses the default
    (iGPU) adapter, so it reports no 4:4:4. **macOS** — VideoToolbox must decode the fixture
-   into `444f`/`444v` (`mac/decode.rs::decodes_444`; untested on a Mac). **Linux** — libavcodec
-   in software decodes it to yuv444p for the planar GL upload (`decode.rs::select_yuv444`), on
+   into `444f`/`444v` (`mac/decode.rs::decodes_444`; untested on a Mac). **Linux** — a software
+   decoder turns it into yuv444p for the planar GL upload (`select_yuv444` in `gst_probe.rs` / `decode.rs`), on
    ONE thread (slice threads only, and NVENC writes one slice), so the probe times it and
    reports `max_px_s` = measured px/s / 2; under 720p30 no entry (in practice the RK3588
    boards). AV1 4:4:4 is never claimed (no fixture; no host encoder we drive makes AV1 High).
@@ -438,8 +449,8 @@ Encode per OS:
 - **macOS host:** the native ScreenCaptureKit + VideoToolbox path stays and streams 4:2:0 (no
   4:4:4 VideoToolbox encoder yet; leaving the native path for the ffmpeg CLI would cost latency
   for an unverified 4:4:4).
-- **Linux host:** 4:2:0 on every encoder, so an NVENC/X11 host keeps the in-process libav path
-  (live bitrate, keyframe on request, RFI). Before 2026-11-15 a 4:4:4 request moved the stream
+- **Linux host:** 4:2:0 on every encoder, so an X11 host keeps its in-process path (live
+  bitrate, keyframe on request; RFI with the libav engine). Before 2026-11-15 a 4:4:4 request moved the stream
   to the ffmpeg CLI (x11grab, `-pix_fmt yuv444p`) and lost all three — the same latency trade
   the macOS host refuses. The in-process path and the CUDA NVENC SDK encoder take NV12 only;
   a Linux 4:4:4 encode would need them to take RGB/yuv444p first (and a measurement).
@@ -460,9 +471,9 @@ Host column = what `auto` resolves to, in fallback order (each step falls back t
 | Windows x64 | Intel | native Media Foundation path (Intel's MFT, SDR 4:2:0) → ffmpeg `ddagrab` + `*_qsv` (fully on GPU, SDR 4:2:0) → libx264. Never run on hardware | same MF probe |
 | Windows ARM64 | Qualcomm Adreno | native Media Foundation path (Qualcomm MFT in-process, SDR 4:2:0, LTR loss recovery; measured headless, untested in a real session) → ffmpeg `ddagrab` + `h264_mf` / `hevc_mf` (Qualcomm MFT; NV12 CPU bounce, SDR 4:2:0) → libx264. **Measured**: the Snapdragon laptop has been a daily host + client since 2026-11-07 (on the ffmpeg CLI) | MF: **measured** H.264/HEVC hw (DXVA); AV1 not available (no AV1 MFT installed) |
 | macOS | Apple silicon / Intel | native ScreenCaptureKit (a display or one window) → VideoToolbox (H.264/HEVC) → ffmpeg `avfoundation` + `*_videotoolbox` → libx264; AV1 = software SVT-AV1 via ffmpeg only. Never run on hardware | VideoToolbox; `--probe` asks `VTIsHardwareDecodeSupported` (`mac/decode.rs`): H.264/HEVC always ok (hw or not), AV1 only in hardware (M3+). Never run on hardware |
-| Linux X11 | NVIDIA | libav in-process (x11grab) + NVENC SDK on CUDA → libavcodec `*_nvenc` → ffmpeg CLI. Never run on hardware | tiered probe (`decode.rs`): hwaccel CUDA (NVIDIA display) / VA-API (nvidia-vaapi-driver) / Vulkan → software |
-| Linux X11 | Intel / AMD | libav in-process (x11grab) + `*_vaapi` / `*_qsv` on the screen GPU's render node (`drm_node.rs`) → ffmpeg CLI `*_vaapi` / `*_vulkan` → libx264. Never run on hardware | hwaccel VA-API / Vulkan / DRM → software |
-| Linux X11 | Rockchip RK3588 | gst `mpph26xenc` in-process (`x11_gst.rs`: live bitrate / IDR), else a `gst-launch` child (KMS zero-copy when probed), or ffmpeg `*_rkmpp` → x264. **Measured** (Orange Pi 5B, the `gst-launch` child; the in-process runner is untested) | tier 0 zero-copy `rkmpp` (DRM PRIME) → hwaccel → software. **Measured** (Orange Pi 5B client) |
+| Linux X11 | NVIDIA | gst in-process (`ximagesrc`) + `nvh26xenc` → x264enc → an ffmpeg CLI on PATH. No RFI (the NVENC SDK path on X11 needs the `libav` feature). Never run on hardware | tiered probe (`gst_probe.rs`): VA-API (nvidia-vaapi-driver) / NVDEC (`nv*dec`, system memory) / V4L2 → software |
+| Linux X11 | Intel / AMD | gst in-process (`ximagesrc`) + `vaapih26xenc` / `vah26xenc` → x264enc → an ffmpeg CLI on PATH. Never run on hardware | VA-API (dmabuf zero-copy on the display GPU) / V4L2 → software |
+| Linux X11 | Rockchip RK3588 | gst `mpph26xenc` in-process (`x11_gst.rs`: live bitrate / IDR), else a `gst-launch` child (KMS zero-copy when probed), → x264enc. **Measured** (Orange Pi 5B, the `gst-launch` child; the in-process runner is untested) | the rkmpp renderer variant / opi5 build (`decode.rs`): tier 0 zero-copy `rkmpp` (DRM PRIME) → hwaccel → software. **Measured** (Orange Pi 5B client) |
 | Linux Wayland | any | portal → PipeWire → the gst family `pick_gst` validated (MPP → VA-API → NVIDIA → x264; NVIDIA through the NVENC SDK frame path). No AV1. Not run on hardware since the hardware families were added | same tiered probe as X11 |
 
 Codec negotiation (`play.rs::resolve_codec`): `allowed` = host-encodable ∩ client `ok`; `auto`
@@ -490,9 +501,9 @@ converted with BT.601, Linux / macOS clients decoded BT.709 → shifted reds / g
 | --- | --- | --- |
 | Windows native (DXGI / WGC → VideoProcessor → NVENC / MF) | `encode/d3d.rs::set_sdr_colour_spaces` (`VideoProcessorSetStreamColorSpace1` RGB_FULL_G22_P709, `SetOutputColorSpace1` YCBCR_STUDIO_G22_LEFT_P709; the legacy `ID3D11VideoContext` words as fallback) | NVENC VUI (`nvenc.rs` `set_sdr_bt709`: H.264 / HEVC VUI, AV1 colour fields); MF media type `MF_MT_YUV_MATRIX` / `MF_MT_VIDEO_NOMINAL_RANGE` / primaries / transfer (`mf.rs::set_type_with_colour`, on the native MF path's async encoder) |
 | ffmpeg CLI (all OSes, pulsar-core `pipeline/command.rs` + `types.rs`) | every conversion names `out_color_matrix=bt709:out_range=tv` itself (not only FFmpeg 7.1+ colour negotiation): x11grab / gdigrab get an explicit `scale` ahead of the encoder's format, the ddagrab CPU bounces (AMF / MF / software) carry it on their `scale`, the zero-copy GPU scalers on `scale_cuda` (NVENC) and `vpp_qsv` (QSV; `scale_qsv` has no colour options) | `-colorspace bt709 -color_range tv` + a `setparams` frame tag (primaries / transfer; all four for an already-YUV capture: avfoundation, raw NV12) |
-| Linux X11 libav (`src-tauri/src/host/libav.rs`) | `scale=…:out_color_matrix=bt709:out_range=tv` | encoder context colorspace / primaries / trc / range = BT.709 / MPEG |
+| Linux X11 libav (`src-tauri/src/host/libav.rs`, `libav` feature) | `scale=…:out_color_matrix=bt709:out_range=tv` | encoder context colorspace / primaries / trc / range = BT.709 / MPEG |
 | Linux NVENC SDK (`NvencCuda`) | the libav graph / gst `videoconvert` | `nvsession::configure` VUI (shared with Windows) |
-| Linux gst (Wayland, X11 fallback, probes) | `videoconvert ! video/x-raw,format=NV12,colorimetry=bt709` (gst's default is BT.601 below 720 lines) | the encoder element reads the caps colorimetry |
+| Linux gst (Wayland, X11, probes) | `videoconvert ! video/x-raw,format=NV12,colorimetry=bt709` (gst's default is BT.601 below 720 lines) | the encoder element reads the caps colorimetry |
 | macOS native (SCK → VideoToolbox) | pulsar-core `macos_capture::sck::set_sdr_colour`: SCK `colorMatrix` = ITU_R_709_2, `colorSpaceName` = sRGB (a P3 display is mapped into BT.709 primaries) | VT `ColorPrimaries` / `TransferFunction` / `YCbCrMatrix` = ITU_R_709_2 (`mac/vt.rs`); range from '420v' |
 | Android host (pulsar-mobile `HostEncoder.kt`) | `KEY_COLOR_STANDARD` BT709, `KEY_COLOR_RANGE` LIMITED, `KEY_COLOR_TRANSFER` SDR_VIDEO (API 24+) | the same keys |
 
@@ -505,7 +516,7 @@ Not covered / unmeasured (measure with colour bars before trusting them):
   property if gst-rockchip exposes one;
 - the hybrid ffmpeg `ddagrab → h264_nvenc` path that hands NVENC BGRA (NVENC converts
   internally; ffmpeg's NVENC wrapper tags what it does);
-- `scale_cuda` / `vpp_qsv` options are from the bundled FFmpeg 8 `-h filter=` listing; no
+- `scale_cuda` / `vpp_qsv` options are from the `-h filter=` listing of the BtbN FFmpeg 8 build; no
   NVIDIA / Intel GPU here, so neither chain has run with them (check one session on each).
 
 HDR keeps its own BT.2020 / PQ signalling.
@@ -517,7 +528,7 @@ host's untagged BT.601 stream (old Windows NVENC / MF, old ffmpeg / libav) as BT
 macOS clients already assumed BT.709, so they improve. Tests:
 `encode::d3d::tests::bgra_to_nv12_is_bt709_limited` (the real VideoProcessor, read back),
 `nvenc::tests::sdr_bt709_colour_description`, pulsar-core `pipeline::tests::sdr_*` and
-`sdr_colour_bars_through_ffmpeg` (`PULSAR_TEST_FFMPEG=<bundled ffmpeg>`: real gdigrab and x11grab
+`sdr_colour_bars_through_ffmpeg` (`PULSAR_TEST_FFMPEG=<an ffmpeg binary>`: real gdigrab and x11grab
 chains encode → decode, red must be Y 63, not BT.601's 81), and
 `encode::mf::tests::mf_encoder_bars_are_bt709_limited` (the real MF encoder MFT, H.264 + HEVC,
 decoded with `PULSAR_TEST_FFMPEG`; measured on the Snapdragon's QCOM MFT: attributes taken, VUI
@@ -560,7 +571,7 @@ The id on the wire is an opaque `i64` whose meaning is the HOST's (table in puls
 | Host | Picker | Capture | Status |
 | --- | --- | --- | --- |
 | Windows | `pulsar_capture::list_capture_windows` (HWND) | WGC → NVENC (native path; HDR10 when the window's monitor is in HDR mode; 4:4:4 too) or, on a host without NVENC, WGC → the native Media Foundation encoder (SDR 4:2:0, `wgc-window-mf`); a stream with neither falls back to the monitor | shipped |
-| Linux X11 | `_NET_CLIENT_LIST` via pure-Rust `x11rb` (X window id) | libav `x11grab window_id` (`host/libav.rs` `Source::X11Window`), ffmpeg CLI `-window_id` + `scale`, or gst `ximagesrc xid=` (`gst::x11_window_pipeline`, MPP hosts; never KMS) | untested on hardware |
+| Linux X11 | `_NET_CLIENT_LIST` via pure-Rust `x11rb` (X window id) | gst `ximagesrc xid=` (`gst::x11_window_pipeline`; never KMS), ffmpeg CLI `-window_id` + `scale` when only an installed ffmpeg can encode, or libav `x11grab window_id` (`libav` feature) | untested on hardware |
 | Linux Wayland | one entry `WindowInfo::PORTAL_PICK` ("Pencereyi bu bilgisayarda seç") | ScreenCast portal with source type WINDOW only (`capture::start_with(.., Source::Window)`): the person AT THE HOST picks the window in the compositor's dialog; frames scaled into the requested box (`wayland_pipeline_sized`) | untested on hardware |
 | macOS | ScreenCaptureKit `SCShareableContent` (`CGWindowID`) | **native** (2026-11-15): `SCContentFilter(desktopIndependentWindow:)` → NV12 `CVPixelBuffer` → the same VideoToolbox encoder as the display (`pulsar-capture` `mac/`, `CaptureConfig::window_hwnd` = the `CGWindowID`): live bitrate, keyframe on request, `LiveStats.source = "sck-window"`. Fallback (HDR / 4:4:4 / AV1 / a native start that fails / `PULSAR_FFMPEG_CAPTURE=1`): NV12 → loopback TCP → ffmpeg `-f rawvideo` → VideoToolbox (`pulsar_core::window_capture::serve_for`) | untested on hardware |
 
@@ -640,7 +651,8 @@ GPU runs the **same NVENC SDK session as Windows**:
   DPB, intra refresh, low-budget / two-pass classes), so both OSes stream with the same
   settings. `invalidate_lost` = the Windows `RefTracker` + `nvEncInvalidateRefFrames` +
   recovery SEI. Nothing is linked at build time.
-- **X11** (`src-tauri/src/host/libav.rs`): an NVENC plan keeps x11grab → libavfilter
+- **X11, `libav` feature builds only** (`src-tauri/src/host/libav.rs`; the default build encodes
+  X11 through gst `nvh26Xenc`, without RFI): an NVENC plan keeps x11grab → libavfilter
   (scale → NV12), then `NvencCuda` encodes instead of libavcodec (no libavformat RTP muxer).
   `LibavHost::request_rfi` → `Cmd::Rfi`. `NvencCuda::new` failing (no driver / CUDA, NVENC
   API < 12.2 = driver < 550, no free session) logs a warning and opens libavcodec as before.
@@ -730,7 +742,7 @@ Seen on a hybrid laptop host: `D3D11CreateDevice` on the NVIDIA adapter blocked 
 `D3DKMTDestroyHwQueue` for 75 min and for 5 h 50 min — uninterruptibly (the process cannot be
 killed), each time exactly while another program's process hung in the same driver. A stream
 that was already running kept running; a NEW native capture built and never delivered a frame
-(or never finished building), and the bundled ffmpeg's QSV probes hung the same way. Nothing
+(or never finished building), and the (then bundled) ffmpeg's QSV probes hung the same way. Nothing
 may wait on that driver:
 
 - `process.rs` `nv`: NVENC's state. The codec list is asked in a child (`pulsar

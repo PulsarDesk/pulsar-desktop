@@ -13,7 +13,7 @@ pulsar-desktop/
                           #   Linux: only the NVENC SDK encoder on CUDA (NvencCuda,
                           #   libnvidia-encode + libcuda dlopen) for the X11/Wayland host.
   crates/pulsar-render/   # native renderer PROCESS for ALL platforms: Linux
-                          #   rkmpp/EGL, Windows Media Foundation + D3D11 zero-copy
+                          #   GStreamer/EGL (rkmpp via `--features libav`), Windows Media Foundation + D3D11 zero-copy
                           #   decode, macOS VideoToolbox + Metal (src/mac/, a panel
                           #   kept over the app window), egui in-session overlay,
                           #   `--probe` decoder probe.
@@ -36,7 +36,7 @@ pulsar-desktop/
     src/lib.rs            #   command registration / glue
     src/host.rs,host/     #   host side; handlers.rs = capture/encode/audio spawn
     src/caps.rs           #   startup capability probe (see below)
-    src/process.rs        #   ffmpeg spawning, ffmpeg_bin(), encoder validation
+    src/process.rs        #   encoder validation, renderer choice, ffmpeg_bin() (PATH fallback)
     src/viewer.rs         #   UDP→WebSocket relay (now audio-only path to webview)
     src/native_view*/     #   embedded native video (spawn.rs: spawn_mpv & co.)
     src/kbdhook.rs,kbdhook/ # OS-key capture: Windows Interception/LL-hook (imp.rs), Linux
@@ -52,7 +52,7 @@ pulsar-desktop/
                           #     GamingShell,UpdateModal,…}.svelte — multi-session
                           #     tabs + split view
     lib/api.ts            #   bridge, split into api.{commands,dom,events,invoke,types}.ts
-    lib/i18n/             #   4-language lazy i18n: en/tr/ru/kk (+ src-tauri/lang/)
+    lib/i18n/             #   5-language lazy i18n: en/tr/ru/kk/zh (+ src-tauri/lang/)
     lib/screens/          #   Home, Devices, Settings/(4 tabs), Connecting, Session/,
                           #     Gaming/(6 comps), Games/, Approve, Connections,
                           #     FilesWindow, HostChat

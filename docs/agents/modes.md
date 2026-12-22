@@ -184,8 +184,9 @@ home + bottom dock). Idea from ZerkSense5's Couch Mode (MIT), written from scrat
     opens the system settings).
   - **Screenshot / last 30 s** while a session runs (`replay.rs`): the client taps the video RTP
     in `play/hold.rs`, depacketizes (H.264 / HEVC / AV1), keeps a ring from a keyframe and
-    remuxes with the bundled ffmpeg into `Videos/Pulsar` (MP4, video only) / decodes the last
-    frame to `Pictures/Pulsar` (PNG, HDR tone-mapped). "Instant replay" (Settings → General,
+    writes it to `Videos/Pulsar` (MP4, video only, own writer `mp4mux.rs`) / decodes the last
+    frame to `Pictures/Pulsar` (PNG, `video_still.rs`: the OS decoder); an ffmpeg on PATH is the
+    fallback for what those cannot do. "Instant replay" (Settings → General,
     off by default) keeps 30 s and asks the host for a keyframe after 10 s without one.
 - Couch game page: **Stream settings** = that game's own resolution / fps / bitrate
   (`ui.gameStream`, `gameStreamKey(host, gameId)`, used by `savedStreamPicks` on connect) and
@@ -471,7 +472,7 @@ pulsar-macinput`). Same surface and rules as the Windows hook (`imp.rs`):
   media keys (`NX_SYSDEFINED`; no host injector maps media keys and the Windows client leaves
   them local as well).
 - **Needs a Mac to verify**: that the session tap really suppresses Cmd+Tab / Cmd+Space /
-  Mission Control on current macOS; association + warp with the mpv window in front; Caps
+  Mission Control on current macOS; association + warp with the video panel in front; Caps
   Lock; the window-list geometry with Retina and several displays; that the `src-tauri` side
   compiles (`pulsar-tauri` cannot be type-checked for macOS from Windows).
 
@@ -678,8 +679,9 @@ Parsec-style handover, issue #3. Settings → Görüntü + the session menu's G�
   - Linux: works where the video container is input pass-through (the default embedded
     renderer). The standalone render window (`--connect` kiosk) and the KMS-lease presenter
     take the pointer themselves, so there it stays click-to-engage.
-  - macOS: the video is still mpv's own window, so the handover covers the Pulsar window's
-    canvas only (the same limit as remote control there today).
+  - macOS: the video is pulsar-render's panel, which passes the mouse to the Pulsar window
+    under it (client-video.md "macOS renderer"). In the mpv fallback the video is mpv's own
+    window, so there the handover covers the Pulsar window's canvas only.
 
 ## Host pointer marker (remote mode, issue #7)
 
@@ -720,7 +722,7 @@ pointer input back for 1.2 s), the client marks the host's pointer and shows its
 - **Desktop client**: `play/hold.rs` → renderer `hostptr 1 x y` / `hostptr 0`, `hostname <name>`
   (from `PeerName`), `hostptrshow 0|1` (setting). `overlay.rs` `draw_host_pointer`: amber ring +
   "Host · name" label at the mapped point (Windows `video_point`, Linux `VIDEO_RECT`, macOS the
-  whole viewport — its video is mpv's own window) and a top notice; fades 1.5 s after idle. The
+  whole viewport) and a top notice; fades 1.5 s after idle. The
   local cursor is un-hidden meanwhile (Windows/Linux renderer `hide_local_cursor` / `want_hidden`;
   the webview canvas path via the `host-pointer` event → `Session.svelte` `hostBusy`).
 - **Setting**: `ui.hostCursor` (default ON) → `set_host_cursor`; session menu Görüntü row
@@ -765,9 +767,9 @@ path its DOWN took).
 | OS | Window list (client picker, `QueryWindows`) | Launched game → window | Capture | State |
 | --- | --- | --- | --- | --- |
 | Windows | `pulsar_capture::list_capture_windows` (EnumWindows) | `find_window_for_launch` (PID + child PIDs) | native WGC + NVENC | wired |
-| Linux X11 | `window_src::list` → `pulsar_core::window_capture` (`_NET_CLIENT_LIST`) | `window_capture::find_for_launch` (largest window of the pid tree), polled 10 s | `window_src` (`parity/window-capture`): libav `x11grab window_id`, ffmpeg `x11grab -window_id` (ffmpeg 5.1+) or gst `ximagesrc xid=`, the window's aspect fitted into the request | wired 2026-11-14 |
+| Linux X11 | `window_src::list` → `pulsar_core::window_capture` (`_NET_CLIENT_LIST`) | `window_capture::find_for_launch` (largest window of the pid tree), polled 10 s | `window_src` (`parity/window-capture`): gst `ximagesrc xid=`, or an installed ffmpeg's `x11grab -window_id` (5.1+), the window's aspect fitted into the request | wired 2026-11-14 |
 | Linux Wayland | one portal entry (`PORTAL_PICK`) | none | portal WINDOW cast (no window id) | impossible for input (see above); global injector |
-| macOS | `window_src::list` → ScreenCaptureKit `SCShareableContent` | `window_capture::find_for_launch` | ScreenCaptureKit window → rawvideo → ffmpeg (VideoToolbox) | wired at the `parity/all` merge |
+| macOS | `window_src::list` → ScreenCaptureKit `SCShareableContent` | `window_capture::find_for_launch` | ScreenCaptureKit window → VideoToolbox in-process (host-encode.md "Per-window capture") | wired at the `parity/all` merge |
 
 Since the `parity/all` merge, `make_on_stream` publishes the window `host_window` resolved
 (X11 XID, or the `CGWindowID` once its ScreenCaptureKit stream started) as the input target
