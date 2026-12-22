@@ -500,16 +500,18 @@ fn gst_probe(enc: pipeline::gst::GstEncoder, codec: VCodec) -> Option<GstStack> 
 	}
 	// Each stack's result goes to the hardware report too, with the reason of a failure.
 	let probe = |stack: &str, inspect: std::process::Command, launch: std::process::Command| {
-		let run = || {
-			let el = enc.element(codec).ok_or("no element for this codec")?;
-			if !gst_element_exists(inspect, el) {
-				return Err("GStreamer element not installed".to_string());
-			}
-			let frag = gst::encoder_fragment(enc, codec, 4000, 30).ok_or("no pipeline for this codec")?;
-			probe_gst_pipeline(launch, &gst::probe_pipeline(&frag))
+		// A pair GStreamer has no element for is nothing to report.
+		let Some((el, frag)) = enc.element(codec).zip(gst::encoder_fragment(enc, codec, 4000, 30)) else {
+			return false;
 		};
-		let res = run();
-		crate::hw_report::journal::note_result(gst_report_family(enc), &format!("GStreamer {stack}"), codec.wire_id(), &res);
+		let (family, backend) = (gst_report_family(enc), format!("GStreamer {stack}"));
+		if !gst_element_exists(inspect, el) {
+			let why = crate::hw_report::Outcome::Skipped("GStreamer element not installed".into());
+			crate::hw_report::journal::note(family, &backend, codec.wire_id(), why);
+			return false;
+		}
+		let res = probe_gst_pipeline(launch, &gst::probe_pipeline(&frag));
+		crate::hw_report::journal::note_result(family, &backend, codec.wire_id(), &res);
 		res.is_ok()
 	};
 	let system = || {
@@ -708,6 +710,8 @@ fn probe_gst_pipeline(mut cmd: std::process::Command, pipeline: &str) -> Result<
 	cmd.arg("-q").args(pipeline.split_whitespace());
 	cmd.stdout(std::process::Stdio::null());
 	cmd.stderr(std::process::Stdio::piped());
+	// gst-launch translates its messages; the hardware report (`journal::why`) reads English.
+	cmd.env("LANGUAGE", "en");
 	probe_run(cmd, None)
 }
 
@@ -854,6 +858,7 @@ pub fn validated_codecs(ffmpeg: &str, encoder: HwEncoder, vaapi_device: &str) ->
 ///   ([`nvenc_back_epoch`] counts these returns).
 #[cfg(windows)]
 mod nv {
+	use crate::hw_report::Outcome;
 	use std::sync::{Mutex, OnceLock};
 	use std::time::Duration;
 
@@ -937,18 +942,30 @@ mod nv {
 	}
 
 	/// The probe's answer for the hardware report: a codec that is not in `codecs` failed, for
-	/// `error` or because this GPU does not have it.
+	/// `error` or because this GPU does not have it. Without an NVIDIA GPU nothing was probed.
+	pub(super) fn outcome(c: pulsar_capture::Codec, codecs: &[pulsar_capture::Codec], error: Option<&str>) -> Outcome {
+		match error {
+			_ if codecs.contains(&c) => Outcome::Ok,
+			Some(e) if e.starts_with("no NVIDIA adapter") => Outcome::Skipped("no NVIDIA GPU".into()),
+			Some(e) => Outcome::Failed(e.into()),
+			None if codecs.is_empty() => Outcome::Failed("NVENC reported no codec".into()),
+			None => Outcome::Failed("not supported by this GPU".into()),
+		}
+	}
+
 	pub(super) fn report(codecs: &[pulsar_capture::Codec], error: Option<&str>) {
 		use pulsar_capture::Codec::{Av1, H264, H265};
-		let why = match error {
-			Some(e) => e,
-			None if codecs.is_empty() => "NVENC reported no codec",
-			None => "not supported by this GPU",
-		};
 		for c in [H264, H265, Av1] {
-			let res = if codecs.contains(&c) { Ok(()) } else { Err(why.to_string()) };
-			crate::hw_report::journal::note_result("nvenc", "NVENC SDK", name(c), &res);
+			crate::hw_report::journal::note("nvenc", "NVENC SDK", name(c), outcome(c, codecs, error));
 		}
+	}
+
+	/// The probe child's output: the codecs and why there are none.
+	pub(super) fn parse_child(out: &str) -> (Vec<pulsar_capture::Codec>, Option<String>) {
+		let Some(list) = out.lines().find_map(|l| l.strip_prefix("nvenc ")) else {
+			return (Vec::new(), Some("the NVENC probe ended without an answer".into()));
+		};
+		(parse(list), out.lines().find_map(|l| l.strip_prefix("nvenc-error ")).map(str::to_string))
 	}
 
 	/// `h264,h265` → codecs (unknown names dropped).
@@ -1008,6 +1025,8 @@ pub fn nvenc_report_stall(why: &str) -> bool {
 			return false;
 		}
 		g.stalled = true;
+		// Under the lock, so the answer of a probe always comes after it.
+		nv::report(&[], Some("it stopped answering during a stream"));
 		!std::mem::replace(&mut g.probing, true)
 	};
 	tracing::error!(why, "NVENC path stalled — using the next encoder until the NVIDIA driver answers a probe again");
@@ -1022,11 +1041,6 @@ pub fn nvenc_report_stall(why: &str) -> bool {
 #[cfg(windows)]
 fn spawn_nvenc_probe(t0: std::time::Instant, retry: u32) -> std::sync::mpsc::Receiver<Vec<pulsar_capture::Codec>> {
 	tracing::info!("encoder probe: nvenc (child process) started");
-	// (codecs, why there are none)
-	let parse = |out: &str| -> (Vec<pulsar_capture::Codec>, Option<String>) {
-		let codecs = out.lines().find_map(|l| l.strip_prefix("nvenc ")).map(nv::parse).unwrap_or_default();
-		(codecs, out.lines().find_map(|l| l.strip_prefix("nvenc-error ")).map(str::to_string))
-	};
 	let (tx, rx) = std::sync::mpsc::channel();
 	let spawned = std::env::current_exe().and_then(|exe| {
 		let mut cmd = std::process::Command::new(exe);
@@ -1049,10 +1063,9 @@ fn spawn_nvenc_probe(t0: std::time::Instant, retry: u32) -> std::sync::mpsc::Rec
 	}
 	std::thread::spawn(move || {
 		let (codecs, error) = match child {
-			Some(c) => c.wait_with_output().map(|o| parse(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default(),
+			Some(c) => nv::parse_child(&c.wait_with_output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()),
 			None => (pulsar_capture::nvenc_codecs().to_vec(), pulsar_capture::nvenc_error().map(str::to_string)),
 		};
-		nv::report(&codecs, error.as_deref());
 		let took = t0.elapsed();
 		let late = took > nv::DEADLINE;
 		tracing::info!(ms = took.as_millis() as u64, ?codecs, late, "encoder probe: nvenc done");
@@ -1067,7 +1080,11 @@ fn spawn_nvenc_probe(t0: std::time::Instant, retry: u32) -> std::sync::mpsc::Rec
 		// The retry's own time says nothing about how long NVENC was away: it counts as the
 		// late answer it follows.
 		let took = if retry > 0 { took.max(nv::DEADLINE + std::time::Duration::from_millis(1)) } else { took };
-		let back = nv::state().lock().unwrap().on_answer(codecs.clone(), took);
+		let back = {
+			let mut g = nv::state().lock().unwrap();
+			nv::report(&codecs, error.as_deref());
+			g.on_answer(codecs.clone(), took)
+		};
 		nv::remember(&codecs);
 		let _ = tx.send(codecs);
 		if back {
@@ -1105,7 +1122,11 @@ pub fn nvenc_codecs_isolated() -> Vec<pulsar_capture::Codec> {
 				ms = nv::DEADLINE.as_millis() as u64,
 				"encoder probe: nvenc did not answer in time (driver busy?) — unavailable until it does"
 			);
-			nv::report(&[], Some(&format!("the NVIDIA driver did not answer within {} s", nv::DEADLINE.as_secs())));
+			// Unless the answer came in this very moment.
+			let g = nv::state().lock().unwrap();
+			if g.probing {
+				nv::report(&[], Some(&format!("the NVIDIA driver did not answer within {} s", nv::DEADLINE.as_secs())));
+			}
 			Vec::new()
 		}
 	}
@@ -1113,11 +1134,26 @@ pub fn nvenc_codecs_isolated() -> Vec<pulsar_capture::Codec> {
 
 #[cfg(all(test, windows))]
 mod nv_tests {
-	use super::nv::{State, DEADLINE, STUCK_ANSWER};
+	use super::nv::{outcome, parse_child, State, DEADLINE, STUCK_ANSWER};
+	use crate::hw_report::Outcome;
 	use pulsar_capture::Codec::{H264, H265};
 	use std::time::Duration;
 
 	const FAST: Duration = Duration::from_millis(500);
+
+	#[test]
+	fn the_report_tells_a_failure_from_a_probe_that_never_ran() {
+		assert_eq!(parse_child("nvenc h264,h265\n"), (vec![H264, H265], None));
+		let (codecs, error) = parse_child("nvenc \nnvenc-error no NVIDIA adapter found for NVENC\n");
+		assert_eq!(outcome(H264, &codecs, error.as_deref()), Outcome::Skipped("no NVIDIA GPU".into()));
+		let (codecs, error) = parse_child("nvenc \r\nnvenc-error nvEncOpenEncodeSessionEx: 15\r\n");
+		assert_eq!(outcome(H264, &codecs, error.as_deref()), Outcome::Failed("nvEncOpenEncodeSessionEx: 15".into()));
+		// A crashed child says nothing about the GPU's codecs.
+		let (codecs, error) = parse_child("");
+		assert_eq!(outcome(H264, &codecs, error.as_deref()), Outcome::Failed("the NVENC probe ended without an answer".into()));
+		assert_eq!(outcome(H264, &[H264], None), Outcome::Ok);
+		assert_eq!(outcome(H265, &[H264], None), Outcome::Failed("not supported by this GPU".into()));
+	}
 
 	#[test]
 	fn a_first_answer_in_time_is_available_at_once() {

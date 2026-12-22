@@ -206,9 +206,14 @@ fn parse_label(label: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// The line of a probe's error output that says why: the first one, because the tools print the
-/// cause first and then what else failed because of it.
+/// cause first and then what else failed because of it. Chatter of the libraries (GLib and
+/// GStreamer warnings, `libva info`) can come before it and is only used when nothing else is there.
 pub(crate) fn why(stderr: &str) -> Option<String> {
-	let l = stderr.lines().map(str::trim).find(|l| !l.is_empty())?;
+	let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+	let chatter = |l: &str| {
+		l.starts_with("libva info:") || l.starts_with("WARNING:") || l.contains("-WARNING **") || l.contains("-CRITICAL **")
+	};
+	let l = lines().find(|l| l.starts_with("ERROR: ")).or_else(|| lines().find(|l| !chatter(l))).or_else(|| lines().next())?;
 	// gst-launch: `ERROR: from element /GstPipeline:pipeline0/GstNvH264Enc:nvh264enc0: <cause>`.
 	let l = match l.strip_prefix("ERROR: from element ") {
 		Some(rest) => rest.split_once(": ").map_or(rest, |(_, cause)| cause),
@@ -256,6 +261,15 @@ mod tests {
 		assert_eq!(parse_label("AV1 · Bob's PC · 1080p"), Some(("AV1", "another encoder")));
 		assert_eq!(parse_label("!encoder failed · Bob's PC"), None);
 		assert_eq!(parse_label("Bob's PC · NVIDIA NVENC"), None);
+	#[test]
+	fn library_chatter_is_not_the_cause() {
+		let glib = "(gst-launch-1.0:4242): GStreamer-WARNING **: 10:11:12.131: Failed to load plugin\nlibva info: VA-API version 1.20.0\n";
+		let gst = format!("{glib}WARNING: from element /GstPipeline:pipeline0: x\nERROR: from element /GstPipeline:pipeline0/GstVaH264Enc:e: No profile.\n");
+		assert_eq!(why(&gst).as_deref(), Some("No profile."));
+		assert_eq!(why(&format!("{glib}[h264_vaapi @ 0x1f] No usable encoding profile found.\n")).as_deref(), Some("[h264_vaapi] No usable encoding profile found."));
+		assert_eq!(why("WARNING: erroneous pipeline: no element \"x\"\n").as_deref(), Some("WARNING: erroneous pipeline: no element \"x\""));
+	}
+
 	}
 
 	#[test]
