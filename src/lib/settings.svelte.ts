@@ -209,7 +209,7 @@ export interface UiSettings {
 	speakerDevice: string;
 	/** Ringtone of an incoming voice call (`RINGTONES`); `custom` plays `ringtonePath`. */
 	ringtone: Ringtone;
-	/** The custom ringtone file (any format the bundled ffmpeg reads). */
+	/** The custom ringtone file (decoded natively; other formats need an installed ffmpeg). */
 	ringtonePath: string;
 	hdr: boolean;
 	/** "HDR öner": with `hdr` (Otomatik HDR) off, offer HDR in a card while the host screen is HDR. */
