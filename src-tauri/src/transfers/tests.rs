@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 
-use pulsar_core::service::{send_data, serve_with, DataHandlers, DataMsg};
+use pulsar_core::service::{send_data, send_keepalive, serve_with, DataHandlers, DataMsg};
 use pulsar_core::{NetworkMode, Node};
 
 use super::*;
@@ -59,12 +59,6 @@ async fn rig_saving(name: &str, received: bool) -> Rig {
 			let c = control.clone();
 			move || c.load(SeqCst)
 		},
-		{
-			let n = told_old.clone();
-			move || {
-				n.fetch_add(1, SeqCst);
-			}
-		},
 	);
 	if received {
 		let (rules, to) = (config.accept.clone(), dir.join("received"));
@@ -73,6 +67,12 @@ async fn rig_saving(name: &str, received: bool) -> Rig {
 			r => r,
 		});
 	}
+	config.on_status = Arc::new({
+		let n = told_old.clone();
+		move |s| {
+			n.fetch_add(refused_old(&s) as u32, SeqCst);
+		}
+	});
 	let serving = tokio::spawn({
 		let host = host.clone();
 		async move {
@@ -94,8 +94,11 @@ async fn rig_saving(name: &str, received: bool) -> Rig {
 	let looping = tokio::spawn({
 		let t = t.clone();
 		async move {
+			// A silent client is gone for the host after a few seconds.
+			let mut ping = tokio::time::interval(Duration::from_millis(500));
 			loop {
 				tokio::select! {
+					_ = ping.tick() => { let _ = send_keepalive(&mut sess).await; }
 					m = sess.recv() => match m {
 						Some(b) => { t.on_payload(&b); }
 						None => break,
@@ -153,7 +156,7 @@ async fn folders_go_both_ways_without_pulsars_own_files() {
 	// The other way: the host keeps its own folder too.
 	write(r.home.join("Games/Oyun/dev.pulsar.app/identity.key"), b"secret");
 	let into = r.dir.join("got");
-	let id = r.client.fetch("Games/Oyun", into.clone());
+	let id = r.client.fetch("Games/Oyun", true, into.clone());
 	let s = r.end(&id).await;
 	assert_eq!(s.state, State::Done);
 	assert_eq!(s.saved_as.map(|p| std::fs::canonicalize(p).unwrap()), Some(std::fs::canonicalize(into.join("Oyun")).unwrap()));
@@ -169,7 +172,7 @@ async fn a_client_reaches_only_what_it_may() {
 	write(r.dir.join("mine/a.txt"), b"x");
 	std::fs::create_dir_all(r.home.join(".config/autostart")).unwrap();
 	for path in ["../outside.txt", "own", "own/device.json", "missing"] {
-		let id = r.client.fetch(path, r.dir.join("got"));
+		let id = r.client.fetch(path, false, r.dir.join("got"));
 		assert_eq!(r.end(&id).await.state, State::Failed(Reason::NotFound), "{path}");
 	}
 	for dest in ["..", "own", ".config/autostart", "missing", "/tmp"] {
@@ -198,15 +201,13 @@ async fn nothing_moves_without_control() {
 	assert_eq!(stops.count(), 1, "{states:?}");
 	assert!(!r.home.join("Games/big.bin").exists());
 	write(r.home.join("a.txt"), b"x");
-	let id = r.client.fetch("a.txt", r.dir.join("got"));
+	let id = r.client.fetch("a.txt", false, r.dir.join("got"));
 	r.until(&id, "no control", |s| {
 		matches!(s.state, State::Paused(Reason::NoControl) | State::Failed(Reason::NoControl))
 	})
 	.await;
 }
 
-/// The core refuses such a file without a word; `host_config` notices it by the name of the
-/// engine's thread for old peers. This fails when that name changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_old_client_without_control_is_told() {
 	let r = rig("old").await;
@@ -277,34 +278,6 @@ async fn an_old_clients_cut_upload_is_told_once() {
 	assert_eq!((r.told_old.load(SeqCst), files()), (2, 1));
 }
 
-#[test]
-fn an_old_client_is_told_once_per_upload() {
-	let mut u = OldUploads::default();
-	let mut now = Instant::now();
-	let mut step = |u: &mut OldUploads, allowed, after| {
-		now += after;
-		u.tell(allowed, now)
-	};
-	let (ms, pause) = (Duration::from_millis(1), OldUploads::BREAK + Duration::from_secs(1));
-	// With control nothing is said.
-	u.begins();
-	assert!(!step(&mut u, true, ms));
-	// Cut half way: once, however long the rest takes.
-	assert!(step(&mut u, false, ms));
-	for _ in 0..60 {
-		assert!(!step(&mut u, false, Duration::from_secs(1)));
-	}
-	// Control is back, and gone again before the end: the same upload.
-	assert!(!step(&mut u, true, ms));
-	assert!(!step(&mut u, false, ms));
-	// The next one, refused from its start.
-	assert!(step(&mut u, false, pause));
-	assert!(!step(&mut u, false, ms));
-	// One that was taken, right after it.
-	u.begins();
-	assert!(step(&mut u, false, ms));
-}
-
 fn status(id: &str, state: State, bytes: u64) -> Status {
 	let mut s = waiting_status(transfer::Stored {
 		id: id.into(),
@@ -312,6 +285,7 @@ fn status(id: &str, state: State, bytes: u64) -> Status {
 		outgoing: true,
 		name: "Oyun".into(),
 		paused: false,
+		reason: None,
 	});
 	(s.state, s.bytes, s.bytes_total) = (state, bytes, Some(100));
 	s
@@ -329,6 +303,7 @@ async fn a_copy_moves_to_the_session_that_is_left() {
 			label: String::new(),
 			name: format!("pc {session}"),
 			t: r.client.clone(),
+			refused: None,
 		});
 	}
 	let c = h.update(Side::Play, 1, status("a", State::Running, 40)).unwrap();

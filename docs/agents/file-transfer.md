@@ -44,11 +44,8 @@ General or the Files window (`received_folder.json`, per OS user). Only the loca
 
 - An old client's `FileBegin` / `FileChunk` / `FileEnd` go to the engine through
   `DataHandlers::transfers`; `FsList` and `FsGet` are still answered by `fs_browse::make_on_fs`.
-- The core drops an old client's upload without control silently. `host_config` notices it by the
-  name of the engine's thread (`xfer-old`) and sends the listing with the "no control" line, once per
-  upload (`OldUploads`). It cannot see which upload a piece belongs to: refused uploads less than
-  5 s apart count as one, and one that pauses for longer is told again.
-  `an_old_client_without_control_is_told` fails if the name changes.
+- An old client's upload without control comes back from the core as `Failed(NoControl)`
+  (`refused_old`): the client gets the listing with the "no control" line, as before.
 - An old host takes single files into its folder for received files only. The panel hides the
   folder buttons, and a finished upload says that arrival is not confirmed.
 
