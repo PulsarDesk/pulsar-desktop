@@ -19,11 +19,14 @@
 //! `PULSAR_SURROUND_CAPTURE=process|endpoint` takes only that one, `=0` sends stereo.
 //! Written without a multichannel output at hand: not run on hardware yet.
 
+use std::cell::Cell;
 use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use pulsar_core::audio::{AudioQuality, ChannelLayout, ProcessLoopbackMode};
+use pulsar_core::audio::{
+	compensation_gain, AudioQuality, ChannelLayout, DefaultRenderWatch, EndpointObservation, ProcessLoopbackMode,
+};
 use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
@@ -78,6 +81,19 @@ unsafe fn speakers_in(fmt: *const WAVEFORMATEX) -> Speakers {
 		0
 	};
 	Speakers::new(head.nChannels, mask)
+}
+
+/// One thread's look at the default output beyond its channels (kept: a new one logs the output).
+#[derive(Default)]
+struct Output(Option<DefaultRenderWatch>);
+
+impl Output {
+	fn seen(&mut self) -> Option<EndpointObservation> {
+		if self.0.is_none() {
+			self.0 = DefaultRenderWatch::new().ok();
+		}
+		self.0.as_mut()?.poll(true)
+	}
 }
 
 /// The speakers of output `id`, for a capture that delivers `channels` from it.
@@ -279,9 +295,32 @@ struct Session {
 	epoch: crate::process::ProcEpoch,
 	born: u64,
 	link: StreamLink,
+	/// The process loopback does not give surround here, only the endpoint loopback does. That one
+	/// is silent while the output is muted or at volume 0: stereo then.
+	by_endpoint: Cell<bool>,
+}
+
+/// What to stream from an output with `speakers`, seen as `seen`.
+fn shape_for(asked: ChannelLayout, speakers: Speakers, seen: Option<&EndpointObservation>, by_endpoint: bool) -> Shape {
+	// A DualSense that became the default has four channels, but the back pair drives its haptics.
+	let pad = speakers.channels == 4 && seen.is_some_and(|o| o.is_dualsense);
+	let silent = by_endpoint && seen.is_some_and(|o| compensation_gain(o).is_none());
+	if pad || silent {
+		Shape::STEREO
+	} else {
+		Shape::of(asked, speakers)
+	}
 }
 
 impl Session {
+	/// What the output calls for now.
+	fn wanted(&self, output: &mut Output) -> Result<Shape, String> {
+		let speakers = output_speakers(self.pinned.as_deref())?;
+		let by_endpoint = self.by_endpoint.get();
+		let seen = if by_endpoint || speakers.channels == 4 { output.seen() } else { None };
+		Ok(shape_for(self.asked, speakers, seen.as_ref(), by_endpoint))
+	}
+
 	fn over(&self) -> bool {
 		self.epoch.load(Ordering::SeqCst) != self.born
 	}
@@ -305,10 +344,13 @@ impl Session {
 				let (sink, codec) = self.sink(shape.layout)?;
 				if super::ds5_route::start(sink, self.pid, self.mode, shape) {
 					tracing::info!(from = ?shape.source, to = ?shape.layout, encoder = codec.name(), mode = ?self.mode, "audio: process loopback in surround");
+					self.by_endpoint.set(false);
 					return Some(shape);
 				}
 			}
-			if endpoint {
+			self.by_endpoint.set(endpoint);
+			let silent = Output::default().seen().is_some_and(|o| compensation_gain(&o).is_none());
+			if endpoint && !silent {
 				if let Ok(fmt) = pulsar_core::audio::loopback_format(self.pinned.as_deref()) {
 					let (sink, codec) = self.sink(shape.layout)?;
 					if fmt.channels > 2 && super::endpoint_pcm::run(sink, fmt, self.pinned.clone(), shape) {
@@ -334,10 +376,11 @@ impl Session {
 	/// Follow the output's channels until the stream is over.
 	fn watch(self, on: Shape) {
 		let mut follow = Follow::new(on);
+		let mut output = Output::default();
 		while !self.over() {
 			std::thread::sleep(LOOK);
-			let Ok(speakers) = output_speakers(self.pinned.as_deref()) else { continue };
-			let Some(want) = follow.look(Shape::of(self.asked, speakers)) else { continue };
+			let Ok(now) = self.wanted(&mut output) else { continue };
+			let Some(want) = follow.look(now) else { continue };
 			if self.over() {
 				return;
 			}
@@ -408,9 +451,10 @@ pub(super) fn start(
 		epoch: epoch.clone(),
 		born: epoch.load(Ordering::SeqCst),
 		link: StreamLink::new(),
+		by_endpoint: Cell::new(false),
 	};
-	let shape = match output_speakers(session.pinned.as_deref()) {
-		Ok(s) => Shape::of(asked, s),
+	let shape = match session.wanted(&mut Output::default()) {
+		Ok(s) => s,
 		Err(e) => {
 			tracing::warn!("audio: the output's channels cannot be read ({e}), streaming stereo");
 			Shape::STEREO
@@ -468,6 +512,30 @@ mod tests {
 		// Nothing runs at all: keep trying.
 		f.on = None;
 		assert_eq!((f.look(shape(6)), f.look(shape(6))), (None, Some(shape(6))));
+	}
+
+	#[test]
+	fn a_pad_or_a_silent_endpoint_is_stereo() {
+		let seen = |is_dualsense: bool, muted: bool, scalar: f32| EndpointObservation {
+			id: "x".into(),
+			is_dualsense,
+			muted,
+			level_db: -6.0,
+			scalar,
+			hw_volume: false,
+		};
+		let of = |channels: u16, o: Option<EndpointObservation>, by_endpoint: bool| {
+			shape_for(ChannelLayout::Surround51, Speakers::new(channels, 0), o.as_ref(), by_endpoint)
+		};
+		assert_eq!(of(4, Some(seen(true, false, 1.0)), false), Shape::STEREO);
+		assert_eq!(of(4, Some(seen(false, false, 1.0)), false), shape(4), "a real quad set");
+		// Only the endpoint loopback hears the host's mute and volume 0.
+		for o in [seen(false, true, 1.0), seen(false, false, 0.0)] {
+			assert_eq!(of(6, Some(o.clone()), false), shape(6));
+			assert_eq!(of(6, Some(o), true), Shape::STEREO);
+		}
+		assert_eq!(of(6, Some(seen(false, false, 0.5)), true), shape(6));
+		assert_eq!(of(6, None, true), shape(6), "unknown");
 	}
 
 	#[test]

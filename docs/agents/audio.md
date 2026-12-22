@@ -134,11 +134,14 @@ than two channels, plain stereo otherwise. Never a third count: nothing in the s
 - **Remix** (`remix.rs`): by speaker mask into the asked layout. 7.1 into 5.1 adds the back pair
   3 dB down; 5.1 into 7.1 puts its pair at the sides; quad, 2.1, 7.1.4 keep their speakers.
 - **Changing channels in a running stream**: `StreamLink` retires the old sink and jumps the
-  sequence number by 0x4000. The PS5 app takes a stream for stereo after 8 packets its surround
+  sequence number by 0x4000, once per change however many captures were tried. A sink keeps the
+  stream generation its session began with, so a switch that overlaps a re-stream ends. The PS5 app takes a stream for stereo after 8 packets its surround
   decoder refused and only looks again on `Repaired::Restart` (more than 64 ahead).
 - **Windows** (`surround_win.rs`): process loopback in the output's own channel count and mask
   (own code, pulsar-core's asks for stereo) with the DualSense and App-sounds routing, then the
-  endpoint loopback, then stereo. The output is looked at every second; a change seen twice
+  endpoint loopback, then stereo. The endpoint loopback hears the host's mute and volume 0: stereo
+  process loopback then, surround again after. A DualSense that became the default output (its back
+  pair is haptics) counts as stereo. The output is looked at every second; a change seen twice
   restarts the capture. With host-silent armed the virtual sink is set to the asked layout, so
   games render surround on a PC with stereo speakers. `PULSAR_SURROUND_CAPTURE=process|endpoint|0`.
 - **Linux**: the source's channels come from `pactl` (`pulse_channels`), `parec` records 6 or 8
