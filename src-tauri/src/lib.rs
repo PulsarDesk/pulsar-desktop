@@ -1082,6 +1082,7 @@ pub fn run() {
 			shared_mode::shared_peers_get,
 			shared_mode::shared_peers_set,
 			pairing::revoke_paired_device,
+			pairing::allow_paired_device,
 			device_creds::device_creds,
 			device_creds::get_device_password,
 			device_creds::set_device_password,

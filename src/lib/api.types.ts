@@ -237,6 +237,10 @@ export interface PairedDevice {
 	id: string;
 	pairedAt: number;
 	lastSeen: number;
+	/** Its control is blocked until the host user allows it. */
+	blocked: boolean;
+	/** False: it unpaired itself, only its block is left. */
+	paired: boolean;
 }
 
 /** One pen sample for `inputPen` (PointerEvent `pointerType === 'pen'`). Positions are

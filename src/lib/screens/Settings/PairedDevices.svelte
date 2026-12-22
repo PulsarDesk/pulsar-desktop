@@ -1,8 +1,9 @@
 <script lang="ts">
 	// Settings → Security → Paired devices: the clients this HOST trusts by key (they
 	// connect without a password or the Allow/Deny popup; 2FA still applies). Removing one
-	// makes it ask for a password again.
-	import { onMount } from 'svelte';
+	// makes it ask for a password again. One whose control was blocked in the Connections window
+	// shows it here and can be allowed again.
+	import { onMount, tick } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
 	import Modal from '#lib/Modal.svelte';
 	import { api, onPairedDevicesChanged, type PairedDevice } from '#lib/api.js';
@@ -42,6 +43,18 @@
 		await refresh();
 	}
 
+	let failed = $state(false);
+	async function allow(d: PairedDevice, e: MouseEvent) {
+		const row = (e.currentTarget as HTMLElement).closest('li');
+		failed = false;
+		await api.allowPairedDevice(d.key).catch(() => (failed = true));
+		await refresh();
+		// The button is gone: keep keyboard / gamepad focus in the list.
+		await tick();
+		const next = row?.isConnected ? row : document.querySelector('.plist li');
+		next?.querySelector<HTMLElement>('button')?.focus();
+	}
+
 	const fmt = (ms: number) => (ms ? new Date(ms).toLocaleString(i18n.lang) : '—');
 </script>
 
@@ -61,7 +74,18 @@
 							{t('settings.pairedSince', { d: fmt(d.pairedAt) })}
 							{#if d.lastSeen}· {t('settings.pairedLastSeen', { d: fmt(d.lastSeen) })}{/if}
 						</span>
+						{#if d.blocked}
+							<span class="blocked">
+								<Icon name="pointerOff" size={12} />
+								{t('settings.pairedBlocked')}{#if !d.paired}&nbsp;· {t('settings.pairedLeft')}{/if}
+							</span>
+						{/if}
 					</div>
+					{#if d.blocked}
+						<button class="btn btn-ghost" aria-label={`${t('settings.pairedAllow')}: ${d.name || d.id}`} onclick={(e) => allow(d, e)}>
+							{t('settings.pairedAllow')}
+						</button>
+					{/if}
 					<button class="btn btn-ghost" aria-label={`${t('settings.pairedRevoke')}: ${d.name || d.id}`} onclick={() => (confirmDev = d)}>
 						{t('settings.pairedRevoke')}
 					</button>
@@ -69,11 +93,15 @@
 			{/each}
 		</ul>
 	{/if}
+	{#if failed}<p class="empty" role="alert">{t('settings.pairedAllowFailed')}</p>{/if}
 </div>
 
 {#if confirmDev}
 	<Modal title={t('settings.pairedRevokeTitle')} onClose={() => (confirmDev = null)}>
-		<p class="confirm">{t('settings.pairedRevokeConfirm', { name: confirmDev.name || confirmDev.id })}</p>
+		<p class="confirm">
+			{t('settings.pairedRevokeConfirm', { name: confirmDev.name || confirmDev.id })}
+			{#if confirmDev.blocked}{t('settings.pairedRevokeBlocked')}{/if}
+		</p>
 		<div class="cacts">
 			<button class="btn btn-ghost" onclick={() => (confirmDev = null)}>{t('pw.cancel')}</button>
 			<button class="btn btn-primary danger" onclick={revoke}>{t('settings.pairedRevoke')}</button>
@@ -132,6 +160,7 @@
 	}
 	.plist li {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 12px;
 		padding: 10px 12px;
@@ -150,7 +179,7 @@
 		flex: none;
 	}
 	.who {
-		flex: 1;
+		flex: 1 1 220px;
 		min-width: 0;
 		display: flex;
 		flex-direction: column;
@@ -166,6 +195,14 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+	.who .blocked {
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		white-space: normal;
+		font-weight: 600;
+		color: color-mix(in oklch, var(--warn) 70%, var(--text));
 	}
 	.mono {
 		font-family: var(--font-mono);

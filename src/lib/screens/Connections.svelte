@@ -5,7 +5,7 @@
 	// Opens forward for a Remote connection, hidden for a Game one (decided host-side).
 	import { onMount } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
-	import { api, onCallState, onHostChat, onOpenChat, onPeerAvatar, onPeerName, onPeerId, onSessionEvent } from '#lib/api.js';
+	import { api, onCallState, onConnectionsChanged, onHostChat, onOpenChat, onPeerAvatar, onPeerName, onPeerId, onSessionEvent } from '#lib/api.js';
 	import type { CallPhase } from '#lib/types.js';
 	import { fmtPeerId } from '#lib/peers.svelte.js';
 	import { t } from '#lib/i18n.svelte.js';
@@ -46,6 +46,15 @@
 		const action = phase === 'idle' ? 'start' : phase === 'incoming' ? 'accept' : 'hangup';
 		api.callAction('host', r.sid, action).catch(() => {});
 	}
+	// The host's word on who may control: a new session can start blocked, and a paired device is
+	// blocked or allowed as a whole, here or in Settings.
+	async function syncControl() {
+		const list = await api.listConnections().catch(() => null);
+		if (!list) return;
+		const blocked = new Map(list.map((c) => [c.sid, !!c.view_only]));
+		rows = rows.map((r) => ({ ...r, viewOnly: blocked.get(r.sid) ?? r.viewOnly }));
+	}
+
 	const callTitle = (p: CallPhase | undefined, ok = true) =>
 		!ok && (p ?? 'idle') === 'idle'
 			? t('host.callNa')
@@ -99,6 +108,7 @@
 				rows = rows.filter((r) => r.sid !== e.sid);
 			}
 		}).then(track);
+		onConnectionsChanged(syncControl).then(track);
 		onPeerAvatar((e) => {
 			avatars = { ...avatars, [e.peer]: e.dataUrl };
 		}).then(track);
@@ -291,11 +301,12 @@
 
 	// "Sadece izleme": revoke/restore THIS session's control — the host drops its input
 	// events while set; the stream keeps running (AnyDesk permission model). Keyed by sid
-	// so one pane of a same-host co-op pair can be view-only-d alone.
+	// so one pane of a same-host co-op pair can be view-only-d alone. A paired device is blocked
+	// as a whole and stays so until allowed again; the other rows follow through `syncControl`.
 	function toggleViewOnly(r: Row) {
 		const next = !r.viewOnly;
-		api.setViewOnly(r.sid, next).catch(() => {});
 		rows = rows.map((x) => (x.sid === r.sid ? { ...x, viewOnly: next } : x));
+		api.setViewOnly(r.sid, next).catch(() => {}).then(syncControl);
 	}
 </script>
 

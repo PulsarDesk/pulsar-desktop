@@ -745,6 +745,8 @@ export const api = {
 	listPairedDevices: () => invoke<import('./api.types').PairedDevice[]>('list_paired_devices'),
 	/** Host: stop trusting a paired client; it is asked for a password again. */
 	revokePairedDevice: (key: string) => invoke<boolean>('revoke_paired_device', { key }),
+	/** Host: give a blocked paired device its control back. */
+	allowPairedDevice: (key: string) => invoke<boolean>('allow_paired_device', { key }),
 	/** Whether `code` is the current authenticator code for `secret` (enrollment proof). */
 	totpVerify: (secret: string, code: string) => invoke<boolean>('totp_verify', { secret, code }),
 	/** Two-way clipboard sync with every open session (Settings → General / session overlay). */

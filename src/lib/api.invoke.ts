@@ -75,8 +75,8 @@ function mockIdentify(on: boolean) {
 const mockCreds = new Map<string, { pw: string; paired: boolean }>();
 /** Browser mock of the machine-wide "Shared Pulsar for all users" setting. */
 let mockShared = true;
-let mockPaired: { key: string; fingerprint: string; name: string; id: string; pairedAt: number; lastSeen: number }[] = [
-	{ key: 'ab'.repeat(32), fingerprint: 'abab abab abab abab', name: 'Salon Laptopu', id: '641 724 395', pairedAt: 1_762_000_000_000, lastSeen: 0 }
+let mockPaired: { key: string; fingerprint: string; name: string; id: string; pairedAt: number; lastSeen: number; blocked: boolean; paired: boolean }[] = [
+	{ key: 'ab'.repeat(32), fingerprint: 'abab abab abab abab', name: 'Salon Laptopu', id: '641 724 395', pairedAt: 1_762_000_000_000, lastSeen: 0, blocked: false, paired: true }
 ];
 const credKey = (t: unknown) => String(t ?? '').replace(/\s/g, '');
 
@@ -305,6 +305,11 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 			const before = mockPaired.length;
 			mockPaired = mockPaired.filter((d) => d.key !== args?.key);
 			return Promise.resolve((mockPaired.length !== before) as unknown as T);
+		}
+		case 'allow_paired_device': {
+			const d = mockPaired.find((x) => x.key === args?.key);
+			if (d) d.blocked = false;
+			return Promise.resolve(!!d as unknown as T);
 		}
 		case 'set_clipboard_sync':
 		case 'mark_update_installing':

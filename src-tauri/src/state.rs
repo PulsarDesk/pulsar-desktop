@@ -254,11 +254,16 @@ pub(crate) fn peer_key(active: &Mutex<HashMap<u64, ConnInfo>>, sid: u64) -> Opti
 
 /// Take control from every live session of the device with this key; returns their ids.
 pub(crate) fn take_control(active: &Mutex<HashMap<u64, ConnInfo>>, key: &[u8; 32]) -> Vec<u64> {
+	set_control(active, key, false)
+}
+
+/// Give control to every live session of the device with this key, or take it.
+pub(crate) fn set_control(active: &Mutex<HashMap<u64, ConnInfo>>, key: &[u8; 32], on: bool) -> Vec<u64> {
 	let mut g = active.lock().unwrap();
 	g.iter_mut()
 		.filter(|(_, ci)| ci.peer_key.as_ref() == Some(key))
 		.map(|(sid, ci)| {
-			ci.view_only = true;
+			ci.view_only = !on;
 			*sid
 		})
 		.collect()
@@ -550,5 +555,10 @@ mod tests {
 		assert_eq!(take_control(&active, &[1; 32]), [1]);
 		assert!(!has_control(&active, 1) && has_control(&active, 4));
 		assert!(take_control(&active, &[9; 32]).is_empty());
+		// Every pane of the device, and nobody else.
+		active.lock().unwrap().insert(5, conn(true, 1));
+		take_control(&active, &[4; 32]);
+		assert_eq!(set_control(&active, &[1; 32], true).len(), 2);
+		assert!(has_control(&active, 1) && has_control(&active, 5) && !has_control(&active, 4));
 	}
 }

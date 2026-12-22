@@ -1144,13 +1144,15 @@ pub(crate) async fn bring_online(
 				// Without control from the start: "Allow without control" on the popup, "Start new
 				// connections without control" (Settings → Security), or a follow-up session of a
 				// device that has none now. Not a session this device asked to connect back.
+				// A paired device whose control the host user blocked: always.
 				let starts_view_only = || {
 					let setting = app_h.state::<AppState>().config.lock().unwrap().start_view_only;
 					let inherited = auth_via == crate::pairing::AuthVia::PreAuth
 						&& peer_pubkey.is_some_and(|k| {
 							crate::auth::preauth::view_only(&k) || crate::state::watches_only(&active, &k)
 						});
-					approved_view_only || (!reverse_back && (setting || inherited))
+					let blocked = crate::pairing::is_blocked(&app_h, peer_pubkey.as_ref());
+					blocked || approved_view_only || (!reverse_back && (setting || inherited))
 				};
 				if approved {
 					crate::auth::throttle::clear(&src);
@@ -1281,6 +1283,7 @@ pub(crate) async fn bring_online(
 
 				// Its pairing was revoked while it was still connecting: end it like the live ones.
 				crate::pairing::end_if_revoked(&app_h, peer_pubkey.as_ref(), auth_began);
+				crate::pairing::session_listed(&app_h, peer_pubkey.as_ref());
 
 				// Media-over-session: a send-only session handle for the RTP forwarder
 				// tasks (they transmit concurrently with the serve loop's recv), and the

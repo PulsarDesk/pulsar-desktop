@@ -12,6 +12,9 @@
 //! A paired key skips the password and the Allow/Deny popup on later connections. It does
 //! NOT skip the host's 2FA: with Settings → Security → 2FA on, a paired device still sends
 //! the authenticator code (the safer default — pairing replaces the first factor, not both).
+//!
+//! "Block control" on a paired device is stored with it ([`set_block`]): every session of that
+//! key starts without control, however it got in, until the host user allows it again.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,6 +48,9 @@ pub(crate) struct PairedDevice {
 	/// who forged it still lacks this signing key. Empty = not bound yet (older client).
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	pub pq: String,
+	/// The host user blocked its control: its sessions may only watch, until allowed again.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub blocked: bool,
 }
 
 /// The paired-devices list as stored in `<app_config_dir>/paired_devices.json`.
@@ -52,6 +58,11 @@ pub(crate) struct PairedDevice {
 pub(crate) struct TrustStore {
 	#[serde(default)]
 	pub devices: Vec<PairedDevice>,
+	/// Blocked devices that unpaired THEMSELVES. Not trusted; kept so that a client cannot shed
+	/// the block by unpairing. A list of its own: a Pulsar that does not know it trusts nobody
+	/// in it. The host user allows or removes them like the paired ones.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub left_blocked: Vec<PairedDevice>,
 }
 
 /// Hex form of a public key (the store's key).
@@ -110,12 +121,16 @@ impl TrustStore {
 			d.id = clip(id);
 			return false;
 		}
+		// Pairing again does not lift the block.
+		let left = self.left_blocked.len();
+		self.left_blocked.retain(|d| d.key != k);
+		let blocked = self.left_blocked.len() != left;
 		if self.devices.len() >= MAX_DEVICES {
 			if let Some(i) = self
 				.devices
 				.iter()
 				.enumerate()
-				.min_by_key(|(_, d)| d.last_seen.max(d.paired_at))
+				.min_by_key(|(_, d)| (d.blocked, d.last_seen.max(d.paired_at)))
 				.map(|(i, _)| i)
 			{
 				self.devices.remove(i);
@@ -128,6 +143,7 @@ impl TrustStore {
 			paired_at: now_ms,
 			last_seen: 0,
 			pq: String::new(),
+			blocked,
 		});
 		true
 	}
@@ -135,9 +151,46 @@ impl TrustStore {
 	/// Stop trusting the key given as hex. Returns true when an entry was removed.
 	pub fn remove_hex(&mut self, key_hex: &str) -> bool {
 		let k = key_hex.trim().to_ascii_lowercase();
-		let before = self.devices.len();
+		let before = self.devices.len() + self.left_blocked.len();
 		self.devices.retain(|d| d.key != k);
-		self.devices.len() != before
+		self.left_blocked.retain(|d| d.key != k);
+		self.devices.len() + self.left_blocked.len() != before
+	}
+
+	/// The device asked to be forgotten: stop trusting it, but keep a block the host user set.
+	pub fn leave(&mut self, key: &[u8; 32]) -> bool {
+		let k = key_hex(key);
+		let Some(i) = self.devices.iter().position(|d| d.key == k) else { return false };
+		let d = self.devices.remove(i);
+		if d.blocked {
+			self.left_blocked.push(d);
+		}
+		true
+	}
+
+	/// Did the host user block the control of this key?
+	pub fn is_blocked(&self, key: &[u8; 32]) -> bool {
+		let k = key_hex(key);
+		self.devices.iter().any(|d| d.key == k && d.blocked) || self.left_blocked.iter().any(|d| d.key == k)
+	}
+
+	/// Is there an entry for this key, trusted or only blocked?
+	pub fn is_listed(&self, key: &[u8; 32]) -> bool {
+		self.is_trusted(key) || self.is_blocked(key)
+	}
+
+	/// Block / allow the control of a listed device. Returns whether that changed anything.
+	pub fn set_blocked(&mut self, key: &[u8; 32], on: bool) -> bool {
+		if !self.is_listed(key) || self.is_blocked(key) == on {
+			return false;
+		}
+		let k = key_hex(key);
+		// Allowed and not paired: nothing left to keep.
+		self.left_blocked.retain(|d| d.key != k);
+		if let Some(d) = self.devices.iter_mut().find(|d| d.key == k) {
+			d.blocked = on;
+		}
+		true
 	}
 
 	/// Stamp a connection the pairing let in.
@@ -349,12 +402,17 @@ fn note_added(app: &AppHandle, id: &str) {
 	crate::seat::trust_changed();
 }
 
+/// The host user removes the device: its block goes too.
 fn remove(app: &AppHandle, key_hex: &str) -> bool {
+	forget(app, key_hex, |s| s.remove_hex(key_hex))
+}
+
+fn forget(app: &AppHandle, key_hex: &str, take: impl FnOnce(&mut TrustStore) -> bool) -> bool {
 	let path = store_path(app);
 	let removed = {
 		let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 		let mut s = TrustStore::load(&path);
-		let removed = s.remove_hex(key_hex);
+		let removed = take(&mut s);
 		if removed {
 			s.save(&path);
 		}
@@ -408,6 +466,54 @@ pub(crate) fn end_if_revoked(app: &AppHandle, key: Option<&[u8; 32]>, began: Ins
 	}
 }
 
+/// Did the host user block the control of the device with this key?
+pub(crate) fn is_blocked(app: &AppHandle, key: Option<&[u8; 32]>) -> bool {
+	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	key.is_some_and(|k| TrustStore::load(&store_path(app)).is_blocked(k))
+}
+
+/// A session was just listed as live: apply a block set while it was being let in, and tell the
+/// Connections window how it starts. (`set_block` changes the store and the live sessions under
+/// the same lock, so one of the two finds this session.)
+pub(crate) fn session_listed(app: &AppHandle, key: Option<&[u8; 32]>) {
+	if let Some(k) = key {
+		let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		if TrustStore::load(&store_path(app)).is_blocked(k) {
+			crate::state::take_control(&app.state::<crate::state::AppState>().active, k);
+		}
+	}
+	let _ = app.emit("connections-changed", ());
+}
+
+/// The host user blocks (`on`) or allows the control of a paired device: kept across reconnects
+/// and restarts, and applied to all its live sessions. `Ok(false)` = nothing to keep (not a
+/// paired device, or it was not blocked): the caller changes the one session only.
+pub(crate) fn set_block(app: &AppHandle, key: &[u8; 32], on: bool) -> Result<bool, String> {
+	let path = store_path(app);
+	let stored = {
+		let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		let mut s = TrustStore::load(&path);
+		if !s.is_listed(key) || !(on || s.is_blocked(key)) {
+			return Ok(false);
+		}
+		if s.set_blocked(key, on) {
+			s.save(&path);
+		}
+		crate::state::set_control(&app.state::<crate::state::AppState>().active, key, !on);
+		crate::auth::preauth::set_view_only(key, on);
+		TrustStore::load(&path).is_blocked(key) == on
+	};
+	tracing::info!(on, "control block of a paired device changed");
+	let _ = app.emit("paired-devices-changed", ());
+	let _ = app.emit("connections-changed", ());
+	if stored {
+		Ok(true)
+	} else {
+		tracing::warn!("the control block could not be saved");
+		Err("could not save the paired devices".into())
+	}
+}
+
 fn parse_key(hex: &str) -> Option<[u8; 32]> {
 	let hex = hex.trim();
 	if hex.len() != 64 {
@@ -431,15 +537,22 @@ pub(crate) struct PairedView {
 	id: String,
 	paired_at: u64,
 	last_seen: u64,
+	/// Its control is blocked.
+	blocked: bool,
+	/// False: it unpaired itself, only its block is left.
+	paired: bool,
 }
 
 #[tauri::command]
 pub(crate) fn list_paired_devices(app: AppHandle) -> Vec<PairedView> {
 	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-	TrustStore::load(&store_path(&app))
-		.devices
+	let s = TrustStore::load(&store_path(&app));
+	let left = s.left_blocked.into_iter().map(|d| (d, false));
+	s.devices
 		.into_iter()
-		.map(|d| PairedView {
+		.map(|d| (d, true))
+		.chain(left)
+		.map(|(d, paired)| PairedView {
 			fingerprint: d
 				.key
 				.get(..16)
@@ -454,6 +567,8 @@ pub(crate) fn list_paired_devices(app: AppHandle) -> Vec<PairedView> {
 			id: d.id,
 			paired_at: d.paired_at,
 			last_seen: d.last_seen,
+			blocked: d.blocked,
+			paired,
 		})
 		.collect()
 }
@@ -461,6 +576,15 @@ pub(crate) fn list_paired_devices(app: AppHandle) -> Vec<PairedView> {
 #[tauri::command]
 pub(crate) fn revoke_paired_device(app: AppHandle, key: String) -> bool {
 	revoke(&app, &key)
+}
+
+/// Settings → Security → Paired devices: give a blocked device its control back.
+#[tauri::command]
+pub(crate) fn allow_paired_device(app: AppHandle, key: String) -> Result<bool, String> {
+	match parse_key(&key) {
+		Some(k) => set_block(&app, &k, false),
+		None => Ok(false),
+	}
 }
 
 /// The trust store's devices (seat host `trust.list`).
@@ -486,10 +610,10 @@ pub(crate) fn revoke(app: &AppHandle, key_hex: &str) -> bool {
 	removed
 }
 
-/// Is the key in the list, whatever post-quantum identity is bound to it?
+/// Is the key in the list (paired, or only blocked), whatever post-quantum identity it has?
 fn is_listed(app: &AppHandle, key: &[u8; 32]) -> bool {
 	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-	TrustStore::load(&store_path(app)).is_trusted(key)
+	TrustStore::load(&store_path(app)).is_listed(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -529,7 +653,8 @@ pub(crate) fn make_on_pair(
 		};
 		match m {
 			DataMsg::Unpair => {
-				remove(&app, &key_hex(&key));
+				// The client's own wish: it must not lift a block (`TrustStore::leave`).
+				forget(&app, &key_hex(&key), |s| s.leave(&key));
 				*state.lock().unwrap() = PairState::Done(false, String::new());
 				reply(&out, false, "");
 			}
@@ -635,6 +760,70 @@ mod tests {
 		assert!(!back.remove_hex(&key_hex(&A)), "second revoke is a no-op");
 		back.save(&p);
 		assert!(!TrustStore::load(&p).is_trusted(&A), "revocation persists");
+	}
+
+	#[test]
+	fn a_block_is_kept_until_the_host_user_lifts_it() {
+		let p = tmp("block");
+		let mut s = TrustStore::default();
+		assert!(!s.set_blocked(&A, true), "not paired: nothing to keep");
+		s.add(&A, "Laptop", "1", 1);
+		s.add(&B, "Other", "1", 1);
+		assert!(s.set_blocked(&A, true) && !s.set_blocked(&A, true));
+		s.save(&p);
+		// A restart, a reconnect and pairing again keep it; the same id with another key is free.
+		let mut s = TrustStore::load(&p);
+		assert!(s.is_blocked(&A) && s.is_trusted(&A) && !s.is_blocked(&B));
+		s.touch_pq(&A, 5, Some(&[7; 32]));
+		s.add(&A, "Laptop 2", "2", 6);
+		assert!(s.is_blocked(&A));
+		assert!(s.set_blocked(&A, false) && !s.is_blocked(&A) && s.is_trusted(&A));
+		s.set_blocked(&A, true);
+		assert!(s.remove_hex(&key_hex(&A)));
+		assert!(!s.is_listed(&A), "removing the pairing removes the block");
+		s.add(&A, "Laptop", "1", 7);
+		assert!(!s.is_blocked(&A));
+	}
+
+	#[test]
+	fn a_client_cannot_shed_its_block() {
+		let p = tmp("leave");
+		let mut s = TrustStore::default();
+		s.add(&A, "Laptop", "1", 1);
+		s.add(&B, "Other", "2", 1);
+		s.set_blocked(&A, true);
+		assert!(s.leave(&A) && s.leave(&B) && !s.leave(&B));
+		assert!(!s.is_listed(&B), "not blocked: forgotten");
+		s.save(&p);
+		let mut s = TrustStore::load(&p);
+		assert!(!s.is_trusted(&A) && s.is_blocked(&A), "no longer trusted, still blocked");
+		s.add(&A, "Laptop", "1", 2);
+		assert!(s.is_trusted(&A) && s.is_blocked(&A) && s.left_blocked.is_empty());
+		s.leave(&A);
+		assert!(s.set_blocked(&A, false) && !s.is_listed(&A));
+		s.add(&A, "Laptop", "1", 3);
+		s.set_blocked(&A, true);
+		s.leave(&A);
+		assert!(s.remove_hex(&key_hex(&A)) && !s.is_listed(&A));
+		// Many new pairings do not push a blocked device out.
+		s.add(&A, "Laptop", "1", 1);
+		s.set_blocked(&A, true);
+		for i in 0..MAX_DEVICES as u8 + 3 {
+			s.add(&[i.wrapping_add(2); 32], "d", "id", 100 + i as u64);
+		}
+		assert!(s.is_blocked(&A) && s.devices.len() == MAX_DEVICES);
+	}
+
+	/// A file of an older Pulsar loads as it is and is written back the same.
+	#[test]
+	fn an_old_store_loads_unchanged() {
+		let old = format!(
+			r#"{{"devices":[{{"key":"{}","name":"PC","id":"1","paired_at":5,"last_seen":6}}]}}"#,
+			key_hex(&A)
+		);
+		let s: TrustStore = serde_json::from_str(&old).unwrap();
+		assert!(s.is_trusted(&A) && !s.is_blocked(&A) && s.left_blocked.is_empty());
+		assert_eq!(serde_json::to_string(&s).unwrap(), old);
 	}
 
 	#[test]
