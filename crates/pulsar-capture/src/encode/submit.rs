@@ -25,6 +25,16 @@ impl Encoder {
 		self.hdr_conv.is_some()
 	}
 
+	/// The picture size in the stream.
+	pub(crate) fn size(&self) -> (u32, u32) {
+		(self.width, self.height)
+	}
+
+	/// The capture runs on another GPU: every frame crosses over system memory.
+	pub(crate) fn other_gpu(&self) -> bool {
+		self.amd_shared.is_some()
+	}
+
 	/// Encode ONE paced tick: BGRA→NV12 (GPU), map→encode→lock the bitstream,
 	/// packetize the Annex-B AU to RTP, unmap. `is_new==false` still encodes (steady
 	/// cadence; NVENC emits a tiny P-frame). Per-frame errors are non-fatal upstream,

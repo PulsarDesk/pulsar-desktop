@@ -4422,7 +4422,8 @@ pub(super) fn make_on_stream(
 		// Which encoders the Windows native path tries, in order: NVENC; the capture GPU's own
 		// hardware encoder through Media Foundation (in-process: live bitrate, keyframe on request,
 		// long-term-reference loss recovery, emit-on-arrival; `pulsar-capture` `encode/mf.rs`) where
-		// that GPU has the codec; Microsoft's software H.264 encoder. Each only for the negotiated
+		// that GPU has the codec; another GPU's hardware encoder over a copy (NVENC, then Media
+		// Foundation); Microsoft's software H.264 encoder. Each only for the negotiated
 		// codec, and not again in a session where it stalled or failed. A "software" pick takes the
 		// last one only. `PULSAR_NATIVE_MF=0` leaves the Media Foundation step out.
 		#[cfg(windows)]
@@ -4448,8 +4449,12 @@ pub(super) fn make_on_stream(
 				&& !av1_on_ffmpeg
 				&& nvenc_told.load(std::sync::atomic::Ordering::SeqCst)
 				&& crate::process::nvenc_codecs_now().contains(&nc);
+			let mf_other = hw
+				&& native_mf_wanted(HwEncoder::MediaFoundation)
+				&& !av1_on_ffmpeg
+				&& pulsar_capture::mf_codecs_other_gpu(target_hwnd.is_none().then_some(ffmpeg_display_idx)).contains(&nc);
 			let sw = codec == pipeline::VCodec::H264 && pulsar_capture::mf_software_h264();
-			[(encoder == HwEncoder::Nvenc, N::Nvenc), (mf, N::MediaFoundation), (nvenc_later, N::Nvenc), (sw, N::MfSoftware)]
+			[(encoder == HwEncoder::Nvenc, N::Nvenc), (mf, N::MediaFoundation), (nvenc_later, N::Nvenc), (mf_other, N::MediaFoundationOther), (sw, N::MfSoftware)]
 				.into_iter()
 				.filter(|(on, e)| *on && !native_off.contains(e))
 				.map(|(_, e)| e)
@@ -4939,7 +4944,12 @@ pub(super) fn make_on_stream(
 						} else {
 							flat_ticks += 1;
 						}
-						if flat_ticks == if n == 0 { NATIVE_DRY_TICKS } else { NATIVE_STUCK_TICKS } {
+						let limit = if n == 0 { NATIVE_DRY_TICKS } else { NATIVE_STUCK_TICKS };
+						// The capture thread says its encoder is dead: no need to wait for the rest.
+						if cs.snapshot().failed {
+							flat_ticks = flat_ticks.max(limit);
+						}
+						if flat_ticks == limit {
 							let why = if n == 0 {
 								"a fresh native capture delivered no frame"
 							} else {
@@ -5014,6 +5024,12 @@ pub(super) fn make_on_stream(
 						label_enc.replacen(HwEncoder::Nvenc.label(), HwEncoder::MediaFoundation.label(), 1)
 					} else {
 						label_enc.clone()
+					};
+					// The encoder sits on another GPU than the monitor, or could not carry the size.
+					#[cfg(windows)]
+					let label_now = match cap_stats.as_ref().map(|c| c.snapshot()) {
+						Some(c) => mark_native_path(label_now, c.other_gpu, eff_h, c.limited_height),
+						None => label_now,
 					};
 					// The codec leads the label ("H.265 · …"): mark a stream NVENC encodes in 4:4:4.
 					#[cfg(windows)]
@@ -5182,7 +5198,10 @@ pub(super) fn make_on_stream(
 					tried.push(e.label());
 				}
 			}
+			// H.264 is the way out only when the client decodes it too.
 			let h264_works = codec != pipeline::VCodec::H264
+				&& (req.decode_codecs.is_empty()
+					|| req.decode_codecs.iter().any(|c| codec_from_str(c) == pipeline::VCodec::H264))
 				&& crate::process::software_codecs(&ffmpeg).contains(&pipeline::VCodec::H264);
 			#[cfg(windows)]
 			let refused = capture_refused && candidates.is_empty();
@@ -5431,7 +5450,7 @@ fn no_encoder_message(tried: &[&str], codec: pipeline::VCodec, h264_works: bool)
 		format!("{} ({}).", crate::i18n::wire("host.encodeFailed"), tried.join(", "))
 	};
 	m.push_str(if h264_works {
-		" Choose H.264 as the codec and connect again."
+		" Choose H.264 as the codec in the session menu, or connect again with it."
 	} else if cfg!(target_os = "linux") {
 		" Install GStreamer's x264 plugin (gst-plugins-ugly) or ffmpeg on the host."
 	} else {
@@ -5445,8 +5464,35 @@ fn no_encoder_message(tried: &[&str], codec: pipeline::VCodec, h264_works: bool)
 fn native_label(e: pulsar_capture::NativeEncoder) -> HwEncoder {
 	match e {
 		pulsar_capture::NativeEncoder::Nvenc => HwEncoder::Nvenc,
-		pulsar_capture::NativeEncoder::MediaFoundation => HwEncoder::MediaFoundation,
+		pulsar_capture::NativeEncoder::MediaFoundation | pulsar_capture::NativeEncoder::MediaFoundationOther => HwEncoder::MediaFoundation,
 		pulsar_capture::NativeEncoder::MfSoftware => HwEncoder::Software,
+	}
+}
+
+/// The stats label ("codec · encoder · {height}p · …") with what the native path did: the encoder
+/// runs on another GPU, or streams `limited` lines because it cannot carry `height` (0 = it can).
+#[cfg(windows)]
+fn mark_native_path(label: String, other_gpu: bool, height: u32, limited: u32) -> String {
+	let mut parts: Vec<String> = label.split(" · ").map(str::to_owned).collect();
+	if let (true, Some(p)) = (other_gpu, parts.get_mut(1)) {
+		p.push_str(" (other GPU)");
+	}
+	if let (true, Some(p)) = (limited > 0, parts.get_mut(2)) {
+		*p = p.replacen(&format!("{height}p"), &format!("{limited}p (encoder limit)"), 1);
+	}
+	parts.join(" · ")
+}
+
+#[cfg(all(test, windows))]
+mod native_path_label_tests {
+	#[test]
+	fn the_label_names_the_other_gpu_and_the_encoder_limit() {
+		let l = || "H.264 · Media Foundation · 4320p · 60fps · 40 Mbit".to_string();
+		assert_eq!(super::mark_native_path(l(), false, 4320, 0), l());
+		assert_eq!(
+			super::mark_native_path(l(), true, 4320, 2304),
+			"H.264 · Media Foundation (other GPU) · 2304p (encoder limit) · 60fps · 40 Mbit"
+		);
 	}
 }
 

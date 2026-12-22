@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
 	D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext,
-	ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, D3D11_VIDEO_PROCESSOR_COLOR_SPACE, ID3D11VideoProcessorEnumerator, D3D11_BIND_RENDER_TARGET,
+	D3D11_BOX, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, D3D11_VIDEO_PROCESSOR_COLOR_SPACE, ID3D11VideoProcessorEnumerator, D3D11_BIND_RENDER_TARGET,
 	D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
 	D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
 	D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -188,7 +188,7 @@ mod tests {
 		use super::*;
 		use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 		use windows::Win32::Graphics::Direct3D11::{
-			D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+			D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
 			D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
 			D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
 			D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -433,6 +433,35 @@ pub(super) unsafe fn create_nvidia_device() -> Result<(ID3D11Device, ID3D11Devic
 	}
 }
 
+/// A D3D11 device (BGRA + VIDEO support) on the adapter `luid` (`mf_probe::Gpu::luid`), for an
+/// encoder on another GPU than the monitor's.
+pub(super) unsafe fn create_device_on(luid: i64) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+	let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
+	let mut i = 0u32;
+	while let Ok(adapter) = factory.EnumAdapters1(i) {
+		i += 1;
+		let Ok(d) = adapter.GetDesc1() else { continue };
+		if ((d.AdapterLuid.HighPart as i64) << 32) | d.AdapterLuid.LowPart as i64 != luid {
+			continue;
+		}
+		let (mut dev, mut ctx) = (None, None);
+		D3D11CreateDevice(
+			&adapter,
+			D3D_DRIVER_TYPE_UNKNOWN,
+			HMODULE::default(),
+			D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+			Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+			D3D11_SDK_VERSION,
+			Some(&mut dev),
+			None,
+			Some(&mut ctx),
+		)
+		.map_err(|e| format!("D3D11CreateDevice(vendor 0x{:04X}): {e}", d.VendorId))?;
+		return Ok((dev.ok_or("null device")?, ctx.ok_or("null context")?));
+	}
+	Err("the GPU is gone".into())
+}
+
 /// Cross-adapter bridge via a CPU-staging roundtrip (GPU-AGNOSTIC). AMD copies the captured
 /// frame into a CPU-readable STAGING texture; `submit` maps it and uploads the pixels to the
 /// NVIDIA BGRA (DEFAULT) the VideoProcessor reads. Replaces the keyed-mutex shared-texture path:
@@ -451,6 +480,21 @@ pub(super) struct CrossAdapterBridge {
 }
 
 impl CrossAdapterBridge {
+	/// One captured BGRA frame of `w × h` → the encoder GPU's texture, over system memory (the
+	/// `Map` waits for the copy). `ctx` = the encoder device's context.
+	pub(super) unsafe fn hop(&self, frame: &ID3D11Texture2D, ctx: &ID3D11DeviceContext, w: u32, h: u32) -> Result<&ID3D11Texture2D, String> {
+		let area = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+		// (A box, not CopyResource: a window's texture can be one odd pixel larger.)
+		self.amd_context.CopySubresourceRegion(&self.amd_shared, 0, 0, 0, 0, frame, 0, Some(&area));
+		let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+		self.amd_context
+			.Map(&self.amd_shared, 0, D3D11_MAP_READ, 0, Some(&mut m))
+			.map_err(|e| format!("other GPU: Map: {e}"))?;
+		ctx.UpdateSubresource(&self.nvidia_bgra, 0, None, m.pData, m.RowPitch, 0);
+		self.amd_context.Unmap(&self.amd_shared, 0);
+		Ok(&self.nvidia_bgra)
+	}
+
 	/// Create the shared BGRA on the AMD (capture) device, open it on the NVIDIA device,
 	/// and allocate the NVIDIA-side staging. `amd_device`/`amd_ctx` are the capture device;
 	/// `nv_device` is the NVENC device; `w`/`h` is the bridge surface size.

@@ -128,6 +128,38 @@ fn vui_444(vui: &mut [u32; 28]) {
 	nvenc::set_vui_colour(vui, true, BT709, BT709, BT709);
 }
 
+/// The picture sizes this GPU's NVENC takes for `codec`. Every caps query it does not answer is
+/// no limit. Its rate (`NV_ENC_CAPS_MB_PER_SEC_MAX`, "maximum aggregate throughput" in
+/// nvEncodeAPI.h) is logged only: the header does not say for which preset it holds, Sunshine does
+/// not check it, and a stream held to it would lose frame rate on GPUs that encode more.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) unsafe fn size_limits(
+	fns: &nvenc::NV_ENCODE_API_FUNCTION_LIST,
+	enc: *mut c_void,
+	codec: Codec,
+) -> super::limits::SizeLimits {
+	let guid = match codec {
+		Codec::H264 => nvenc::NV_ENC_CODEC_H264_GUID,
+		Codec::H265 => nvenc::NV_ENC_CODEC_HEVC_GUID,
+		Codec::Av1 => nvenc::NV_ENC_CODEC_AV1_GUID,
+	};
+	let query = |which: u32| -> u32 {
+		let Some(f) = fns.nvEncGetEncodeCaps else { return 0 };
+		let mut q: nvenc::NV_ENC_CAPS_PARAM = std::mem::zeroed();
+		q.version = nvenc::NV_ENC_CAPS_PARAM_VER;
+		q.capsToQuery = which;
+		let mut v: i32 = 0;
+		if f(enc, guid, &mut q, &mut v) == nvenc::NV_ENC_SUCCESS { v.max(0) as u32 } else { 0 }
+	};
+	let l = super::limits::SizeLimits {
+		width: query(nvenc::NV_ENC_CAPS_WIDTH_MAX),
+		height: query(nvenc::NV_ENC_CAPS_HEIGHT_MAX),
+		blocks: query(nvenc::NV_ENC_CAPS_MB_NUM_MAX),
+	};
+	cap_dbg(&format!("nvenc: {codec:?} limits {l:?}, {} blocks/s", query(nvenc::NV_ENC_CAPS_MB_PER_SEC_MAX)));
+	l
+}
+
 /// Build the stream's NVENC config on the open session `enc` and initialise the encoder.
 /// Everything here is the same for every input resource type (D3D11 texture, CUDA memory).
 pub(super) unsafe fn configure(

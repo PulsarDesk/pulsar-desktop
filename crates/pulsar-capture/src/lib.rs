@@ -94,6 +94,11 @@ pub enum NativeEncoder {
 	/// without NVENC (Qualcomm Adreno, AMD, Intel). Live bitrate, keyframe on request,
 	/// long-term-reference loss recovery where the MFT has it.
 	MediaFoundation,
+	/// The same on another GPU of the PC than the one that drives the monitor, when that one does
+	/// not encode the codec (or drives it without a driver, Microsoft Basic Render): each frame is
+	/// copied over system memory. SDR 4:2:0. Ask `mf_codecs_other_gpu` first. (NVENC does the same
+	/// by itself on a monitor of another GPU.)
+	MediaFoundationOther,
 	/// Microsoft's software H.264 encoder on the CPU (`encode/mf_sw.rs`): the last resort when no
 	/// GPU here encodes. H.264 SDR 4:2:0 only, on any capture GPU (or none); size and frame rate
 	/// are held to `software_encoder_limits`. Ask `mf_software_h264` first.
@@ -141,6 +146,15 @@ pub struct CaptureStats {
 	pub encoded: u32,
 	/// The current encoder streams 4:4:4 (see `CaptureConfig::yuv444`).
 	pub yuv444: bool,
+	/// The encoder runs on another GPU than the capture (a copy over system memory per frame).
+	/// Windows only.
+	pub other_gpu: bool,
+	/// The stream's height when the encoder could not carry the size asked for; 0 = it does.
+	/// Windows only.
+	pub limited_height: u32,
+	/// The encoder has failed on every frame for over a second, again after a rebuild (or the
+	/// rebuild itself failed): take another one. Windows only.
+	pub failed: bool,
 }
 
 /// The atomics behind [`CaptureStats`], written by the capture thread.
@@ -168,6 +182,10 @@ pub struct LiveStats {
 	pub(crate) hdr_peak_nits: std::sync::atomic::AtomicU32,
 	/// The current build streams 4:4:4.
 	pub(crate) yuv444: std::sync::atomic::AtomicBool,
+	/// See [`CaptureStats::other_gpu`], `limited_height`, `failed`.
+	pub(crate) other_gpu: std::sync::atomic::AtomicBool,
+	pub(crate) limited_height: std::sync::atomic::AtomicU32,
+	pub(crate) failed: std::sync::atomic::AtomicBool,
 }
 
 /// Tells how long a monotonic counter has been flat. The host feeds it the capture thread's
@@ -228,6 +246,9 @@ impl LiveStats {
 			encoded: self.encoded.load(Relaxed),
 			hdr: self.hdr.load(Relaxed),
 			yuv444: self.yuv444.load(Relaxed),
+			other_gpu: self.other_gpu.load(Relaxed),
+			limited_height: self.limited_height.load(Relaxed),
+			failed: self.failed.load(Relaxed),
 		}
 	}
 
@@ -532,7 +553,7 @@ pub use encode::gpu_vendors;
 // The display GPU's hardware encoders through Media Foundation (non-NVIDIA hosts' native path).
 #[cfg(windows)]
 pub use encode::mf_probe::{
-	mf_codecs, mf_codecs_for_output, mf_hevc_main10, mf_report, mf_software_h264, mf_vendor_codecs,
+	mf_codecs, mf_codecs_for_output, mf_codecs_other_gpu, mf_hevc_main10, mf_ltr_allowed, mf_report, mf_software_h264, mf_vendor_codecs,
 };
 // The size / frame rate a `NativeEncoder::MfSoftware` stream is held to.
 #[cfg(windows)]
@@ -765,6 +786,22 @@ impl AnyEncoder {
 			AnyEncoder::Sw(e) => Some(e.encode_latency_us()),
 		}
 	}
+	/// The encoder runs on another GPU than the capture.
+	fn other_gpu(&self) -> bool {
+		match self {
+			AnyEncoder::Nv(e) => e.other_gpu(),
+			AnyEncoder::Mf(e) => e.other_gpu(),
+			AnyEncoder::Sw(_) => false,
+		}
+	}
+	/// The picture size in the stream (`None`: as asked for).
+	fn size(&self) -> Option<(u32, u32)> {
+		match self {
+			AnyEncoder::Nv(e) => Some(e.size()),
+			AnyEncoder::Mf(e) => Some(e.size()),
+			AnyEncoder::Sw(_) => None,
+		}
+	}
 	/// The stream is 4:4:4 (Media Foundation, hardware or software, encodes 4:2:0 only).
 	fn yuv444(&self) -> bool {
 		match self {
@@ -907,7 +944,8 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 			// refuses), nothing to measure. Media Foundation is 8-bit 4:2:0 here: no 4:4:4, no HDR10.
 			// The software encoder (`MfSoftware`) takes the same route on whatever GPU captures.
 			let sw = cfg.encoder == NativeEncoder::MfSoftware;
-			let mf_only = sw || cfg.encoder == NativeEncoder::MediaFoundation;
+			let mf_other = cfg.encoder == NativeEncoder::MediaFoundationOther;
+			let mf_only = sw || mf_other || cfg.encoder == NativeEncoder::MediaFoundation;
 			// 4:4:4 still wanted for this capture: off once this GPU's NVENC turned out not to
 			// encode it (its caps, or a 4:4:4 encoder that failed to build — see below), and from
 			// the start when an earlier capture learned that (`no_444`).
@@ -941,10 +979,12 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 			// too it stays (the host tells the client — CaptureStats::encoded stays 0).
 			let mut dry_switched_on: Option<u32> = None;
 			let qpc = dxgi::platform::Qpc::new();
+			// An encoder whose every frame fails is rebuilt once, then reported (`CaptureStats::failed`).
+			let mut fail_watch = encode::limits::FailWatch::default();
 			// HDR10 (CaptureConfig::hdr): HEVC / AV1 on NVENC, HEVC Main10 on a Media Foundation
 			// encoder (`encode/mf.rs`). Cleared for the rest of the session when an HDR encoder
 			// build fails (the stream then goes on in SDR instead of leaving the native path).
-			let mut hdr_ok = cfg.hdr && !sw && matches!(cfg.codec, Codec::H265 | Codec::Av1);
+			let mut hdr_ok = cfg.hdr && !sw && !mf_other && matches!(cfg.codec, Codec::H265 | Codec::Av1);
 			loop {
 				// Another monitor → plan again; a probe step / fallback may have picked the source.
 				if output_idx != plan_output {
@@ -1107,6 +1147,8 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 				};
 				let built = if sw {
 					encode::mf_sw::SwEncoder::new(cap.device(), cap.context(), &params).map(AnyEncoder::Sw)
+				} else if mf_other {
+					encode::mf::MfEncoder::new_other_gpu(cap.device(), cap.context(), &params).map(AnyEncoder::Mf)
 				} else if mf_path {
 					encode::mf::MfEncoder::new(cap.device(), cap.context(), &params).map(AnyEncoder::Mf)
 				} else {
@@ -1150,6 +1192,7 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 							let what = match cfg.encoder {
 								NativeEncoder::MfSoftware => "mf software init",
 								NativeEncoder::MediaFoundation => "mf init",
+								NativeEncoder::MediaFoundationOther => "mf other GPU init",
 								NativeEncoder::Nvenc => "nvenc init",
 							};
 							let _ = init_tx.send(Err(format!("{what}: {e}")));
@@ -1161,6 +1204,7 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 							continue;
 						}
 						cap_log(&format!("BUILD #{build_no} enc FAILED output={output_idx} (last-good too): {e} — THREAD DYING"));
+						stats_t.failed.store(true, Ordering::Relaxed);
 						return;
 					}
 				};
@@ -1215,6 +1259,10 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 					encode_log(&format!("HDR10 stream: {:?} {w}x{h} (FP16 scRGB → P010 PQ)", cfg.codec));
 				}
 				stats_t.yuv444.store(enc.yuv444(), Ordering::Relaxed);
+				stats_t.other_gpu.store(enc.other_gpu(), Ordering::Relaxed);
+				let asked = if rotation == 90 || rotation == 270 { (h, w) } else { (w, h) };
+				let limited = enc.size().filter(|s| *s != asked).map_or(0, |(_, h)| h);
+				stats_t.limited_height.store(limited, Ordering::Relaxed);
 				stats_t.source.store(
 					match (cfg.window_hwnd.is_some(), mf_only, source) {
 						(true, _, _) if sw => 11,
@@ -1359,7 +1407,21 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 							if submit_errs <= 3 || submit_errs % 240 == 0 {
 								cap_log(&format!("build #{build_no} submit err #{submit_errs}: {e}"));
 							}
+							match fail_watch.failed(std::time::Instant::now()) {
+								encode::limits::FailStep::Wait => {}
+								encode::limits::FailStep::Rebuild => {
+									encode_log(&format!("the encoder fails on every frame ({e}) — rebuilding it"));
+									rebuild.store(true, Ordering::Relaxed);
+								}
+								encode::limits::FailStep::Dead => {
+									if !stats_t.failed.swap(true, Ordering::Relaxed) {
+										encode_log(&format!("the rebuilt encoder fails too ({e}) — it is dead"));
+									}
+								}
+							}
 						} else {
+							fail_watch.ok();
+							stats_t.failed.store(false, Ordering::Relaxed);
 							frames_sent += 1;
 							stats_t.encoded.fetch_add(1, Ordering::Relaxed);
 							// G2: smooth per-frame encode wall-time (µs) into the EWMA atom.

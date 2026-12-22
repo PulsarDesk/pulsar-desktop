@@ -149,7 +149,11 @@ pub const NV_ENC_NUM_REF_FRAMES_1: u32 = 0x1;
 // NV_ENC_PIC_TYPE (NV_ENC_LOCK_BITSTREAM::pictureType) of an IDR picture.
 pub const NV_ENC_PIC_TYPE_IDR: u32 = 0x03;
 // NV_ENC_CAPS ordinals (nvEncodeAPI.h 12.2 enum order — implicit values from 0).
+pub const NV_ENC_CAPS_WIDTH_MAX: u32 = 16;
+pub const NV_ENC_CAPS_HEIGHT_MAX: u32 = 17;
 pub const NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION: u32 = 28;
+pub const NV_ENC_CAPS_MB_NUM_MAX: u32 = 31;
+pub const NV_ENC_CAPS_MB_PER_SEC_MAX: u32 = 32;
 pub const NV_ENC_CAPS_SUPPORT_YUV444_ENCODE: u32 = 33;
 pub const NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES: u32 = 47;
 pub const NV_ENC_CAPS_PARAM_VER: u32 = struct_version(1);
