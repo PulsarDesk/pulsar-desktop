@@ -33,7 +33,13 @@
 //! Verified on the Qualcomm MFT (H.264 + HEVC): a stream with the lost frames and everything
 //! up to the tag removed decodes bit-identical to the full stream from the tag on.
 //!
+//! AV1: Qualcomm's MFT is used only with `PULSAR_MF_AV1=1` (two machine crashes followed AV1
+//! encoding on a Snapdragon X Elite). AMD's and Intel's AV1 MFTs are used when they accept the
+//! stream's types; that path is **UNTESTED on AMD and Intel hardware**. The encoder MFT is the
+//! one of the capture adapter's LUID (`mf_probe::mft_for_gpu`).
+//!
 //! Knobs: `PULSAR_MF_LTR=0` (no LTR recovery), `PULSAR_MF_QVS=0..100` (QualityVsSpeed),
+//! `PULSAR_MF_FLUSH=0` (no flush after the colour conversion), `PULSAR_MF_AV1=1|0` (see above),
 //! `PULSAR_MF_SYSMEM=1` (force the system-memory input), `PULSAR_MF_SURFACES=1..8`,
 //! `PULSAR_MF_RC=n` (rate-control mode, default CBR), `PULSAR_MF_VBV_FRAMES=n`,
 //! `PULSAR_MF_SCENARIO=n`, `PULSAR_IDR_SEC`, `PULSAR_DUMP_BITSTREAM`, `PULSAR_MF_TRACE=1`.
@@ -47,24 +53,18 @@ use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{
-	ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
-	ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-	ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-	D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-	D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-	D3D11_USAGE_STAGING, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-	D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-	D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-	D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+	ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoProcessorOutputView,
+	D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+	D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 
 use super::cap_dbg;
 use super::ltr::LtrPlanner;
 use super::mf_probe;
+use super::nv12_conv::Nv12Converter;
 use crate::rtp::RtpEgress;
 use crate::{Codec, Frame};
 
@@ -173,7 +173,7 @@ impl OutputSide {
 
 	/// One announced output → RTP.
 	unsafe fn output(&mut self, shared: &Shared) -> Result<(), String> {
-		let Some((mut au, key, time)) = self.take_output()? else { return Ok(()) };
+		let Some((mut au, key, time)) = take_output(&self.transform, self.provides_samples, self.out_size, &mut self.seq_header)? else { return Ok(()) };
 		// Its frame (outputs come in input order; an entry before it was dropped inside).
 		let meta = {
 			let mut st = shared.state.lock().unwrap();
@@ -195,15 +195,8 @@ impl OutputSide {
 			}
 			meta
 		};
-		if key && self.codec != Codec::Av1 && !has_parameter_sets(&au, self.codec) {
-			if self.seq_header.is_empty() {
-				self.seq_header = self.sequence_header();
-			}
-			if !self.seq_header.is_empty() {
-				let mut v = self.seq_header.clone();
-				v.extend_from_slice(&au);
-				au = v;
-			}
+		if key {
+			au = with_parameter_sets(&self.transform, self.codec, au, &mut self.seq_header);
 		}
 		if let (true, Some(m)) = (key, self.hdr.as_ref()) {
 			au = crate::hdr::with_hdr_metadata(self.codec, &au, m);
@@ -243,58 +236,81 @@ impl OutputSide {
 		}
 		Ok(())
 	}
+}
 
-	/// `ProcessOutput` → (Annex-B bytes, keyframe, sample time).
-	unsafe fn take_output(&mut self) -> Result<Option<(Vec<u8>, bool, i64)>, String> {
-		loop {
-			let mut data = [MFT_OUTPUT_DATA_BUFFER::default(); 1];
-			if !self.provides_samples {
-				let s = MFCreateSample().map_err(|e| e.to_string())?;
-				let b = MFCreateMemoryBuffer(self.out_size).map_err(|e| e.to_string())?;
-				s.AddBuffer(&b).map_err(|e| e.to_string())?;
-				data[0].pSample = std::mem::ManuallyDrop::new(Some(s));
-			}
-			let mut status = 0u32;
-			let r = self.transform.ProcessOutput(0, &mut data, &mut status);
-			let sample = std::mem::ManuallyDrop::take(&mut data[0].pSample);
-			std::mem::ManuallyDrop::drop(&mut data[0].pEvents);
-			match r {
-				Ok(()) => {}
-				Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-					// Renegotiate the output type the encoder now proposes, then retry.
-					let t = self.transform.GetOutputAvailableType(0, 0).map_err(|e| e.to_string())?;
-					self.transform.SetOutputType(0, &t, 0).map_err(|e| e.to_string())?;
-					self.seq_header.clear();
-					continue;
-				}
-				Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
-				Err(e) => return Err(format!("ProcessOutput: {e}")),
-			}
-			let Some(sample) = sample else { return Ok(None) };
-			let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).map(|v| v != 0).unwrap_or(false);
-			let time = sample.GetSampleTime().unwrap_or(i64::MIN);
-			let buf = sample.ConvertToContiguousBuffer().map_err(|e| e.to_string())?;
-			let mut ptr: *mut u8 = std::ptr::null_mut();
-			let mut len = 0u32;
-			buf.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| e.to_string())?;
-			let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-			let _ = buf.Unlock();
-			return Ok(Some((bytes, key, time)));
+/// `ProcessOutput` → (Annex-B bytes, keyframe, sample time); `None` = the encoder needs input.
+/// A new output type (stream change) clears the cached `seq_header`.
+pub(super) unsafe fn take_output(
+	transform: &IMFTransform,
+	provides_samples: bool,
+	out_size: u32,
+	seq_header: &mut Vec<u8>,
+) -> Result<Option<(Vec<u8>, bool, i64)>, String> {
+	loop {
+		let mut data = [MFT_OUTPUT_DATA_BUFFER::default(); 1];
+		if !provides_samples {
+			let s = MFCreateSample().map_err(|e| e.to_string())?;
+			let b = MFCreateMemoryBuffer(out_size).map_err(|e| e.to_string())?;
+			s.AddBuffer(&b).map_err(|e| e.to_string())?;
+			data[0].pSample = std::mem::ManuallyDrop::new(Some(s));
 		}
+		let mut status = 0u32;
+		let r = transform.ProcessOutput(0, &mut data, &mut status);
+		let sample = std::mem::ManuallyDrop::take(&mut data[0].pSample);
+		std::mem::ManuallyDrop::drop(&mut data[0].pEvents);
+		match r {
+			Ok(()) => {}
+			Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+				// Renegotiate the output type the encoder now proposes, then retry.
+				let t = transform.GetOutputAvailableType(0, 0).map_err(|e| e.to_string())?;
+				transform.SetOutputType(0, &t, 0).map_err(|e| e.to_string())?;
+				seq_header.clear();
+				continue;
+			}
+			Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+			Err(e) => return Err(format!("ProcessOutput: {e}")),
+		}
+		let Some(sample) = sample else { return Ok(None) };
+		let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).map(|v| v != 0).unwrap_or(false);
+		let time = sample.GetSampleTime().unwrap_or(i64::MIN);
+		let buf = sample.ConvertToContiguousBuffer().map_err(|e| e.to_string())?;
+		let mut ptr: *mut u8 = std::ptr::null_mut();
+		let mut len = 0u32;
+		buf.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| e.to_string())?;
+		let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+		let _ = buf.Unlock();
+		return Ok(Some((bytes, key, time)));
 	}
+}
 
-	/// The encoder's parameter sets (Annex-B) from its current output type.
-	unsafe fn sequence_header(&self) -> Vec<u8> {
-		let Ok(t) = self.transform.GetOutputCurrentType(0) else { return Vec::new() };
-		let mut p: *mut u8 = std::ptr::null_mut();
-		let mut n = 0u32;
-		if t.GetAllocatedBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut p, &mut n).is_err() || p.is_null() {
-			return Vec::new();
-		}
-		let v = std::slice::from_raw_parts(p, n as usize).to_vec();
-		windows::Win32::System::Com::CoTaskMemFree(Some(p as *const c_void));
-		v
+/// The encoder's parameter sets (Annex-B) from its current output type.
+unsafe fn sequence_header(transform: &IMFTransform) -> Vec<u8> {
+	let Ok(t) = transform.GetOutputCurrentType(0) else { return Vec::new() };
+	let mut p: *mut u8 = std::ptr::null_mut();
+	let mut n = 0u32;
+	if t.GetAllocatedBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut p, &mut n).is_err() || p.is_null() {
+		return Vec::new();
 	}
+	let v = std::slice::from_raw_parts(p, n as usize).to_vec();
+	windows::Win32::System::Com::CoTaskMemFree(Some(p as *const c_void));
+	v
+}
+
+/// A keyframe that comes without its parameter sets gets them from the encoder's output type
+/// (`seq_header` caches them). AV1 keyframes are left as they are.
+pub(super) unsafe fn with_parameter_sets(transform: &IMFTransform, codec: Codec, au: Vec<u8>, seq_header: &mut Vec<u8>) -> Vec<u8> {
+	if codec == Codec::Av1 || has_parameter_sets(&au, codec) {
+		return au;
+	}
+	if seq_header.is_empty() {
+		*seq_header = sequence_header(transform);
+	}
+	if seq_header.is_empty() {
+		return au;
+	}
+	let mut v = seq_header.clone();
+	v.extend_from_slice(&au);
+	v
 }
 
 /// How frames reach the MFT.
@@ -313,21 +329,18 @@ pub struct MfEncoder {
 	out_thread: Option<std::thread::JoinHandle<()>>,
 	device: ID3D11Device,
 	context: ID3D11DeviceContext,
-	vdevice: ID3D11VideoDevice,
-	vctx: ID3D11VideoContext,
-	vproc: ID3D11VideoProcessor,
-	vp_enum: ID3D11VideoProcessorEnumerator,
+	/// BGRA → NV12 (`None` for an HDR10 build, which has `hdr_conv`).
+	nv12_conv: Option<Nv12Converter>,
+	/// Flush the capture context after the conversion (`PULSAR_MF_FLUSH=0` = off).
+	flush: bool,
 	surfaces: Vec<(ID3D11Texture2D, Option<ID3D11VideoProcessorOutputView>)>,
 	/// HDR10 (`EncParams::hdr`, HEVC): FP16 scRGB frames → P010 BT.2020 PQ surfaces by the shader
 	/// passes of `hdr_conv.rs`, one converter per surface; the stream is HEVC Main10.
 	hdr_conv: Vec<super::hdr_conv::HdrConverter>,
 	next_surface: usize,
-	in_view: Option<(*mut c_void, ID3D11VideoProcessorInputView)>,
 	input: InputMode,
 	width: u32,
 	height: u32,
-	rotation: u32,
-	rotation_set: bool,
 	rtp: Arc<RtpEgress>,
 	bitrate_kbps: Arc<AtomicU32>,
 	fps: u32,
@@ -372,11 +385,15 @@ impl MfEncoder {
 		hdr_tags: bool,
 	) -> Result<Self, String> {
 		// 1. The encoder MFT of THIS adapter (a hybrid host lists NVIDIA's too).
-		let vendor = adapter_vendor(device).ok_or("mf: capture adapter unknown")?;
+		let gpu = mf_probe::device_gpu(device).ok_or("mf: capture adapter unknown")?;
+		let vendor = gpu.vendor;
 		if vendor == VENDOR_NVIDIA {
 			// A wedged NVIDIA driver hangs its MFT exactly like NVENC (2026-11-13), and NVENC is
 			// the better encoder there anyway.
 			return Err("mf: the capture GPU is NVIDIA's (NVENC path)".into());
+		}
+		if p.codec == Codec::Av1 && !mf_probe::av1_allowed(vendor) {
+			return Err(format!("mf: AV1 is off on adapter vendor 0x{vendor:04X} (PULSAR_MF_AV1=1 turns it on)"));
 		}
 		let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
 		MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("MFStartup: {e}"))?;
@@ -409,8 +426,7 @@ impl MfEncoder {
 			return Err("mf: HDR — this GPU cannot render into P010".into());
 		}
 
-		let only_gpu = mf_probe::hardware_vendors().len() == 1;
-		let mft = mf_probe::mft_for_vendor(mf_probe::hardware_mfts(p.codec), vendor, only_gpu)
+		let mft = mf_probe::mft_for_gpu(p.codec, &gpu, &mf_probe::hardware_gpus())
 			.ok_or_else(|| format!("mf: no hardware {:?} encoder for adapter vendor 0x{vendor:04X}", p.codec))?;
 		let transform: IMFTransform = mft.activate.ActivateObject().map_err(|e| format!("mf activate: {e}"))?;
 		let name = mft.name.clone();
@@ -515,10 +531,7 @@ impl MfEncoder {
 		set_rate_control(&codec_api, bps, fps, gop, vbv_frames, p.low_latency);
 
 		// 5. BGRA → NV12 on the capture device.
-		let vdevice: ID3D11VideoDevice = device.cast().map_err(|e| format!("mf: no video device ({e}) — capture device lacks VIDEO_SUPPORT"))?;
-		let vctx: ID3D11VideoContext = context.cast().map_err(|e| format!("mf: no video context: {e}"))?;
-		let (vp_enum, vproc) = super::d3d::build_video_processor(&vdevice, cap_w, cap_h, w, h)?;
-		super::d3d::set_sdr_colour_spaces(&vctx, &vproc); // BT.709 limited, as the media type says
+		let nv12_conv = if hdr { None } else { Some(Nv12Converter::new(device, context, (cap_w, cap_h), (w, h), p.rotation)?) };
 		let nsurf = std::env::var("PULSAR_MF_SURFACES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| (1..=8).contains(n)).unwrap_or(SURFACES);
 		let mut surfaces = Vec::with_capacity(nsurf);
 		let mut hdr_conv = Vec::new();
@@ -569,19 +582,14 @@ impl MfEncoder {
 			out_thread: Some(out_thread),
 			device: device.clone(),
 			context: context.clone(),
-			vdevice,
-			vctx,
-			vproc,
-			vp_enum,
+			nv12_conv,
+			flush: std::env::var("PULSAR_MF_FLUSH").map(|v| v != "0").unwrap_or(true),
 			surfaces,
 			hdr_conv,
 			next_surface: 0,
-			in_view: None,
 			input,
 			width: w,
 			height: h,
-			rotation: p.rotation,
-			rotation_set: false,
 			rtp,
 			bitrate_kbps,
 			fps,
@@ -704,7 +712,15 @@ impl MfEncoder {
 			let ctx = self.context.clone();
 			self.hdr_conv[surface].run(&ctx, frame.texture)?;
 		} else {
-			self.blt(frame.texture, surface)?;
+			let conv = self.nv12_conv.as_mut().ok_or("mf: no NV12 converter")?;
+			let (dst, view) = &mut self.surfaces[surface];
+			conv.blt(frame.texture, dst, view)?;
+		}
+		// Send the conversion to the GPU now: recorded commands otherwise wait in this context's
+		// buffer until something else flushes it, and the encoder reads the surface from its own
+		// thread (Chromium flushes here too). The system-memory path flushes with its `Map`.
+		if self.flush && matches!(self.input, InputMode::Dxgi) {
+			self.context.Flush();
 		}
 		let buffer = self.input_buffer(surface)?;
 		let blt_ms = t_blt.elapsed().as_millis();
@@ -800,8 +816,16 @@ impl MfEncoder {
 	unsafe fn input_buffer(&mut self, i: usize) -> Result<IMFMediaBuffer, String> {
 		let tex = &self.surfaces[i].0;
 		match &self.input {
-			InputMode::Dxgi => MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)
-				.map_err(|e| format!("MFCreateDXGISurfaceBuffer: {e}")),
+			InputMode::Dxgi => {
+				let b = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)
+					.map_err(|e| format!("MFCreateDXGISurfaceBuffer: {e}"))?;
+				// A new surface buffer says it holds 0 bytes; some encoder MFTs go by that length
+				// (Chromium sets it for the same reason). Best effort.
+				if let Ok(max) = b.GetMaxLength() {
+					let _ = b.SetCurrentLength(max);
+				}
+				Ok(b)
+			}
 			InputMode::SysMem(staging) => {
 				self.context.CopyResource(staging, tex);
 				let mut m = D3D11_MAPPED_SUBRESOURCE::default();
@@ -827,58 +851,6 @@ impl MfEncoder {
 			}
 		}
 	}
-
-	/// BGRA capture → NV12 surface `i` (scale + rotation), on the capture context.
-	unsafe fn blt(&mut self, src: &ID3D11Texture2D, i: usize) -> Result<(), String> {
-		if self.surfaces[i].1.is_none() {
-			let d = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-				ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-				Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
-			};
-			let mut v = None;
-			self.vdevice
-				.CreateVideoProcessorOutputView(&self.surfaces[i].0, &self.vp_enum, &d, Some(&mut v))
-				.map_err(|e| format!("CreateVideoProcessorOutputView: {e}"))?;
-			self.surfaces[i].1 = v;
-		}
-		let raw = src.as_raw();
-		if self.in_view.as_ref().map(|(k, _)| *k) != Some(raw) {
-			let d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-				FourCC: 0,
-				ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-				Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
-			};
-			let mut v = None;
-			self.vdevice
-				.CreateVideoProcessorInputView(src, &self.vp_enum, &d, Some(&mut v))
-				.map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
-			self.in_view = v.map(|v| (raw, v));
-		}
-		if !self.rotation_set {
-			use windows::Win32::Graphics::Direct3D11::{
-				D3D11_VIDEO_PROCESSOR_ROTATION_180, D3D11_VIDEO_PROCESSOR_ROTATION_270,
-				D3D11_VIDEO_PROCESSOR_ROTATION_90, D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
-			};
-			let rot = match self.rotation {
-				90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
-				180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
-				270 => D3D11_VIDEO_PROCESSOR_ROTATION_270,
-				_ => D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
-			};
-			self.vctx.VideoProcessorSetStreamRotation(&self.vproc, 0, true, rot);
-			self.rotation_set = true;
-		}
-		let out_view = self.surfaces[i].1.clone().ok_or("no output view")?;
-		let in_view = self.in_view.as_ref().map(|(_, v)| v.clone()).ok_or("no input view")?;
-		let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-			Enable: true.into(),
-			pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
-			..Default::default()
-		};
-		let r = self.vctx.VideoProcessorBlt(&self.vproc, &out_view, 0, std::slice::from_ref(&stream));
-		std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
-		r.map_err(|e| format!("VideoProcessorBlt: {e}"))
-	}
 }
 
 impl Drop for MfEncoder {
@@ -891,7 +863,7 @@ impl Drop for MfEncoder {
 /// Pulsar's SDR colour rule on a media type: BT.709 matrix, primaries and transfer, limited
 /// (16–235) range — what the VideoProcessor writes into the NV12 (`d3d::set_sdr_colour_spaces`)
 /// and what the encoder then signals in the VUI.
-const SDR_COLOUR: [(&GUID, i32); 4] = [
+pub(super) const SDR_COLOUR: [(&GUID, i32); 4] = [
 	(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0),
 	(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0),
 	(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0),
@@ -911,7 +883,7 @@ const HDR_COLOUR: [(&GUID, i32); 4] = [
 /// dislikes them rejects the WHOLE type at `set`: then the type goes again without them (the
 /// conversion stays BT.709 limited, only the VUI may stay empty, which clients read as BT.709
 /// limited too), so the colour tag never costs the native encoder. `Ok(true)` = tagged.
-unsafe fn set_type_with_colour(
+pub(super) unsafe fn set_type_with_colour(
 	t: &IMFMediaType,
 	what: &str,
 	colour: &[(&GUID, i32); 4],
@@ -930,13 +902,13 @@ unsafe fn set_type_with_colour(
 }
 
 /// VBV size in bits: `frames` frames of the mean rate.
-fn vbv_bits(bps: u32, fps: u32, frames: u32) -> u32 {
+pub(super) fn vbv_bits(bps: u32, fps: u32, frames: u32) -> u32 {
 	(bps / fps.max(1)).saturating_mul(frames.max(1))
 }
 
 /// Low-latency CBR: mean = peak = `bps`, a `vbv_frames`-frame buffer (no frame may burst past
 /// the link's per-frame budget), no B-frames, `gop`-frame keyframe period, low-latency mode.
-unsafe fn set_rate_control(api: &ICodecAPI, bps: u32, fps: u32, gop: u32, vbv_frames: u32, low_latency: bool) {
+pub(super) unsafe fn set_rate_control(api: &ICodecAPI, bps: u32, fps: u32, gop: u32, vbv_frames: u32, low_latency: bool) {
 	let rc = std::env::var("PULSAR_MF_RC").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(eAVEncCommonRateControlMode_CBR.0 as u32);
 	let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &var_u32(rc));
 	let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(bps));
@@ -960,11 +932,11 @@ fn env_flag(name: &str) -> bool {
 	std::env::var(name).map(|v| v == "1").unwrap_or(false)
 }
 
-fn pack(hi: u32, lo: u32) -> u64 {
+pub(super) fn pack(hi: u32, lo: u32) -> u64 {
 	((hi as u64) << 32) | lo as u64
 }
 
-fn var_u32(v: u32) -> VARIANT {
+pub(super) fn var_u32(v: u32) -> VARIANT {
 	let mut var = VARIANT::default();
 	unsafe {
 		let inner = &mut *var.Anonymous.Anonymous;
@@ -984,14 +956,9 @@ fn var_bool(v: bool) -> VARIANT {
 	var
 }
 
-unsafe fn adapter_vendor(device: &ID3D11Device) -> Option<u32> {
-	let d: IDXGIDevice = device.cast().ok()?;
-	Some(d.GetAdapter().ok()?.GetDesc().ok()?.VendorId)
-}
-
 /// The encoder's NV12 input: a render target for the VideoProcessor, and (when the driver allows
 /// it) an encoder input.
-unsafe fn nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
+pub(super) unsafe fn nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
 	for bind in [D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0, D3D11_BIND_RENDER_TARGET.0] {
 		let desc = D3D11_TEXTURE2D_DESC {
 			Width: w,
@@ -1042,7 +1009,7 @@ unsafe fn p010_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Te
 }
 
 /// CPU-readable NV12 copy for an MFT that only takes system memory.
-unsafe fn staging_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
+pub(super) unsafe fn staging_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
 	let desc = D3D11_TEXTURE2D_DESC {
 		Width: w,
 		Height: h,

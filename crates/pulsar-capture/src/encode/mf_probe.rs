@@ -1,23 +1,68 @@
-//! What this machine's hardware Media Foundation encoders can do: which codecs the display
-//! GPU encodes (`mf_codecs`, for the host's native-path decision) and, for diagnosis, which
-//! `ICodecAPI` knobs each MFT takes (`mf_report`, printed by `examples/mfprobe.rs`).
+//! What this machine's Media Foundation encoders can do: which codecs the display GPU encodes
+//! in hardware (`mf_codecs`, `mf_codecs_for_output`, for the host's native-path decision),
+//! whether Microsoft's software H.264 encoder is installed (`mf_software_h264`) and, for
+//! diagnosis, which `ICodecAPI` knobs each MFT takes (`mf_report`, printed by
+//! `examples/mfprobe.rs`).
+//!
+//! A GPU's encoder is found by its adapter LUID (`MFTEnum2`), so a PC with two GPUs never
+//! reports or opens the other one's MFT; without `MFTEnum2` by the MFT's vendor attribute.
 #![cfg(windows)]
 
 use std::ffi::c_void;
 
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
-use windows::core::Interface;
+use windows::core::{Interface, GUID, HRESULT};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::VARIANT;
 
 use crate::Codec;
 
-/// One hardware encoder MFT: its activation object, friendly name and
-/// `MFT_ENUM_HARDWARE_VENDOR_ID_Attribute` (`VEN_1002`, `VEN_QCOM`, …).
+/// PCI / ACPI vendor ids (DXGI `VendorId`).
+const VENDOR_NVIDIA: u32 = 0x10DE;
+const VENDOR_AMD: u32 = 0x1002;
+const VENDOR_INTEL: u32 = 0x8086;
+#[cfg(test)]
+const VENDOR_QUALCOMM: u32 = 0x4D4F_4351;
+
+/// Intel's hybrid AV1 encoder MFT (partly shader / CPU work, no real-time encoder). Chromium
+/// skips it too.
+const CLSID_INTEL_HYBRID_AV1: GUID = GUID::from_u128(0x62c053ce_5357_4794_8c5a_fbeffeffb82d);
+
+/// One encoder MFT: its activation object, friendly name and
+/// `MFT_ENUM_HARDWARE_VENDOR_ID_Attribute` (`VEN_1002`, `VEN_QCOM`, …; empty for a software one).
 pub(crate) struct HwMft {
 	pub(crate) activate: IMFActivate,
 	pub(crate) name: String,
 	pub(crate) vendor: String,
+	clsid: Option<GUID>,
+}
+
+/// One hardware GPU (DXGI adapter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gpu {
+	pub(crate) vendor: u32,
+	pub(crate) device: u32,
+	/// The adapter LUID as DXGI and Media Foundation lay it out (low part first).
+	pub(crate) luid: i64,
+	/// It drives at least one monitor.
+	pub(crate) display: bool,
+}
+
+/// Whether AV1 may be encoded through Media Foundation on a GPU of `vendor`.
+/// `PULSAR_MF_AV1=1` allows every vendor, `=0` none. By default only AMD and Intel (UNTESTED on
+/// their hardware): Qualcomm stays off because two machine crashes followed AV1 encoding on a
+/// Snapdragon X Elite, and its AV1 MFT is not even opened by the probes.
+pub(crate) fn av1_allowed(vendor: u32) -> bool {
+	av1_policy(vendor, std::env::var("PULSAR_MF_AV1").ok().as_deref())
+}
+
+fn av1_policy(vendor: u32, setting: Option<&str>) -> bool {
+	match setting.map(str::trim) {
+		Some("1") => true,
+		Some("0") => false,
+		_ => matches!(vendor, VENDOR_AMD | VENDOR_INTEL),
+	}
 }
 
 pub(crate) fn subtype(codec: Codec) -> windows::core::GUID {
@@ -28,23 +73,31 @@ pub(crate) fn subtype(codec: Codec) -> windows::core::GUID {
 	}
 }
 
-/// Every async hardware encoder MFT that takes NV12 and emits `codec`, in MF's preferred order.
-pub(crate) unsafe fn hardware_mfts(codec: Codec) -> Vec<HwMft> {
-	let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
-	let in_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-	let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-	let mut count = 0u32;
-	if MFTEnumEx(
-		MFT_CATEGORY_VIDEO_ENCODER,
-		MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-		Some(&in_info),
-		Some(&out_info),
-		&mut list,
-		&mut count,
-	)
-	.is_err()
-		|| list.is_null()
-	{
+/// `MFTEnum2` (Windows 10 1703+), looked up at run time so an older Windows still starts the app.
+type MftEnum2 = unsafe extern "system" fn(
+	GUID,
+	u32,
+	*const MFT_REGISTER_TYPE_INFO,
+	*const MFT_REGISTER_TYPE_INFO,
+	*mut c_void,
+	*mut *mut Option<IMFActivate>,
+	*mut u32,
+) -> HRESULT;
+
+fn mft_enum2() -> Option<MftEnum2> {
+	use std::sync::OnceLock;
+	static F: OnceLock<Option<MftEnum2>> = OnceLock::new();
+	*F.get_or_init(|| unsafe {
+		let lib = libloading::Library::new("mfplat.dll").ok()?;
+		let f = *lib.get::<MftEnum2>(b"MFTEnum2\0").ok()?;
+		std::mem::forget(lib); // the function pointer outlives this call
+		Some(f)
+	})
+}
+
+/// The MFTs of an `MFTEnumEx` / `MFTEnum2` result; frees the array.
+unsafe fn take_list(list: *mut Option<IMFActivate>, count: u32) -> Vec<HwMft> {
+	if list.is_null() {
 		return Vec::new();
 	}
 	let mut v = Vec::new();
@@ -53,6 +106,7 @@ pub(crate) unsafe fn hardware_mfts(codec: Codec) -> Vec<HwMft> {
 			activate: act.clone(),
 			name: attr_string(act, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default(),
 			vendor: attr_string(act, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute).unwrap_or_default(),
+			clsid: act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok(),
 		});
 	}
 	// The array's own references are released with it (the clones above keep theirs).
@@ -61,6 +115,77 @@ pub(crate) unsafe fn hardware_mfts(codec: Codec) -> Vec<HwMft> {
 	}
 	windows::Win32::System::Com::CoTaskMemFree(Some(list as *const c_void));
 	v
+}
+
+/// Encoder MFTs from NV12 to `codec`, in MF's preferred order. Reads the registrations only;
+/// no MFT is created.
+unsafe fn encoders(codec: Codec, flags: MFT_ENUM_FLAG) -> Vec<HwMft> {
+	let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
+	let in_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+	let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+	let mut count = 0u32;
+	match MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&in_info), Some(&out_info), &mut list, &mut count) {
+		Ok(()) => take_list(list, count),
+		Err(_) => Vec::new(),
+	}
+}
+
+/// Every async hardware encoder MFT that takes NV12 and emits `codec`, of every GPU.
+pub(crate) unsafe fn hardware_mfts(codec: Codec) -> Vec<HwMft> {
+	let mut v = encoders(codec, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+	v.retain(|m| m.clsid != Some(CLSID_INTEL_HYBRID_AV1));
+	v
+}
+
+/// The hardware encoder MFTs of the adapter `luid`. `None` when this Windows cannot be asked
+/// (no `MFTEnum2`, or it failed).
+unsafe fn hardware_mfts_of(codec: Codec, luid: i64) -> Option<Vec<HwMft>> {
+	let enum2 = mft_enum2()?;
+	let mut attrs: Option<IMFAttributes> = None;
+	MFCreateAttributes(&mut attrs, 1).ok()?;
+	let attrs = attrs?;
+	attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid.to_le_bytes()).ok()?;
+	let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
+	let in_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+	let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+	let mut count = 0u32;
+	let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+	enum2(MFT_CATEGORY_VIDEO_ENCODER, flags.0 as u32, &in_info, &out_info, attrs.as_raw(), &mut list, &mut count)
+		.ok()
+		.ok()?;
+	let mut v = take_list(list, count);
+	v.retain(|m| m.clsid != Some(CLSID_INTEL_HYBRID_AV1));
+	Some(v)
+}
+
+/// Microsoft's software H.264 encoder ("H264 Encoder MFT"), not activated. Matched by CLSID, so
+/// no third-party software encoder is taken for it.
+pub(crate) unsafe fn software_h264_mft() -> Option<HwMft> {
+	encoders(Codec::H264, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)
+		.into_iter()
+		.find(|m| m.clsid == Some(CLSID_MSH264EncoderMFT))
+}
+
+/// Whether the software H.264 encoder of last resort (`NativeEncoder::MfSoftware`,
+/// `encode/mf_sw.rs`) can be used here: Microsoft's encoder MFT is registered (Windows N without
+/// the Media Feature Pack and some Server installs lack it) and `PULSAR_MF_SOFTWARE` is not `0`.
+/// Cheap: reads the MFT registrations, creates no encoder and touches no GPU. Cached.
+pub fn mf_software_h264() -> bool {
+	use std::sync::OnceLock;
+	static CACHE: OnceLock<bool> = OnceLock::new();
+	*CACHE.get_or_init(|| unsafe {
+		if std::env::var("PULSAR_MF_SOFTWARE").is_ok_and(|v| v == "0") {
+			return false;
+		}
+		let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+		if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
+			return false;
+		}
+		let ok = software_h264_mft().is_some();
+		let _ = MFShutdown();
+		super::cap_dbg(&format!("mf_software_h264: {ok}"));
+		ok
+	})
 }
 
 /// Whether an MFT's vendor attribute names the DXGI adapter vendor `vendor`. PCI vendors are
@@ -79,8 +204,24 @@ pub(crate) fn vendor_matches(attr: &str, vendor: u32) -> bool {
 	false
 }
 
-/// The hardware adapters' vendor ids (DXGI order).
-pub(crate) unsafe fn hardware_vendors() -> Vec<u32> {
+unsafe fn gpu_of(a: &IDXGIAdapter) -> Option<Gpu> {
+	let d = a.GetDesc().ok()?;
+	Some(Gpu {
+		vendor: d.VendorId,
+		device: d.DeviceId,
+		luid: ((d.AdapterLuid.HighPart as i64) << 32) | d.AdapterLuid.LowPart as i64,
+		display: a.EnumOutputs(0).is_ok(),
+	})
+}
+
+/// The GPU a D3D11 device runs on.
+pub(crate) unsafe fn device_gpu(device: &ID3D11Device) -> Option<Gpu> {
+	let d: IDXGIDevice = device.cast().ok()?;
+	gpu_of(&d.GetAdapter().ok()?)
+}
+
+/// The hardware adapters (DXGI order), WARP / Microsoft Basic Render left out.
+pub(crate) unsafe fn hardware_gpus() -> Vec<Gpu> {
 	let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return Vec::new() };
 	let mut v = Vec::new();
 	let mut i = 0;
@@ -88,34 +229,87 @@ pub(crate) unsafe fn hardware_vendors() -> Vec<u32> {
 		i += 1;
 		let Ok(d) = a.GetDesc1() else { continue };
 		if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || d.VendorId == 0x1414 {
-			continue; // WARP / Microsoft Basic Render
+			continue;
 		}
-		if !v.contains(&d.VendorId) {
-			v.push(d.VendorId);
-		}
+		v.extend(a.cast::<IDXGIAdapter>().ok().and_then(|a| gpu_of(&a)));
 	}
 	v
 }
 
-/// The MFT for an adapter of `vendor`: the one whose vendor attribute names it, or — when the
-/// adapter is the machine's only hardware GPU and no attribute matches (a driver that names
-/// itself differently) — the first hardware MFT.
-pub(crate) unsafe fn mft_for_vendor(mfts: Vec<HwMft>, vendor: u32, only_gpu: bool) -> Option<HwMft> {
-	let mut first = None;
-	for m in mfts {
-		if vendor_matches(&m.vendor, vendor) {
-			return Some(m);
+/// Where the MFT of a GPU was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+	/// Index into the adapter's own list (`MFTEnum2`).
+	Own(usize),
+	/// Index into the list of every GPU's MFTs (`MFTEnumEx`).
+	Any(usize),
+}
+
+/// Choose `gpu`'s MFT by the vendor attributes of its own list (`None` = the system could not be
+/// asked per adapter) and of the list of all hardware MFTs:
+///
+/// 1. the adapter's own list: the entry naming its vendor, else one that names no OTHER GPU of
+///    this machine (in case a Windows build ignores the LUID and lists everything);
+/// 2. the entry of the full list naming its vendor — but not when the adapter's own list came
+///    back without one and a different GPU of the same vendor is present: it is that GPU's;
+/// 3. the first entry of the full list, when every GPU here is of this vendor (a driver that
+///    names itself differently).
+fn pick(own: Option<&[&str]>, all: &[&str], gpu: &Gpu, gpus: &[Gpu]) -> Option<Pick> {
+	if let Some(own) = own {
+		let foreign = |a: &str| gpus.iter().any(|g| g.vendor != gpu.vendor && vendor_matches(a, g.vendor));
+		let i = own
+			.iter()
+			.position(|a| vendor_matches(a, gpu.vendor))
+			.or_else(|| own.iter().position(|a| !foreign(a)));
+		if let Some(i) = i {
+			return Some(Pick::Own(i));
 		}
-		if first.is_none() {
-			first = Some(m);
+		// (The same silicon can be listed twice, e.g. for a virtual display: not another GPU.)
+		if gpus.iter().any(|g| g.vendor == gpu.vendor && g.device != gpu.device) {
+			return None;
 		}
 	}
-	first.filter(|_| only_gpu)
+	let only = gpus.iter().all(|g| g.vendor == gpu.vendor);
+	all.iter()
+		.position(|a| vendor_matches(a, gpu.vendor))
+		.or_else(|| (only && !all.is_empty()).then_some(0))
+		.map(Pick::Any)
+}
+
+/// The hardware encoder MFT of `gpu` for `codec` (see [`pick`]); `gpus` = [`hardware_gpus`].
+pub(crate) unsafe fn mft_for_gpu(codec: Codec, gpu: &Gpu, gpus: &[Gpu]) -> Option<HwMft> {
+	let mut own = hardware_mfts_of(codec, gpu.luid);
+	let mut all = hardware_mfts(codec);
+	let picked = {
+		let names = |v: &[HwMft]| v.iter().map(|m| m.vendor.clone()).collect::<Vec<_>>();
+		let own_names = own.as_deref().map(names);
+		let all_names = names(&all);
+		let own_refs: Option<Vec<&str>> = own_names.as_ref().map(|v| v.iter().map(String::as_str).collect());
+		let all_refs: Vec<&str> = all_names.iter().map(String::as_str).collect();
+		pick(own_refs.as_deref(), &all_refs, gpu, gpus)
+	};
+	match picked? {
+		Pick::Own(i) => own.as_mut().map(|v| v.swap_remove(i)),
+		Pick::Any(i) => Some(all.swap_remove(i)),
+	}
+}
+
+/// The GPUs whose encoders the host may stream with: the non-NVIDIA ones that drive a monitor
+/// (capture runs on the monitor's GPU). When none does (no monitor attached yet, or all of them
+/// on the NVIDIA GPU), every non-NVIDIA one.
+fn display_gpus(gpus: &[Gpu]) -> Vec<Gpu> {
+	let other: Vec<Gpu> = gpus.iter().copied().filter(|g| g.vendor != VENDOR_NVIDIA).collect();
+	let shown: Vec<Gpu> = other.iter().copied().filter(|g| g.display).collect();
+	if shown.is_empty() {
+		other
+	} else {
+		shown
+	}
 }
 
 /// The codecs a non-NVIDIA display GPU of this machine encodes through Media Foundation
 /// (H.264 / HEVC / AV1; NVIDIA's own MFT is left to NVENC): the union of [`mf_vendor_codecs`].
-/// Cached for the process.
+/// For one monitor's GPU ask [`mf_codecs_for_output`]. Cached for the process.
 pub fn mf_codecs() -> &'static [Codec] {
 	use std::sync::OnceLock;
 	static CACHE: OnceLock<Vec<Codec>> = OnceLock::new();
@@ -127,37 +321,96 @@ pub fn mf_codecs() -> &'static [Codec] {
 	})
 }
 
-/// Per hardware adapter vendor (DXGI vendor id: `0x1002` AMD, `0x8086` Intel, `0x4D4F4351`
+/// The codecs the GPU that drives monitor `output_idx` (`list_displays` order) encodes through
+/// Media Foundation: exactly what a `NativeEncoder::MediaFoundation` capture of that monitor can
+/// stream. Empty for a monitor on an NVIDIA GPU or on no GPU (Microsoft Basic Render); an index
+/// out of range answers for the first monitor, as the capture does. The GPUs are probed once
+/// per process, the monitor is looked up on every call (no device is created).
+pub fn mf_codecs_for_output(output_idx: u32) -> Vec<Codec> {
+	let gpu = unsafe {
+		CreateDXGIFactory1::<IDXGIFactory1>()
+			.ok()
+			.and_then(|f| crate::dxgi::CaptureDevice::find_output(&f, output_idx).ok())
+			.and_then(|(a, _, _)| a.cast::<IDXGIAdapter>().ok())
+			.and_then(|a| gpu_of(&a))
+	};
+	let Some(gpu) = gpu else { return Vec::new() };
+	let all = gpu_codecs();
+	all.iter()
+		.find(|(g, _)| g.luid == gpu.luid)
+		// A LUID changes when the driver restarts: the same silicon then.
+		.or_else(|| all.iter().find(|(g, _)| (g.vendor, g.device) == (gpu.vendor, gpu.device)))
+		.map(|(_, cs)| cs.clone())
+		.unwrap_or_default()
+}
+
+/// Per vendor of a display GPU (DXGI vendor id: `0x1002` AMD, `0x8086` Intel, `0x4D4F4351`
 /// Qualcomm, …; NVIDIA left out — NVENC serves it), the codecs its Media Foundation encoder
-/// takes: the MFT the native path would pick for that vendor (`mft_for_vendor`) is activated
-/// and must accept an 8-bit output type and an NV12 input type, as `MfEncoder::new` sets them.
+/// takes. A GPU without a monitor is left out when another non-NVIDIA one has one, so a hybrid
+/// PC does not report codecs its capture GPU lacks. AV1 follows [`av1_allowed`].
 /// This is the host's encode-caps probe for the MF family (it replaced the ffmpeg one-frame
 /// `h264_mf` / `*_amf` / `*_qsv` probes). Cached for the process.
 pub fn mf_vendor_codecs() -> &'static [(u32, Vec<Codec>)] {
 	use std::sync::OnceLock;
 	static CACHE: OnceLock<Vec<(u32, Vec<Codec>)>> = OnceLock::new();
+	CACHE.get_or_init(|| {
+		let all = gpu_codecs();
+		let gpus: Vec<Gpu> = all.iter().map(|(g, _)| *g).collect();
+		let mut out: Vec<(u32, Vec<Codec>)> = Vec::new();
+		for gpu in display_gpus(&gpus) {
+			let codecs = all.iter().find(|(g, _)| g.luid == gpu.luid).map(|(_, c)| c.as_slice()).unwrap_or(&[]);
+			match out.iter_mut().find(|(v, _)| *v == gpu.vendor) {
+				Some((_, have)) => {
+					for c in codecs {
+						if !have.contains(c) {
+							have.push(*c);
+						}
+					}
+				}
+				None => out.push((gpu.vendor, codecs.to_vec())),
+			}
+		}
+		super::cap_dbg(&format!("mf_vendor_codecs: {out:04X?}"));
+		out
+	})
+}
+
+/// Every hardware GPU with the codecs its Media Foundation encoder takes (NVIDIA: none): the MFT
+/// the native path would pick for it ([`mft_for_gpu`]) is activated and must accept an 8-bit
+/// output type and an NV12 input type, as `MfEncoder::new` sets them. Nothing is encoded.
+/// Cached for the process.
+fn gpu_codecs() -> &'static [(Gpu, Vec<Codec>)] {
+	use std::sync::OnceLock;
+	static CACHE: OnceLock<Vec<(Gpu, Vec<Codec>)>> = OnceLock::new();
 	CACHE.get_or_init(|| unsafe {
 		let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
 		if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
 			return Vec::new();
 		}
-		let all = hardware_vendors();
-		let only = all.len() == 1;
-		let mut out = Vec::new();
-		for ven in all.into_iter().filter(|v| *v != 0x10DE) {
+		let gpus = hardware_gpus();
+		let mut out: Vec<(Gpu, Vec<Codec>)> = Vec::new();
+		for gpu in &gpus {
+			// The same silicon listed twice is probed once.
+			if let Some(i) = out.iter().position(|(g, _)| (g.vendor, g.device) == (gpu.vendor, gpu.device)) {
+				let codecs = out[i].1.clone();
+				out.push((*gpu, codecs));
+				continue;
+			}
 			let mut codecs = Vec::new();
 			for codec in [Codec::H264, Codec::H265, Codec::Av1] {
-				let Some(m) = mft_for_vendor(hardware_mfts(codec), ven, only) else { continue };
+				if gpu.vendor == VENDOR_NVIDIA || (codec == Codec::Av1 && !av1_allowed(gpu.vendor)) {
+					continue;
+				}
+				let Some(m) = mft_for_gpu(codec, gpu, &gpus) else { continue };
 				match sdr_types(&m, codec) {
 					Ok(()) => codecs.push(codec),
-					Err(e) => super::cap_dbg(&format!("mf: {codec:?} on {ven:04X} refused ({}: {e})", m.name)),
+					Err(e) => super::cap_dbg(&format!("mf: {codec:?} on {:04X} refused ({}: {e})", gpu.vendor, m.name)),
 				}
 				let _ = m.activate.ShutdownObject();
 			}
-			out.push((ven, codecs));
+			out.push((*gpu, codecs));
 		}
 		let _ = MFShutdown();
-		super::cap_dbg(&format!("mf_vendor_codecs: {out:04X?}"));
 		out
 	})
 }
@@ -216,12 +469,11 @@ pub fn mf_hevc_main10() -> bool {
 		if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
 			return false;
 		}
-		let vendors: Vec<u32> = hardware_vendors().into_iter().filter(|v| *v != 0x10DE).collect();
-		let only = hardware_vendors().len() == 1;
+		let gpus = hardware_gpus();
 		let mut ok = false;
 		let mut why = String::new();
-		for &ven in &vendors {
-			let Some(m) = mft_for_vendor(hardware_mfts(Codec::H265), ven, only) else { continue };
+		for gpu in display_gpus(&gpus) {
+			let Some(m) = mft_for_gpu(Codec::H265, &gpu, &gpus) else { continue };
 			match main10_types(&m) {
 				Ok(()) => {
 					ok = true;
@@ -323,7 +575,22 @@ pub fn mf_report() -> String {
 		if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
 			return format!("MFStartup: {e}");
 		}
-		let _ = writeln!(s, "hardware adapters: {:08X?}", hardware_vendors());
+		for g in hardware_gpus() {
+			let _ = writeln!(
+				s,
+				"adapter vendor=0x{:04X} device=0x{:04X} luid={:016X} monitor={} AV1 allowed={}",
+				g.vendor,
+				g.device,
+				g.luid,
+				g.display,
+				av1_allowed(g.vendor)
+			);
+			for codec in [Codec::H264, Codec::H265, Codec::Av1] {
+				let own = hardware_mfts_of(codec, g.luid).map(|v| v.into_iter().map(|m| m.name).collect::<Vec<_>>());
+				let _ = writeln!(s, "  {codec:?} by LUID: {own:?}");
+			}
+		}
+		let _ = writeln!(s, "software H.264: {:?}", software_h264_mft().map(|m| m.name));
 		for codec in [Codec::H264, Codec::H265, Codec::Av1] {
 			let mfts = hardware_mfts(codec);
 			let _ = writeln!(s, "{codec:?}: {} hardware MFT(s)", mfts.len());
@@ -386,7 +653,7 @@ unsafe fn attr_string(a: &IMFActivate, key: &windows::core::GUID) -> Option<Stri
 
 #[cfg(test)]
 mod tests {
-	use super::vendor_matches;
+	use super::*;
 
 	/// This machine's MF encode caps (printed): every vendor's codecs, and `mf_codecs` = their union.
 	#[test]
@@ -408,5 +675,59 @@ mod tests {
 		assert!(vendor_matches("VEN_QCOM", 0x4D4F_4351));
 		assert!(!vendor_matches("VEN_10DE", 0x1002));
 		assert!(!vendor_matches("VEN_QCOM", 0x1002));
+	}
+
+	fn gpu(vendor: u32, device: u32, display: bool) -> Gpu {
+		Gpu { vendor, device, luid: ((vendor as i64) << 16) | device as i64, display }
+	}
+
+	#[test]
+	fn av1_is_off_on_qualcomm_unless_asked_for() {
+		assert!(!av1_policy(VENDOR_QUALCOMM, None));
+		assert!(!av1_policy(VENDOR_QUALCOMM, Some("")));
+		assert!(av1_policy(VENDOR_QUALCOMM, Some("1")));
+		assert!(av1_policy(VENDOR_AMD, None) && av1_policy(VENDOR_INTEL, None));
+		assert!(!av1_policy(VENDOR_AMD, Some("0")));
+		assert!(!av1_policy(0x1AF4, None)); // an unknown vendor
+	}
+
+	#[test]
+	fn the_adapters_own_mft_is_picked() {
+		let (intel, nv) = (gpu(VENDOR_INTEL, 1, true), gpu(VENDOR_NVIDIA, 2, false));
+		let gpus = [intel, nv];
+		assert_eq!(pick(Some(&["VEN_8086"]), &["VEN_10DE", "VEN_8086"], &intel, &gpus), Some(Pick::Own(0)));
+		// A Windows build that ignores the LUID and lists every MFT.
+		assert_eq!(pick(Some(&["VEN_10DE", "VEN_8086"]), &["VEN_10DE"], &intel, &gpus), Some(Pick::Own(1)));
+		assert_eq!(pick(Some(&["VEN_10DE"]), &["VEN_10DE"], &intel, &gpus), None);
+		// A driver that names itself differently.
+		assert_eq!(pick(Some(&["VEN_XYZ"]), &[], &intel, &gpus), Some(Pick::Own(0)));
+	}
+
+	#[test]
+	fn without_the_luid_the_vendor_decides() {
+		let (intel, nv) = (gpu(VENDOR_INTEL, 1, true), gpu(VENDOR_NVIDIA, 2, false));
+		assert_eq!(pick(None, &["VEN_10DE", "VEN_8086"], &intel, &[intel, nv]), Some(Pick::Any(1)));
+		assert_eq!(pick(Some(&[]), &["VEN_10DE", "VEN_8086"], &intel, &[intel, nv]), Some(Pick::Any(1)));
+		assert_eq!(pick(None, &["VEN_10DE"], &intel, &[intel, nv]), None);
+		assert_eq!(pick(None, &["VEN_XYZ"], &intel, &[intel]), Some(Pick::Any(0)));
+		assert_eq!(pick(None, &[], &intel, &[intel]), None);
+	}
+
+	#[test]
+	fn a_second_gpu_of_the_same_vendor_does_not_lend_its_codec() {
+		let (igpu, dgpu) = (gpu(VENDOR_AMD, 1, true), gpu(VENDOR_AMD, 2, false));
+		assert_eq!(pick(Some(&[]), &["VEN_1002"], &igpu, &[igpu, dgpu]), None);
+		// The same silicon listed twice is no second GPU.
+		let twin = Gpu { luid: 99, ..igpu };
+		assert_eq!(pick(Some(&[]), &["VEN_1002"], &igpu, &[igpu, twin]), Some(Pick::Any(0)));
+	}
+
+	#[test]
+	fn only_gpus_with_a_monitor_count() {
+		let (intel, amd, nv) = (gpu(VENDOR_INTEL, 1, true), gpu(VENDOR_AMD, 2, false), gpu(VENDOR_NVIDIA, 3, true));
+		assert_eq!(display_gpus(&[intel, amd, nv]), vec![intel]);
+		// None of them has a monitor: all of them.
+		assert_eq!(display_gpus(&[amd, nv]), vec![amd]);
+		assert!(display_gpus(&[nv]).is_empty());
 	}
 }

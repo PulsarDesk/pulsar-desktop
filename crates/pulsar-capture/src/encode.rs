@@ -104,6 +104,12 @@ pub(crate) mod hdr_conv;
 // The display GPU's own hardware encoder via Media Foundation (measured against NVENC).
 #[cfg(windows)]
 pub(crate) mod mf;
+// Microsoft's software H.264 encoder: the last resort without a hardware encoder.
+#[cfg(windows)]
+pub(crate) mod mf_sw;
+// BGRA → NV12 for the Media Foundation encoders (VideoProcessor, or the CPU).
+#[cfg(windows)]
+mod nv12_conv;
 // Long-term-reference loss recovery bookkeeping (Media Foundation encoders; pure, unit-tested).
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ltr;
