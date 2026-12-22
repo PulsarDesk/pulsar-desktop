@@ -1629,7 +1629,8 @@ pub(crate) async fn bring_online(
 							.collect::<Vec<_>>()
 					}
 				};
-				// Files, the clipboard, launching and the role swap need control, like input does.
+				// Files, the clipboard, launching, the role swap and pairing without a popup need
+				// control, like input does.
 				let allowed = {
 					let active = active.clone();
 					move || crate::state::has_control(&active, sid)
@@ -2963,6 +2964,7 @@ pub(crate) async fn bring_online(
 								peer_meta.lock().unwrap().get(&peer).and_then(|m| m.0.clone())
 							})
 						},
+						allowed.clone(),
 					)),
 					// The client's adaptive controller's per-window feedback (Phase 0 / 2.4):
 					// logged next to the host's own encode stats, and the one input to the FEC

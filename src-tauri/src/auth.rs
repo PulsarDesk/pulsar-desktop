@@ -443,8 +443,10 @@ pub(crate) mod preauth {
 	/// the recent-auth time so a follow-up connect within [`RECENT_TTL`] skips re-auth).
 	/// Call once per accepted session, AFTER approval.
 	pub(crate) fn add(pubkey: [u8; 32], view_only: bool) {
-		*PREAUTHED.lock().unwrap().entry(pubkey).or_insert(0) += 1;
+		// The flag first: a session connecting meanwhile must not see the device authorized
+		// without also seeing that it may only watch.
 		RECENT.lock().unwrap().insert(pubkey, (Instant::now(), view_only));
+		*PREAUTHED.lock().unwrap().entry(pubkey).or_insert(0) += 1;
 	}
 
 	/// Drop one authorized session for this device (decrement; remove the entry at 0).
@@ -500,9 +502,31 @@ pub(crate) mod preauth {
 /// An id-cycling attacker who sends a fresh connection on each of N relay ids
 /// would otherwise open N always-on-top, focused, Critical-attention windows —
 /// a desktop-level denial of service. This cap limits the damage: once this
-/// many popups are open, new auth races are denied immediately without opening
-/// another window.
+/// many popups are open, a new connection gets no window of its own and only a
+/// password can let it in ([`popup_plan`]).
 const MAX_CONCURRENT_POPUPS: usize = 3;
+
+/// What a connection that has to ask gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupPlan {
+	/// The Allow/Deny popup, raced against the password.
+	Show,
+	/// Too many popups are open: the password alone decides. Refusing here would let anyone
+	/// who keeps [`MAX_CONCURRENT_POPUPS`] requests open lock out an owner who types the password.
+	PasswordOnly,
+	/// No popup and no password to check: nothing could let it in.
+	Refuse,
+}
+
+fn popup_plan(open: usize, has_password: bool) -> PopupPlan {
+	if open < MAX_CONCURRENT_POPUPS {
+		PopupPlan::Show
+	} else if has_password {
+		PopupPlan::PasswordOnly
+	} else {
+		PopupPlan::Refuse
+	}
+}
 
 /// Count of currently-open Allow/Deny popup windows.
 static OPEN_POPUP_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -709,35 +733,45 @@ pub(crate) async fn race_host_auth(
 ) -> RaceOutcome {
 	// Cap concurrent popups: an id-cycling attacker opens a fresh connection on
 	// each relay id, each reaching this race before the popup limit is known.
-	// If the cap is already at the maximum, deny immediately — no new popup, no
-	// new window, no new attention steal (C8 fix).
-	if OPEN_POPUP_COUNT.load(Ordering::Relaxed) >= MAX_CONCURRENT_POPUPS {
+	// If the cap is already at the maximum: no new popup, no new window, no new
+	// attention steal (C8 fix). The password still works, within the throttle.
+	let has_password = !custom_pw.is_empty() || !crate::commands::current_otp(app).is_empty();
+	let plan = popup_plan(OPEN_POPUP_COUNT.load(Ordering::Relaxed), has_password);
+	if plan != PopupPlan::Show {
 		tracing::warn!(
 			%peer,
 			limit = MAX_CONCURRENT_POPUPS,
-			"auth: concurrent popup cap reached — denying without opening a new window"
+			?plan,
+			"auth: concurrent popup cap reached — not opening a new window"
 		);
+	}
+	if plan == PopupPlan::Refuse {
 		return RaceOutcome { approved: false, fixed_password: false, view_only: false, by_operator: false };
 	}
 
 	let id = next_req.fetch_add(1, Ordering::SeqCst);
 	let (tx, mut rx) = oneshot::channel::<AuthDecision>();
 	pending.lock().unwrap().insert(id, tx);
-	let _ = app.emit(
-		"session",
-		SessionEvent {
-			kind: "request".into(),
-			peer: peer.into(),
-			// Pre-accept (Allow/Deny popup): no session id assigned yet.
-			sid: 0,
-			detail: "wait".into(),
-		},
-	);
+	if plan == PopupPlan::Show {
+		let _ = app.emit(
+			"session",
+			SessionEvent {
+				kind: "request".into(),
+				peer: peer.into(),
+				// Pre-accept (Allow/Deny popup): no session id assigned yet.
+				sid: 0,
+				detail: "wait".into(),
+			},
+		);
+	}
 	// Hold the guard for the entire race. Its Drop impl decrements OPEN_POPUP_COUNT
 	// and closes the window regardless of how the race exits — normal return, timeout,
 	// or future cancellation (task abort via JoinHandle::abort when go_online restarts).
 	// This is the C2 fix: a cancelled task can no longer leak a popup slot.
-	let _popup_guard = open_approval_window(app, id, peer, "wait", peer_key, "");
+	let _popup_guard = match plan {
+		PopupPlan::Show => open_approval_window(app, id, peer, "wait", peer_key, ""),
+		_ => None,
+	};
 
 	// Inactivity deadline: a client that sends NO password attempt within this
 	// window is auto-denied. ONLY actual password submissions (ClientAuth::Password)
@@ -809,7 +843,9 @@ pub(crate) async fn race_host_auth(
 	// close_approval_window closes the OS window; _popup_guard.drop() (below) handles
 	// OPEN_POPUP_COUNT. Call it explicitly here so the window closes before we return
 	// (the guard will still decrement the counter when it drops at end-of-scope).
-	close_approval_window(app, id);
+	if plan == PopupPlan::Show {
+		close_approval_window(app, id);
+	}
 	RaceOutcome {
 		approved: result.0,
 		fixed_password: result.1,
@@ -1054,7 +1090,13 @@ pub(crate) async fn host_totp(
 		match reply {
 			TotpReply::Code(code) => {
 				// Before looking at the code: the answer is the same for a right one.
-				if !throttle::begin(src) || !throttle::take(Secret::Totp, src) {
+				if !throttle::begin(src) {
+					tracing::warn!(%peer, "2FA: throttled — rejecting");
+					return false;
+				}
+				if !throttle::take(Secret::Totp, src) {
+					// Not checked, so not this source's fault: others used up the budget.
+					throttle::refund(src);
 					tracing::warn!(%peer, "2FA: throttled — rejecting");
 					return false;
 				}
@@ -1245,6 +1287,16 @@ mod tests {
 		}
 		assert!(throttle::locked_out(&Source::new(peer, None)).is_some());
 		assert!(throttle::begin(&Source::new(peer, Some(&[9; 32]))));
+	}
+
+	/// Requests that hold every popup slot must not keep an owner with the password out.
+	#[test]
+	fn full_popup_slots_leave_the_password_usable() {
+		use super::{popup_plan, PopupPlan, MAX_CONCURRENT_POPUPS};
+		assert_eq!(popup_plan(0, true), PopupPlan::Show);
+		assert_eq!(popup_plan(MAX_CONCURRENT_POPUPS - 1, false), PopupPlan::Show);
+		assert_eq!(popup_plan(MAX_CONCURRENT_POPUPS, true), PopupPlan::PasswordOnly);
+		assert_eq!(popup_plan(MAX_CONCURRENT_POPUPS + 1, false), PopupPlan::Refuse);
 	}
 
 	/// A follow-up session of a device let in without control starts without control.

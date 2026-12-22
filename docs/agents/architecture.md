@@ -160,7 +160,7 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   same-device pre-auth) in `<app_config_dir>/paired_devices.json`. A paired key skips the
   password and the Allow/Deny popup and is checked before the per-peer lockout; **2FA still
   applies**. Pairing is never silent: a session that proved a password/OTP pairs at once,
-  any other (operator Allow, pre-auth, unattended) gets a pairing popup (`Approve.svelte`,
+  any other (operator Allow, pre-auth, unattended, or without control) gets a pairing popup (`Approve.svelte`,
   `pw = "pair"`). Settings → Güvenlik lists and revokes paired keys; revoking also drops the
   key's 90 s pre-auth grace. The client unpairs locally and, when the host is reachable,
   sends `Unpair`. Decision logic (`gate`, `needs_totp`, `pair_decision`) is unit-tested.
@@ -170,7 +170,8 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   code (10), +1 every 5 min. Devices that are paired, or proved the connect password / 2FA
   here before (`known_clients.json`, grants no access), have counters of their own, so
   others cannot lock them out. The one-time password stays usable when the connect
-  password's budget is empty.
+  password's budget is empty. With all 3 popup slots taken, a new connection gets no popup but
+  can still use a password (`popup_plan`).
 - **Without control** (`ConnInfo::view_only`: "Allow without control", "Start new connections
   without control", Connections window): the host drops input AND refuses files, clipboard
   (both ways), game launch and reverse direction, read per message (`state::has_control`). A

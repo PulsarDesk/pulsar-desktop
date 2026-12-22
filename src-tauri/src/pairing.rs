@@ -6,7 +6,8 @@
 //! the same no-MITM-safe identity same-device pre-auth (`auth::preauth`) is keyed on, never
 //! the spoofable relay id. Pairing is authorized once, never silently: a session that proved
 //! a password / one-time password pairs at once; any other session (let in by the operator's
-//! Allow, pre-authorized, unattended) first gets a pairing-specific Allow/Deny popup.
+//! Allow, pre-authorized, unattended), and any session without control, first gets a
+//! pairing-specific Allow/Deny popup.
 //!
 //! A paired key skips the password and the Allow/Deny popup on later connections. It does
 //! NOT skip the host's 2FA: with Settings → Security → 2FA on, a paired device still sends
@@ -239,8 +240,11 @@ pub(crate) enum PairDecision {
 	AskOperator,
 }
 
-pub(crate) fn pair_decision(via: AuthVia) -> PairDecision {
+/// `control` = the session may act on this machine now (`state::has_control`). A paired device
+/// comes back without a password, so a client that may only watch cannot pair itself.
+pub(crate) fn pair_decision(via: AuthVia, control: bool) -> PairDecision {
 	match via {
+		AuthVia::Password if !control => PairDecision::AskOperator,
 		AuthVia::Password | AuthVia::Paired => PairDecision::Accept,
 		AuthVia::Operator | AuthVia::PreAuth | AuthVia::Unattended => PairDecision::AskOperator,
 	}
@@ -421,7 +425,8 @@ enum PairState {
 }
 
 /// Build the session's `DataHandlers::on_pair`. `fallback_name` names the device when the
-/// client sent none (its pushed display name, else the peer label).
+/// client sent none (its pushed display name, else the peer label). `control`: see
+/// [`pair_decision`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn make_on_pair(
 	app: AppHandle,
@@ -432,6 +437,7 @@ pub(crate) fn make_on_pair(
 	pending: Arc<Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::auth::AuthDecision>>>>,
 	next_req: Arc<std::sync::atomic::AtomicU64>,
 	fallback_name: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+	control: impl Fn() -> bool + Send + 'static,
 ) -> impl FnMut(DataMsg) + Send + 'static {
 	let state = Arc::new(Mutex::new(PairState::Idle));
 	move |m: DataMsg| {
@@ -463,7 +469,7 @@ pub(crate) fn make_on_pair(
 				} else {
 					name
 				};
-				match pair_decision(via) {
+				match pair_decision(via, control()) {
 					PairDecision::Accept => {
 						add(&app, &key, &name, &peer);
 						*st = PairState::Done(true, String::new());
@@ -615,13 +621,16 @@ mod tests {
 
 	#[test]
 	fn pairing_is_never_silent() {
-		assert_eq!(pair_decision(AuthVia::Password), PairDecision::Accept);
-		assert_eq!(pair_decision(AuthVia::Paired), PairDecision::Accept);
+		assert_eq!(pair_decision(AuthVia::Password, true), PairDecision::Accept);
+		assert_eq!(pair_decision(AuthVia::Paired, true), PairDecision::Accept);
+		// Without control a password session must be asked for; a paired one already is.
+		assert_eq!(pair_decision(AuthVia::Password, false), PairDecision::AskOperator);
+		assert_eq!(pair_decision(AuthVia::Paired, false), PairDecision::Accept);
 		// Allow on the CONNECT popup didn't consent to permanent trust; pre-auth and
 		// unattended proved nothing in this session → the pairing popup asks.
-		assert_eq!(pair_decision(AuthVia::Operator), PairDecision::AskOperator);
-		assert_eq!(pair_decision(AuthVia::PreAuth), PairDecision::AskOperator);
-		assert_eq!(pair_decision(AuthVia::Unattended), PairDecision::AskOperator);
+		assert_eq!(pair_decision(AuthVia::Operator, true), PairDecision::AskOperator);
+		assert_eq!(pair_decision(AuthVia::PreAuth, true), PairDecision::AskOperator);
+		assert_eq!(pair_decision(AuthVia::Unattended, true), PairDecision::AskOperator);
 	}
 
 	#[test]
