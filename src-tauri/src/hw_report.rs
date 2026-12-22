@@ -387,7 +387,8 @@ pub(crate) async fn hardware_report(app: tauri::AppHandle) -> Result<String, Str
 /// Open the GitHub form in the browser. Nothing is sent: the user pastes the text there.
 #[tauri::command]
 pub(crate) async fn open_hardware_report_form() -> Result<(), String> {
-	open_url(FORM_URL)
+	// Blocking: Windows may load shell extensions first.
+	tauri::async_runtime::spawn_blocking(|| open_url(FORM_URL)).await.map_err(|e| e.to_string())?
 }
 
 /// ShellExecuteW and not `explorer <url>`: explorer opens a folder for some URLs with a query.
