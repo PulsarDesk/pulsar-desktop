@@ -194,6 +194,11 @@ pub(crate) fn set_headless() {
 	HEADLESS.store(true, Ordering::SeqCst);
 }
 
+/// Does this process never open a window?
+pub(crate) fn headless() -> bool {
+	HEADLESS.load(Ordering::SeqCst)
+}
+
 /// Whether the host may open a window right now (not inside a locked session, not headless).
 pub(crate) fn windows_allowed() -> bool {
 	!HEADLESS.load(Ordering::SeqCst) && !state_now().0

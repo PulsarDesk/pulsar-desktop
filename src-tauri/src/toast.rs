@@ -110,7 +110,7 @@ pub(crate) fn not_pq(app: &AppHandle, text: String) {
 /// the notice stays until it is closed; a new one replaces the old (the caller limits how often).
 pub(crate) fn guessing(app: &AppHandle, wrong: usize) {
 	TOASTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.kind != "guess-2fa");
-	insert(app, Toast {
+	let id = insert(app, Toast {
 		id: 0,
 		kind: "guess-2fa",
 		name: wrong.to_string(),
@@ -121,6 +121,23 @@ pub(crate) fn guessing(app: &AppHandle, wrong: usize) {
 		call: None,
 		since: 0,
 	});
+	// Inside a locked session no window opens: show it once the host user is back.
+	let app = app.clone();
+	tauri::async_runtime::spawn(async move {
+		while listed(id) && !crate::ui_start::headless() {
+			if app.get_webview_window(LABEL).is_some() {
+				return;
+			}
+			if crate::ui_start::windows_allowed() {
+				sync(&app);
+			}
+			tokio::time::sleep(Duration::from_secs(5)).await;
+		}
+	});
+}
+
+fn listed(id: u64) -> bool {
+	TOASTS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.id == id)
 }
 
 /// A connected client's controller could not get a virtual pad on this host; `text` is the
@@ -215,24 +232,28 @@ fn push_full(
 }
 
 /// Add `t` (its id assigned here) and show the stack. Past [`MAX_VISIBLE`], the oldest
-/// ordinary notices make room; call cards are never pushed out.
+/// ordinary notices make room; call cards and the guessing notice are never pushed out.
 fn insert(app: &AppHandle, mut t: Toast) -> u64 {
 	let id = NEXT.fetch_add(1, Ordering::Relaxed);
 	t.id = id;
 	{
 		let mut g = TOASTS.lock().unwrap_or_else(|e| e.into_inner());
 		g.push(t);
-		while g.len() > MAX_VISIBLE {
-			match g.iter().position(|t| t.call.is_none()) {
-				Some(i) => {
-					g.remove(i);
-				}
-				None => break,
-			}
-		}
+		make_room(&mut g);
 	}
 	sync(app);
 	id
+}
+
+fn make_room(g: &mut Vec<Toast>) {
+	while g.len() > MAX_VISIBLE {
+		match g.iter().position(|t| t.call.is_none() && t.kind != "guess-2fa") {
+			Some(i) => {
+				g.remove(i);
+			}
+			None => break,
+		}
+	}
 }
 
 fn dismiss(app: &AppHandle, id: u64) {
@@ -433,7 +454,30 @@ fn file_uri(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::chat_preview;
+	use super::{chat_preview, make_room, Toast, MAX_VISIBLE};
+
+	/// Whoever guesses the codes must not be able to push the notice about it off the screen.
+	#[test]
+	fn other_notices_do_not_push_the_guessing_notice_out() {
+		let toast = |id, kind| Toast {
+			id,
+			kind,
+			name: String::new(),
+			peer: String::new(),
+			path: None,
+			chat_peer: None,
+			input: None,
+			call: None,
+			since: 0,
+		};
+		let mut list = vec![toast(1, "guess-2fa")];
+		for id in 2..20 {
+			list.push(toast(id, "chat-in"));
+			make_room(&mut list);
+		}
+		assert_eq!(list.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 17, 18, 19]);
+		assert_eq!(list.len(), MAX_VISIBLE);
+	}
 
 	#[test]
 	fn a_chat_line_becomes_one_short_line() {
