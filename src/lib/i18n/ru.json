@@ -216,7 +216,6 @@
 	"gaming.removeConfirm": "Удалить «{name}» из устройств? История подключений сохранится.",
 	"gaming.removeYes": "Удалить",
 	"gaming.editNeedsKbm": "Для изменения нужны клавиатура и мышь",
-	"gaming.numpad": "Цифровая клавиатура",
 	"gaming.idTitle": "ID или IP",
 	"gaming.idDone": "Готово",
 	"gaming.recents": "Недавние подключения",
