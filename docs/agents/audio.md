@@ -151,6 +151,8 @@ than two channels, plain stereo otherwise. Never a third count: nothing in the s
 - **Tests** decode with the PS5 app's decoder settings, copied into `opus_ms::ps5`: a tone per
   channel (place, level), one channel at a time, loudest packets, stereo ↔ surround through the
   real `AudioRepair`, and on Linux the whole capture with stand-in `pactl` / `parec` scripts.
+  `process_loopback_delivers_every_channel` (ignored, `PULSAR_TEST_SURROUND=1`) checks the real
+  Windows capture without a sound: tones into the virtual sink only, set to 5.1 / 7.1 meanwhile.
 
 ## Client playback (every desktop platform)
 

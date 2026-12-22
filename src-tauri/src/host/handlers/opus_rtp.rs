@@ -326,7 +326,7 @@ impl Write for RtpAudioSink {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use super::*;
 	use std::sync::atomic::AtomicU64;
 	use std::sync::Arc;
@@ -425,7 +425,7 @@ mod tests {
 
 	/// 100 Hz steps: each tone fits a 10 ms frame a whole number of times. In the capture's order
 	/// (FL FR FC LFE BL BR SL SR), every channel its own level too.
-	const TONES: [(f32, f32); 8] = [
+	pub const TONES: [(f32, f32); 8] = [
 		(400.0, 0.50),
 		(700.0, 0.40),
 		(1100.0, 0.32),
@@ -440,7 +440,7 @@ mod tests {
 	const PORT_71: [usize; 8] = [0, 1, 2, 3, 6, 7, 4, 5];
 
 	/// `frames` frames of [`TONES`] from frame `at` on, in `channels` channels.
-	fn tones(at: usize, frames: usize, channels: usize) -> Vec<u8> {
+	pub fn tones(at: usize, frames: usize, channels: usize) -> Vec<u8> {
 		(at..at + frames)
 			.flat_map(|i| {
 				TONES[..channels].iter().flat_map(move |(f, level)| {
@@ -452,7 +452,7 @@ mod tests {
 	}
 
 	/// Amplitude of `freq` in channel `c` of interleaved 16-bit frames.
-	fn level(pcm: &[i16], channels: usize, c: usize, freq: f32) -> f32 {
+	pub fn level(pcm: &[i16], channels: usize, c: usize, freq: f32) -> f32 {
 		let x: Vec<f64> = pcm.iter().skip(c).step_by(channels).map(|v| f64::from(*v) / 32768.0).collect();
 		let w = std::f64::consts::TAU * f64::from(freq) / f64::from(RATE);
 		let (re, im) = x.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
@@ -461,7 +461,7 @@ mod tests {
 		(2.0 * (re * re + im * im).sqrt() / x.len() as f64) as f32
 	}
 
-	fn db(a: f32, b: f32) -> f32 {
+	pub fn db(a: f32, b: f32) -> f32 {
 		20.0 * (a.max(1e-9) / b).log10()
 	}
 

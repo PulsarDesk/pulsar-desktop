@@ -477,4 +477,95 @@ mod tests {
 		assert_eq!(allowed(Some("endpoint")), (false, true));
 		assert_eq!(allowed(Some("0")), (false, false));
 	}
+
+	/// On real hardware, and silent: a tone per channel goes to the sinkless virtual output only
+	/// (Steam Streaming Speakers and the like, set to 5.1 and 7.1 for the test and put back), and
+	/// the process loopback of this process alone must deliver every one in its place. The default
+	/// output, its volume and what other programs play are not touched.
+	/// `PULSAR_TEST_SURROUND=1 <test program> --ignored --nocapture process_loopback_delivers`
+	#[test]
+	#[ignore = "plays into the virtual sink (PULSAR_TEST_SURROUND=1)"]
+	fn process_loopback_delivers_every_channel() {
+		use super::super::opus_rtp::tests::{db, level, tones, TONES};
+		use crate::audio_devices as devs;
+		use sdl3_sys::audio::*;
+		if std::env::var("PULSAR_TEST_SURROUND").as_deref() != Ok("1") {
+			return;
+		}
+		let layout_of = |channels: u16| match channels {
+			6 => ChannelLayout::Surround51,
+			8 => ChannelLayout::Surround71,
+			_ => ChannelLayout::Stereo,
+		};
+		struct PutBack(String, ChannelLayout);
+		impl Drop for PutBack {
+			fn drop(&mut self) {
+				println!("back to {:?}: {:?}", self.1, pulsar_core::audio::set_render_device_format(&self.0, self.1));
+			}
+		}
+		/// Keeps 1.5 s, then ends the capture like a stream that is over.
+		struct Take(std::sync::Arc<std::sync::Mutex<Vec<u8>>>, usize);
+		impl Write for Take {
+			fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+				let mut got = self.0.lock().unwrap();
+				got.extend_from_slice(b);
+				if got.len() >= self.1 {
+					return Err(std::io::ErrorKind::BrokenPipe.into());
+				}
+				Ok(b.len())
+			}
+			fn flush(&mut self) -> std::io::Result<()> {
+				Ok(())
+			}
+		}
+		let out = super::super::locate_virtual_sink().unwrap().expect("a virtual sink");
+		let before = output_speakers(Some(&out.id)).unwrap();
+		println!("{}: {before:?}", out.friendly_name);
+		let _back = PutBack(out.id.clone(), layout_of(before.channels));
+		for layout in [ChannelLayout::Surround51, ChannelLayout::Surround71] {
+			pulsar_core::audio::set_render_device_format(&out.id, layout).unwrap();
+			std::thread::sleep(Duration::from_secs(1));
+			let now = output_speakers(Some(&out.id)).unwrap();
+			println!("set to {layout:?}: {now:?}");
+			assert_eq!(now.channels, u16::from(layout.channels()), "the virtual sink does not take {layout:?}");
+			let n = usize::from(now.channels);
+			let list = devs::devices(devs::Kind::Speaker).expect("SDL audio");
+			let (id, name) = list.iter().find(|(_, d)| d.eq_ignore_ascii_case(&out.friendly_name)).expect("the sink in SDL's list");
+			let spec = SDL_AudioSpec { format: SDL_AUDIO_F32LE, channels: n as i32, freq: 48_000 };
+			let pcm = tones(0, 48_000 * 4, n);
+			let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+			let take = Take(got.clone(), 48_000 * n * 4 * 3 / 2);
+			// SAFETY: a stream of our own on one named device, destroyed below.
+			let stream = unsafe {
+				let s = SDL_OpenAudioDeviceStream(SDL_AudioDeviceID(*id), &spec, None, std::ptr::null_mut());
+				assert!(!s.is_null(), "{name}: {}", devs::sdl_error());
+				assert!(SDL_PutAudioStreamData(s, pcm.as_ptr().cast(), pcm.len() as i32));
+				assert!(SDL_ResumeAudioStreamDevice(s));
+				s
+			};
+			std::thread::sleep(Duration::from_millis(500));
+			let ended = run_process_loopback(take, std::process::id(), ProcessLoopbackMode::Include, now, || {
+				println!("capture is live in {n} channels");
+			});
+			// SAFETY: opened above, used nowhere else.
+			unsafe { SDL_DestroyAudioStream(stream) };
+			assert_eq!(ended, Ok(()));
+			let got = got.lock().unwrap();
+			let pcm: Vec<i16> =
+				got.chunks_exact(4).map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * 32767.0) as i16).collect();
+			let late = &pcm[pcm.len() / 3 / n * n..];
+			let mut wrong = Vec::new();
+			for (c, &(freq, want)) in TONES[..n].iter().enumerate() {
+				let at: Vec<String> = (0..n).map(|o| format!("{:6.1}", db(level(late, n, o, freq), want))).collect();
+				println!("{layout:?} tone {c} ({freq} Hz) in each channel, dB: {}", at.join(" "));
+				for o in 0..n {
+					let d = db(level(late, n, o, freq), want);
+					if (o == c) != (d > -20.0) || (o == c && d.abs() > 1.0) {
+						wrong.push(format!("tone {c} in channel {o}: {d:.1} dB"));
+					}
+				}
+			}
+			assert!(wrong.is_empty(), "{layout:?}: {wrong:?}");
+		}
+	}
 }
