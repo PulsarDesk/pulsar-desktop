@@ -55,6 +55,8 @@
 			? 'download'
 			: k === 'file-out'
 			? 'upload'
+			: k === 'file-ask'
+			? 'folder'
 			: k === 'file-del' || k === 'file-stop'
 				? 'x'
 				: k === 'kbd-perm'
@@ -114,7 +116,9 @@
 							? t('toast.chat-open')
 							: n.kind === 'connected'
 								? t('toast.connected-open')
-								: undefined}
+								: n.kind === 'file-stop' && n.note
+									? t(`xfer.r.${n.note}`)
+									: undefined}
 			onclick={() => api.toastOpen(n.id).catch(() => {})}
 			onkeydown={(e) => {
 				if (e.key === 'Enter' || e.key === ' ') api.toastOpen(n.id).catch(() => {});
@@ -128,9 +132,10 @@
 				{:else if n.kind.startsWith('call-') || n.kind === 'connected'}
 					<div class="ttl">{t(`toast.${n.kind}`)}</div>
 					<div class="nm">{n.peer || t('home.remoteDevice')}</div>
-				{:else if n.kind === 'file-out' || n.kind === 'file-stop' || n.note === 'left_out'}
+				{:else if n.kind === 'file-out' || n.kind === 'file-stop' || n.kind === 'file-ask' || n.note === 'left_out'}
 					<div class="ttl">{t(`toast.${n.kind}`)}{n.peer ? ` · ${n.peer}` : ''}</div>
 					<div class="nm">{n.name}</div>
+					{#if n.kind === 'file-ask'}<div class="sub">{t('toast.file-ask-open')}</div>{/if}
 					{#if n.note}<div class="sub">{n.note === 'left_out' ? t('toast.leftOut') : t(`xfer.r.${n.note}`)}</div>{/if}
 				{:else}
 					<div class="ttl">{t(`toast.${n.kind}`)}</div>

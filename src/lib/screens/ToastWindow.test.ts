@@ -28,7 +28,9 @@ const list: PulsarToast[] = [
 	{ id: 5, kind: 'call-in', name: '', peer: 'Salon PC', path: null, since: 0 },
 	{ id: 6, kind: 'call-on', name: '', peer: 'Ofis', path: null, since: Date.now() - 65_000 },
 	{ id: 7, kind: 'connected', name: '', peer: 'Mutfak PC', path: null },
-	{ id: 8, kind: 'guess-2fa', name: '12', peer: '', path: null }
+	{ id: 8, kind: 'guess-2fa', name: '12', peer: '', path: null },
+	{ id: 9, kind: 'file-ask', name: 'Oyun', peer: 'Salon PC', path: null },
+	{ id: 10, kind: 'file-stop', name: 'Arsiv', peer: 'Salon PC', path: null, note: 'relay_limit' }
 ];
 
 const toastCall = vi.fn(() => Promise.resolve());
@@ -55,6 +57,16 @@ describe('Toast window', () => {
 		expect(cause.closest('.card')).toHaveAttribute('title', list[1].name);
 		// No "X gönderdi" line for a notice nobody sent.
 		expect(screen.getAllByText(/gönderdi/)).toHaveLength(1);
+	});
+
+	it('says that a copy waits for an answer, and why another one stopped', async () => {
+		render(ToastWindow);
+		const ask = (await screen.findByText('Klasör zaten var · Salon PC')).closest('.card');
+		expect(ask).toHaveTextContent('Oyun');
+		expect(ask).toHaveTextContent('Ne yapılacağını seçmek için tıkla');
+		// The line is cut off when it is long: the tooltip has all of it.
+		const why = screen.getByText(/kopyalama için izin verdiği veriyi kullandı/);
+		expect(why.closest('.card')).toHaveAttribute('title', why.textContent);
 	});
 
 	it('says that somebody is guessing 2FA codes, and how often', async () => {

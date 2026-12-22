@@ -179,7 +179,7 @@ used to be a button in the window title bar; the title bar keeps window and mode
 ## Toasts (`toast.rs`, `ToastWindow.svelte`)
 
 Pulsar's own notices, bottom-right of the primary monitor's work area, never taking focus:
-`file-in` (a file arrived), `kbd-perm` (macOS Accessibility), `pad-off` (no virtual pad),
+`file-in` (a file arrived), `file-ask` (a copy waits for an answer; stays until then), `kbd-perm` (macOS Accessibility), `pad-off` (no virtual pad),
 `input-off` (a client's input cannot reach this host; click = fix: `input_notice::fix`),
 `input-on` (that fix worked),
 `chat-in`. **Host chat** (2026-11-15): a client's chat line shows as a `chat-in` toast — the

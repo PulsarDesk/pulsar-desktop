@@ -16,6 +16,7 @@ export type {
 	DataText,
 	FileRecv,
 	Transfer,
+	TransferAct,
 	TransferSide,
 	FsEntry,
 	FsEntries,

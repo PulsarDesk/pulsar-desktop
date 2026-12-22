@@ -26,7 +26,7 @@ import { api } from '#lib/api.js';
 import en from './i18n/en.json';
 
 const item = (x: Partial<Transfer>): Transfer => ({
-	id: 'a', peer: 'k', outgoing: true, name: 'Oyun', state: 'running', files: 5, bytes: 1024 * 1024 * 512,
+	id: 'a', peer: 'k', outgoing: true, name: 'Oyun', state: 'running', question: null, files: 5, bytes: 1024 * 1024 * 512,
 	files_total: 20, bytes_total: 1024 * 1024 * 1024, bytes_per_s: 1024 * 1024 * 20, current: 'Oyun/a.pak',
 	problems: [], problem_count: 0, links: 0, path: null, confirmed: true, ...x
 });
@@ -84,6 +84,56 @@ describe('TransferList', () => {
 		expect(screen.queryByText('Oyun')).not.toBeInTheDocument();
 	});
 
+	it('asks what to do about a folder that exists, and says what updating does', async () => {
+		const question = { folders: ['Oyun', 'Mods'], answer_here: true };
+		listed = [item({ id: 'q', state: 'waiting', question, name: 'Oyun (+1)' }), item({ id: 'later', name: 'son.zip' })];
+		render(TransferList, { props: { side: 'play', session: 4 } });
+		const ask = await screen.findByRole('group', { name: 'Ne yapılacağını seç: Oyun (+1)' });
+		expect(ask).toHaveTextContent('Karşı cihazda zaten var: Oyun, Mods');
+		expect(ask).toHaveTextContent('oradaki daha yeni olsa bile (örneğin oyun kaydı). Hiçbir şeyi silmez');
+		// It stands above newer copies, and the usual buttons are not beside its answers.
+		expect(screen.getAllByRole('listitem')[0]).toContainElement(ask);
+		expect(screen.queryByRole('button', { name: 'Duraklat: Oyun (+1)' })).not.toBeInTheDocument();
+		for (const [name, action] of [['Klasörü güncelle', 'update'], ['Yeni kopya oluştur', 'newcopy'], ['İptal et', 'cancel']]) {
+			await fireEvent.click(screen.getByRole('button', { name }));
+			expect(api.transferAction).toHaveBeenLastCalledWith('play', 4, 'q', action);
+		}
+		cb?.({ side: 'play', sessions: [4], item: item({ id: 'q', name: 'Oyun (+1)' }) });
+		await waitFor(() => expect(screen.queryByRole('group')).not.toBeInTheDocument());
+	});
+
+	it('names this device for a folder that is fetched', async () => {
+		listed = [item({ outgoing: false, state: 'waiting', question: { folders: ['Oyun'], answer_here: true } })];
+		render(TransferList, { props: { side: 'play', session: 4 } });
+		expect(await screen.findByText('Bu cihazda zaten var: Oyun')).toBeInTheDocument();
+	});
+
+	it('only tells the side that is not asked', async () => {
+		listed = [item({ outgoing: false, state: 'waiting', question: { folders: ['Oyun'], answer_here: false } })];
+		render(TransferList, { props: { side: 'host', session: 4 } });
+		expect(await screen.findByText('Karşı cihazdan yanıt bekleniyor')).toBeInTheDocument();
+		expect(screen.queryByRole('group')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'İptal et: Oyun' }));
+		expect(api.transferAction).toHaveBeenLastCalledWith('host', 4, 'a', 'cancel');
+		expect(screen.queryByRole('button', { name: 'Duraklat: Oyun' })).not.toBeInTheDocument();
+	});
+
+	it('says what kept an existing file from being replaced', async () => {
+		listed = [
+			item({
+				state: 'done', problem_count: 2,
+				problems: [
+					{ path: 'Oyun/oyun.exe', reason: 'disk_error', obstacle: 'in_use' },
+					{ path: 'Oyun/x', reason: 'disk_error', obstacle: 'from_the_future' }
+				]
+			})
+		];
+		render(TransferList, { props: { side: 'play', session: 4 } });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Kopyalanmayan: 2' }));
+		expect(screen.getByText(/Var olan dosya kullanımda/)).toBeInTheDocument();
+		expect(screen.getByText('Var olan dosya değiştirilemedi')).toBeInTheDocument();
+	});
+
 	it('does not claim that a file reached an old Pulsar', async () => {
 		listed = [item({ state: 'done', confirmed: false })];
 		render(TransferList, { props: { side: 'play', session: 4 } });
@@ -93,8 +143,10 @@ describe('TransferList', () => {
 	it('has a text for every reason the core gives', () => {
 		const ids = [
 			'cancelled', 'paused', 'disconnected', 'no_control', 'no_space', 'refused', 'busy', 'disk_error', 'not_found',
-			'corrupt', 'peer_too_old', 'incomplete', 'protocol', 'unreadable', 'changed', 'bad_name', 'other'
+			'corrupt', 'peer_too_old', 'incomplete', 'protocol', 'unreadable', 'changed', 'bad_name', 'read_only',
+			'no_folder', 'no_drive', 'relay_limit', 'source_lost', 'other'
 		];
 		for (const id of ids) expect(en).toHaveProperty([`xfer.r.${id}`]);
+		for (const id of ['in_the_way', 'read_only', 'in_use', 'other']) expect(en).toHaveProperty([`xfer.o.${id}`]);
 	});
 });

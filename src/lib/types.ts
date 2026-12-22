@@ -129,7 +129,8 @@ export interface SessionStats {
 export type PulsarToast = {
 	id: number;
 	/** `file-out`: a copy to `peer` is through; `file-stop`: one stopped (`note` = why). A click
-	 * opens the Files window (host: Connections).
+	 * opens the Files window (host: Connections). `file-ask`: a copy waits for an answer, because
+	 * its folder exists at the target; a click opens the Files window, which asks.
 	 * `kbd-perm`: macOS input capture needs the Accessibility permission (click = settings).
 	 * `pad-off`: a client controller got no virtual pad on this host (`name` = the cause).
 	 * `input-off`: a client's mouse / keyboard cannot reach this host (`name` = the cause;
@@ -149,6 +150,7 @@ export type PulsarToast = {
 		| 'file-mod'
 		| 'file-out'
 		| 'file-stop'
+		| 'file-ask'
 		| 'kbd-perm'
 		| 'pad-off'
 		| 'pq-off'

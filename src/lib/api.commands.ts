@@ -39,7 +39,7 @@ export type NetDetail = {
 		tx_mbps: number | null;
 	} | null;
 };
-import type { FsEntry, LocalCaps, TransferList, TransferSide } from './api.types';
+import type { FsEntry, LocalCaps, TransferAct, TransferList, TransferSide } from './api.types';
 import type { FoundGame, GameInfo, LanDevice, PenSample, PlayInfo, RemoteSources, ScannedApp, TouchSample, WindowInfo } from './api.types';
 import { invoke } from './api.invoke';
 import { withLanNames } from './lanName';
@@ -661,7 +661,8 @@ export const api = {
 	sendFilePath: (id: number, path: string, dest = '') => invoke<string>('send_file_path', { id, path, dest }),
 	/** The copies with the device of a session, oldest first. */
 	transferList: (side: TransferSide, session: number) => invoke<TransferList>('transfer_list', { side, session }),
-	transferAction: (side: TransferSide, session: number, id: string, action: 'pause' | 'resume' | 'cancel' | 'show' | 'remove') =>
+	/** `update` and `newcopy` answer its question. */
+	transferAction: (side: TransferSide, session: number, id: string, action: TransferAct) =>
 		invoke<void>('transfer_action', { side, session, id, action }),
 	/** The folder received files go to (its full path). */
 	receivedFolder: () => invoke<string>('received_folder'),

@@ -1,7 +1,7 @@
 // Tauri event subscriptions: side-channel messages, session activity, auth
 // prompts, and the client-side play telemetry stream. Re-exported by `api.ts`.
 
-import { isTauri, mockInputActivity } from './api.invoke';
+import { isTauri, mockInputActivity, mockTransferEvents } from './api.invoke';
 import type { AuthPrompt, DataText, FileRecv, FsEntries, HostDisplay, LocalCaps, SessionEvent, TransferEvent } from './api.types';
 import type { CallState, PulsarToast } from './types';
 
@@ -155,7 +155,11 @@ export const onToasts = (cb: (list: PulsarToast[]) => void) => listenTo<PulsarTo
 /** A session's voice call changed (either side; `call.rs`). */
 export const onCallState = (cb: (s: CallState) => void) => listenTo<CallState>('call-state', cb);
 /** A copy moved on: about twice a second while it runs, and at every change of its state. */
-export const onTransfer = (cb: (e: TransferEvent) => void) => listenTo<TransferEvent>('transfer', cb);
+export const onTransfer = async (cb: (e: TransferEvent) => void) => {
+	if (isTauri) return listenTo<TransferEvent>('transfer', cb);
+	mockTransferEvents.add(cb);
+	return () => void mockTransferEvents.delete(cb);
+};
 /** Client: a host directory listing arrived for the file panel (the reply to
  * `api.fsList`; `id` = play id, `path` = the echoed HOME-relative path). */
 export const onFsEntries = (cb: (e: FsEntries) => void) => listenTo<FsEntries>('fs-entries', cb);

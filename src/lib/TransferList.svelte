@@ -1,10 +1,10 @@
 <script lang="ts">
 	// The copies of files and folders with the device of one session: how far each is, what
-	// stopped it, what was left out, and the buttons for it. Used in the Files window (client)
+	// stopped it, what was left out, the question about a folder that exists, and the buttons for it. Used in the Files window (client)
 	// and in Connections (host).
 	import { untrack } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
-	import { api, onTransfer, type Transfer, type TransferSide } from '#lib/api.js';
+	import { api, onTransfer, type Transfer, type TransferAct, type TransferSide } from '#lib/api.js';
 	import { listenScope } from '#lib/api.events.js';
 	import { fmtBytes } from '#lib/screens/Couch/linkStats.svelte.js';
 	import { i18n, t } from '#lib/i18n.svelte.js';
@@ -53,17 +53,21 @@
 		};
 	});
 
-	const act = (x: Transfer, a: 'pause' | 'resume' | 'cancel' | 'show') =>
+	const act = (x: Transfer, a: TransferAct) =>
 		api.transferAction(side, session, x.id, a).catch(() => {});
 	function remove(x: Transfer) {
 		api.transferAction(side, session, x.id, 'remove').catch(() => {});
 		items = items.filter((i) => i.id !== x.id);
 	}
 
-	const why = (reason = 'other') => {
-		const s = t(`xfer.r.${reason}`);
-		return s.startsWith('xfer.') ? t('xfer.r.other') : s;
+	// (A later core may know more of them.)
+	const known = (kind: 'r' | 'o', id: string) => {
+		const s = t(`xfer.${kind}.${id}`);
+		return s.startsWith('xfer.') ? t(`xfer.${kind}.other`) : s;
 	};
+	const why = (reason = 'other') => known('r', reason);
+	const problem = (p: Transfer['problems'][number]) => (p.obstacle ? known('o', p.obstacle) : why(p.reason));
+	const asks = (x: Transfer) => !!x.question?.answer_here;
 	const part = (x: Transfer) => {
 		if (x.state === 'done') return 1;
 		if (x.bytes_total) return Math.min(1, x.bytes / x.bytes_total);
@@ -76,13 +80,15 @@
 		return `${t('xfer.of', { n: fmtSize(x.bytes), total: fmtSize(x.bytes_total) })}${files}`;
 	}
 	function stand(x: Transfer): string {
+		if (x.question) return t(asks(x) ? 'xfer.ask.here' : 'xfer.ask.there');
 		if (x.state === 'waiting') return t('xfer.waiting');
 		if (x.state === 'paused' || x.state === 'failed') return why(x.reason);
 		if (x.state === 'done') return !x.outgoing ? t('xfer.received') : x.confirmed ? t('xfer.sent') : t('xfer.unconfirmed');
 		if (x.files_total == null) return t('xfer.counting');
 		return x.bytes_per_s ? `${fmtSize(x.bytes_per_s)}/s` : t('xfer.running');
 	}
-	const newest = $derived([...items].reverse());
+	// What needs an answer comes first: it moves no further without one.
+	const newest = $derived([...items].reverse().sort((a, b) => Number(asks(b)) - Number(asks(a))));
 </script>
 
 {#if items.length}
@@ -95,12 +101,16 @@
 		</header>
 		<ul>
 			{#each newest as x (x.id)}
-				<li class="xfer" class:failed={x.state === 'failed'} class:done={x.state === 'done'}>
+				<li class="xfer" class:asks={!!x.question} class:failed={x.state === 'failed'} class:done={x.state === 'done'}>
 					<div class="line">
 						<Icon name={x.outgoing ? 'upload' : 'download'} size={14} />
 						<span class="nm selectable" title={x.path ?? x.name}>{x.name}</span>
-						{#if !over(x)}
-							{#if x.state === 'paused'}
+						{#if asks(x)}
+							<!-- Its buttons are below, with what they do. -->
+						{:else if !over(x)}
+							{#if x.question}
+								<!-- Only the other side can say how it goes on. -->
+							{:else if x.state === 'paused'}
 								<button class="act" title={t('xfer.resume')} aria-label={`${t('xfer.resume')}: ${x.name}`} onclick={() => act(x, 'resume')}>
 									<Icon name="play" size={12} />
 								</button>
@@ -123,7 +133,7 @@
 							</button>
 						{/if}
 					</div>
-					{#if !over(x)}
+					{#if !over(x) && !x.question}
 						<div
 							class="bar"
 							class:held={x.state !== 'running'}
@@ -140,6 +150,20 @@
 						<span class="st">{stand(x)}</span>
 						<span class="mono">{amount(x)}</span>
 					</div>
+					{#if asks(x)}
+						{@const folders = x.question!.folders.join(', ')}
+						<div class="ask" role="group" aria-label={`${t('xfer.ask.here')}: ${x.name}`}>
+							<p class="selectable">
+								<strong>{t(x.outgoing ? 'xfer.ask.send' : 'xfer.ask.fetch', { folders })}</strong>
+								{t('xfer.ask.what')}
+							</p>
+							<div class="answers">
+								<button class="answer" onclick={() => act(x, 'update')}>{t('xfer.ask.update')}</button>
+								<button class="answer" onclick={() => act(x, 'newcopy')}>{t('xfer.ask.new')}</button>
+								<button class="answer" onclick={() => act(x, 'cancel')}>{t('xfer.cancel')}</button>
+							</div>
+						</div>
+					{/if}
 					{#if x.state === 'running' && x.current && x.current !== x.name}
 						<div class="cur mono" title={x.current}>{x.current}</div>
 					{/if}
@@ -150,7 +174,7 @@
 						{#if open[x.id]}
 							<ul class="probs selectable">
 								{#each x.problems as p, i (i)}
-									<li><span class="mono">{p.path}</span> <span class="r">{why(p.reason)}</span></li>
+									<li><span class="mono">{p.path}</span> <span class="r">{problem(p)}</span></li>
 								{/each}
 								{#if x.problem_count > x.problems.length}
 									<li class="r">{t('xfer.more', { n: x.problem_count - x.problems.length })}</li>
@@ -232,12 +256,41 @@
 		cursor: pointer;
 		transition: background var(--dur) var(--ease);
 	}
+	.ask {
+		margin-top: 5px;
+		line-height: 1.45;
+	}
+	.ask p {
+		margin: 0;
+		overflow-wrap: anywhere;
+	}
+	.ask strong {
+		display: block;
+	}
+	.answers {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin-top: 7px;
+	}
+	.answer {
+		padding: 5px 11px;
+		border: 1px solid color-mix(in oklab, currentColor 22%, transparent);
+		border-radius: var(--r-sm);
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		cursor: pointer;
+		transition: background var(--dur) var(--ease);
+	}
+	.answer:hover,
 	.act:hover {
 		background: var(--accent);
 		border-color: var(--accent);
 		color: #fff;
 	}
 	.act:focus-visible,
+	.answer:focus-visible,
 	.link:focus-visible,
 	.warn:focus-visible {
 		outline: 2px solid var(--accent);
@@ -267,6 +320,7 @@
 		font-size: 11px;
 		opacity: 0.8;
 	}
+	.asks .line,
 	.done .line,
 	.failed .line {
 		margin-bottom: 3px;

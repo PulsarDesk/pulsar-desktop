@@ -116,6 +116,7 @@ export interface FileRecv {
 /** Which role this device has in the session a copy belongs to; the session id is the play id
  * or the `sid`. */
 export type TransferSide = 'play' | 'host';
+export type TransferAct = 'pause' | 'resume' | 'cancel' | 'update' | 'newcopy' | 'show' | 'remove';
 
 /** A copy of files and folders between the two devices (`pulsar_core::transfer::Status`). */
 export interface Transfer {
@@ -126,6 +127,9 @@ export interface Transfer {
 	state: 'waiting' | 'running' | 'paused' | 'failed' | 'done';
 	/** Why it is paused or failed: `xfer.r.<reason>`. */
 	reason?: string;
+	/** It waits, because these folders exist at the target: does it update them, or make new ones?
+	 * `answer_here`: this device started it, so its user is asked. */
+	question: { folders: string[]; answer_here: boolean } | null;
 	files: number;
 	bytes: number;
 	/** null while the sender still counts. */
@@ -135,7 +139,7 @@ export interface Transfer {
 	/** The file being copied. */
 	current: string;
 	/** Files left out: the first ones, and how many there are. */
-	problems: { path: string; reason: string }[];
+	problems: { path: string; reason: string; /** What is wrong with the file there: `xfer.o.<obstacle>`. */ obstacle?: string }[];
 	problem_count: number;
 	/** Symbolic links, which are not copied. */
 	links: number;
