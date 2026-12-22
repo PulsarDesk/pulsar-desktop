@@ -96,6 +96,8 @@ struct HwReport {
 	capture: Vec<String>,
 	/// The startup probe has finished.
 	probed: bool,
+	/// The GPUs or their drivers are not the ones the probes ran on.
+	gpus_changed: bool,
 	encoders: Vec<EncoderProbe>,
 	decoders: Vec<DecoderProbe>,
 	/// Why the renderer's decoder probe gave no result.
@@ -175,6 +177,9 @@ impl HwReport {
 			line("Capture", s.field(c));
 		}
 
+		if self.gpus_changed {
+			out.push_str("\nA GPU or driver changed since Pulsar started: the results below are from before. Restart Pulsar for new ones.\n");
+		}
 		out.push_str("\nEncoders\n");
 		if self.encoders.is_empty() {
 			out.push_str(&format!("  {NOT_PROBED}\n"));
@@ -314,6 +319,27 @@ fn decoder_probes(caps: Option<&crate::caps::LocalCaps>, error: bool) -> Vec<Dec
 		.collect()
 }
 
+/// The startup probe begins: remember the GPUs and drivers its results belong to. On its own
+/// thread, so a slow answer does not hold the probe. Not on macOS, where the driver is part of
+/// the system and the query starts a program.
+pub(crate) fn note_probe_start() {
+	if cfg!(target_os = "macos") {
+		return;
+	}
+	std::thread::spawn(|| journal::note_gpus(system::gpus()));
+}
+
+/// The same GPUs with the same drivers, in any order (the order follows the primary display).
+/// Unknown on either side = no claim.
+fn gpus_changed(then: Option<&[Gpu]>, now: Option<&[Gpu]>) -> bool {
+	let sorted = |g: &[Gpu]| {
+		let mut v: Vec<_> = g.iter().map(|g| (g.name.clone(), g.driver.clone())).collect();
+		v.sort();
+		v
+	};
+	then.zip(now).is_some_and(|(a, b)| sorted(a) != sorted(b))
+}
+
 /// Blocking (display and registry / sysfs queries): call on a worker thread.
 fn collect(app: &tauri::AppHandle) -> (HwReport, scrub::Scrubber) {
 	use tauri::Manager;
@@ -325,12 +351,14 @@ fn collect(app: &tauri::AppHandle) -> (HwReport, scrub::Scrubber) {
 	};
 	let capture_setting = state.stream_cfg.lock().unwrap().capture.clone();
 	let j = journal::snapshot();
+	let gpus = system::gpus();
 	let report = HwReport {
 		version: app.package_info().version.to_string(),
 		package: system::package(),
 		os: system::os(),
 		cpu: system::cpu(),
-		gpus: system::gpus(),
+		gpus_changed: gpus_changed(j.gpus.as_deref(), gpus.as_deref()),
+		gpus,
 		displays: system::displays(),
 		session: system::session(),
 		gstreamer: cfg!(target_os = "linux").then(|| j.gstreamer.clone().unwrap_or_else(|| "not checked yet".into())),

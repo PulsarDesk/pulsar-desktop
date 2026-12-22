@@ -470,6 +470,7 @@ pub(crate) fn spawn_startup_probe(app: AppHandle) {
 	let spawned = std::thread::Builder::new().name("caps-probe".into()).spawn(move || {
 		let t0 = std::time::Instant::now();
 		tracing::info!("caps probe: started");
+		crate::hw_report::note_probe_start();
 		let caps = probe_all(&app);
 		DONE.store(true, std::sync::atomic::Ordering::SeqCst);
 		tracing::info!(

@@ -288,6 +288,19 @@ fn nothing_probed_yet_says_so() {
 	assert!(t.contains("Display: the system did not answer in time\n"), "{t}");
 }
 
+/// A driver update while Pulsar runs: the results belong to the old driver.
+#[test]
+fn results_from_before_a_driver_change_are_marked() {
+	let g = |name: &str, driver: &str| Gpu { name: name.into(), vendor: "x".into(), driver: driver.into() };
+	let then = [g("a", "1"), g("b", "2")];
+	assert!(!gpus_changed(Some(&then), Some(&[g("b", "2"), g("a", "1")])), "order says nothing");
+	assert!(!gpus_changed(None, Some(&then)) && !gpus_changed(Some(&then), None));
+	assert!(gpus_changed(Some(&then), Some(&[g("a", "1"), g("b", "3")])));
+	assert!(gpus_changed(Some(&then), Some(&then[..1])));
+	let t = HwReport { gpus_changed: true, ..sample() }.render(&scrubber());
+	assert!(t.contains("results below are from before"), "{t}");
+}
+
 fn caps() -> crate::caps::LocalCaps {
 	use crate::caps::{DecoderCap, EncoderCap, LocalCaps};
 	let enc = |id: &str, backend: &str, codecs: &[&str]| EncoderCap {

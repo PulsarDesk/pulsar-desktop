@@ -2,7 +2,7 @@
 //! `process.rs` only return "works" or "does not": here they also leave the reason. Written
 //! while they run, read by the report; nothing in here starts anything. In memory only.
 
-use super::{EncoderProbe, Outcome};
+use super::{EncoderProbe, Gpu, Outcome};
 use std::fmt;
 use std::sync::Mutex;
 
@@ -64,6 +64,8 @@ pub(crate) struct Journal {
 	pub(crate) gstreamer: Option<String>,
 	pub(crate) last_host: Option<HostStream>,
 	pub(crate) last_client: Option<ClientStream>,
+	/// The GPUs and drivers when the probes started; `None` = not known.
+	pub(super) gpus: Option<Vec<Gpu>>,
 }
 
 impl Journal {
@@ -93,6 +95,7 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
 	gstreamer: None,
 	last_host: None,
 	last_client: None,
+	gpus: None,
 });
 
 fn with<R>(f: impl FnOnce(&mut Journal) -> R) -> R {
@@ -119,6 +122,11 @@ pub(crate) fn note_result(family: &str, backend: &str, codec: &str, result: &Res
 			Err(why) => Outcome::Failed(why.clone()),
 		},
 	);
+}
+
+/// The GPUs the probes run on.
+pub(super) fn note_gpus(gpus: Option<Vec<Gpu>>) {
+	with(|j| j.gpus = gpus);
 }
 
 /// The renderer's decoder probe: `None` = it answered.
@@ -254,14 +262,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_stats_label_gives_only_known_names() {
-		assert_eq!(parse_label("H.265 · NVIDIA NVENC · 1080p · 60fps · 30 Mbps"), Some(("HEVC", "NVIDIA NVENC")));
-		assert_eq!(parse_label("H.265 4:4:4 · NVIDIA NVENC · 1080p"), Some(("HEVC", "NVIDIA NVENC")));
-		assert_eq!(parse_label("H.264 · Rockchip MPP (KMS) · 1080p"), Some(("H.264", "Rockchip MPP")));
-		assert_eq!(parse_label("AV1 · Bob's PC · 1080p"), Some(("AV1", "another encoder")));
-		assert_eq!(parse_label("!encoder failed · Bob's PC"), None);
-		assert_eq!(parse_label("Bob's PC · NVIDIA NVENC"), None);
-	#[test]
 	fn library_chatter_is_not_the_cause() {
 		let glib = "(gst-launch-1.0:4242): GStreamer-WARNING **: 10:11:12.131: Failed to load plugin\nlibva info: VA-API version 1.20.0\n";
 		let gst = format!("{glib}WARNING: from element /GstPipeline:pipeline0: x\nERROR: from element /GstPipeline:pipeline0/GstVaH264Enc:e: No profile.\n");
@@ -270,6 +270,14 @@ mod tests {
 		assert_eq!(why("WARNING: erroneous pipeline: no element \"x\"\n").as_deref(), Some("WARNING: erroneous pipeline: no element \"x\""));
 	}
 
+	#[test]
+	fn a_stats_label_gives_only_known_names() {
+		assert_eq!(parse_label("H.265 · NVIDIA NVENC · 1080p · 60fps · 30 Mbps"), Some(("HEVC", "NVIDIA NVENC")));
+		assert_eq!(parse_label("H.265 4:4:4 · NVIDIA NVENC · 1080p"), Some(("HEVC", "NVIDIA NVENC")));
+		assert_eq!(parse_label("H.264 · Rockchip MPP (KMS) · 1080p"), Some(("H.264", "Rockchip MPP")));
+		assert_eq!(parse_label("AV1 · Bob's PC · 1080p"), Some(("AV1", "another encoder")));
+		assert_eq!(parse_label("!encoder failed · Bob's PC"), None);
+		assert_eq!(parse_label("Bob's PC · NVIDIA NVENC"), None);
 	}
 
 	#[test]
