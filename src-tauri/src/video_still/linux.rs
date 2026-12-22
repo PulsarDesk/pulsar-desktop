@@ -49,8 +49,19 @@ fn launchers() -> Vec<Command> {
 	}
 	let mut c = Command::new("gst-launch-1.0");
 	pulsar_core::capture::use_system_gst_env(&mut c);
+	// The H.264 / HEVC decoders the .deb / .rpm carry, in a folder GStreamer does not search.
+	if let Some(p) = packaged_decoders() {
+		c.arg(format!("--gst-plugin-load={}", p.display()));
+	}
 	v.push(c);
 	v
+}
+
+/// `libgstpulsarlibav.so` of the .deb / .rpm (`scripts/gst/build-gst-libav.sh`).
+fn packaged_decoders() -> Option<std::path::PathBuf> {
+	let exe = std::env::current_exe().ok()?;
+	let p = exe.parent()?.join("../lib/Pulsar/resources/gst-plugins/libgstpulsarlibav.so");
+	p.is_file().then_some(p)
 }
 
 /// The plane layout of a raw NV12 / P010 frame (`GstVideoInfo`'s default): (stride, luma rows).
