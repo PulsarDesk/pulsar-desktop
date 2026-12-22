@@ -105,12 +105,36 @@ pub struct Probed {
 pub fn init() -> bool {
 	static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 	*OK.get_or_init(|| match gst::init() {
-		Ok(()) => true,
+		Ok(()) => {
+			load_private_plugins();
+			true
+		}
 		Err(e) => {
 			eprintln!("pulsar-render: GStreamer init failed: {e}");
 			false
 		}
 	})
+}
+
+/// The .deb / .rpm carry our small libav plugin (`avdec_h264`, `avdec_h265`; see
+/// scripts/gst/build-gst-libav.sh) in `gst-plugins` next to this program, a folder GStreamer does
+/// not search. Load it where the system's own gst-libav is absent or lacks one of the two (stock
+/// Fedora / openSUSE). The AppImage has it among its bundled plugins, so nothing is missing there.
+fn load_private_plugins() {
+	if has("avdec_h264") && has("avdec_h265") {
+		return;
+	}
+	let Some(dir) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("gst-plugins"))) else { return };
+	if !dir.is_dir() {
+		return;
+	}
+	gst::Registry::get().scan_path(&dir);
+	eprintln!(
+		"pulsar-render: own decoder plugins from {} (avdec_h264={} avdec_h265={})",
+		dir.display(),
+		has("avdec_h264"),
+		has("avdec_h265")
+	);
 }
 
 fn token(codec: Codec) -> &'static str {
@@ -432,7 +456,9 @@ pub fn build(codec: Codec, sel: &Selected, dmabuf: bool, threads: Option<u32>) -
 
 /// Low-latency settings per decoder family: slice threads only for libavcodec (frame
 /// threading adds a frame of delay per thread — `video.rs` `open_decoder` does the same),
-/// dav1d without frame delay and with its in-loop filters, libde265 without its worker threads.
+/// dav1d without frame delay and with its in-loop filters, libde265 without its worker threads,
+/// gstreamer-vaapi and NVDEC without holding finished pictures back for reordering (no Pulsar host
+/// sends B-frames). `set_str` skips a property the installed version does not have.
 fn tune_decoder(dec: &gst::Element, sel: &Selected, threads: Option<u32>) {
 	let set_str = |k: &str, v: &str| {
 		if dec.find_property(k).is_some() {
@@ -444,6 +470,14 @@ fn tune_decoder(dec: &gst::Element, sel: &Selected, threads: Option<u32>) {
 		if let Some(n) = threads {
 			set_str("max-threads", &n.to_string());
 		}
+	}
+	if sel.name == "vaapih264dec" {
+		// Off by default: it then outputs only once its picture buffer is full, several frames late
+		// on a stream whose SPS does not limit the reordering.
+		set_str("low-latency", "true");
+	}
+	if sel.name.starts_with("nv") {
+		set_str("max-display-delay", "0");
 	}
 	if sel.name == "libde265dec" {
 		// Its worker threads corrupt the heap on a stream with wavefront rows (libde265 1.0.16:
