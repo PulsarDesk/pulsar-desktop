@@ -103,6 +103,11 @@ impl Hub {
 		self.engines.iter().filter(|e| e.side == side && e.peer == peer).map(|e| e.session).collect()
 	}
 
+	/// What is not over yet with a device.
+	fn open<'a>(&'a self, side: Side, peer: &'a str) -> impl Iterator<Item = &'a Item> {
+		self.items.iter().filter(move |i| i.side == side && i.status.peer == peer && !over(i.status.state))
+	}
+
 	/// List what is unfinished with a device, as far as it is not listed yet.
 	fn take_in(&mut self, side: Side, session: u64, left: impl Iterator<Item = Status>) {
 		for s in left {
@@ -548,8 +553,25 @@ pub(crate) fn forget(app: &AppHandle, side: Side, key: &[u8; 32]) {
 	for t in &engines {
 		ids.iter().for_each(|id| t.cancel(id));
 	}
-	let (dir, key) = (state_dir(app, side), *key);
-	std::thread::spawn(move || transfer::forget_peer(&dir, &key));
+	let (app, dir, key, live) = (app.clone(), state_dir(app, side), *key, !engines.is_empty());
+	drop(engines);
+	std::thread::spawn(move || forget_stored(&dir, side, &key, live, |session, s| told(&app, side, session, s)));
+}
+
+/// Delete what is kept of a device's copies. `live`: an engine was told to cancel them. It needs what
+/// is kept to tell the other side and us, so it gets a moment; what it said nothing about is
+/// `tell`-ed as cancelled here, or it would stay in the list with buttons that do nothing.
+fn forget_stored(dir: &Path, side: Side, key: &[u8; 32], live: bool, tell: impl Fn(u64, Status)) {
+	let peer = crate::pairing::key_hex(key);
+	let end = Instant::now() + Duration::from_secs(2);
+	while live && Instant::now() < end && hub().open(side, &peer).next().is_some() {
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	transfer::forget_peer(dir, key);
+	let left: Vec<(u64, Status)> = hub().open(side, &peer).map(|i| (i.session, i.status.clone())).collect();
+	for (session, s) in left {
+		tell(session, Status { state: State::Failed(Reason::Cancelled), question: None, bytes_per_s: 0, ..s });
+	}
 }
 
 // ---------------------------------------------------------------------------

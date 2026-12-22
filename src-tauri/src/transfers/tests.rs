@@ -462,6 +462,27 @@ async fn a_question_is_told_once_per_session() {
 	assert!(h.items.iter().all(|i| i.status.question.is_none()));
 }
 
+/// The pairing is removed while a copy asks, or is paused: it leaves the list also when the engine had
+/// nothing left to report about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_pairing_leaves_no_question_behind() {
+	let r = rig("unpair").await;
+	let q = asked(&r).await;
+	let mut key = [0u8; 32];
+	(0..32).for_each(|i| key[i] = u8::from_str_radix(&q.peer[2 * i..2 * i + 2], 16).unwrap());
+	hub().update(Side::Play, 77, q.clone());
+	let state = r.dir.join("state/client");
+	let heard = Mutex::new(Vec::new());
+	forget_stored(&state, Side::Play, &key, false, |session, s| {
+		hub().update(Side::Play, session, s.clone());
+		heard.lock().unwrap().push((session, s.id, s.state, s.question));
+	});
+	assert_eq!(*heard.lock().unwrap(), [(77, q.id.clone(), State::Failed(Reason::Cancelled), None)]);
+	assert!(transfer::stored(&state).is_empty());
+	assert!(hub().open(Side::Play, &q.peer).next().is_none());
+	hub().items.retain(|i| i.status.peer != q.peer);
+}
+
 /// The app was closed with a question open and a copy half way whose source has a filter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_keeps_questions_and_filters() {

@@ -57,7 +57,7 @@ that is not there when a copy begins is `NoFolder`; it is not made.
 | Who | A client with control (`state::has_control`), asked many times a second; taking control away stops everything at once |
 | Several windows | "Block control" / "Allow control" act on all sessions of the device (`pairing::set_block`), and so on the engine of each |
 | Identity | Copies are kept by the peer's X25519 key and move only in an accepted session. A client with that key but another post-quantum identity is asked like a stranger first. A host reached by its id that shows another one is refused (`check_pq_pin`) |
-| Pairing removed | `pairing::forget` / `unpair_device` cancel that device's copies and delete what was kept |
+| Pairing removed | `pairing::forget` / `unpair_device` cancel that device's copies and delete what was kept (`forget_stored`: first the engine, which needs what is kept to report the end). A new id for a saved device (`forget_device_creds`) does not |
 | Read from the host | Below HOME, never Pulsar's own folders (`fs_browse::is_own`), also not inside a bigger folder |
 | Write to the host | The folder for received files (`dest` = ""), or a folder below HOME the client has open. Not HOME itself, hidden folders, `AppData` or `Library`: a file there can start programs. `steamapps` is allowed anywhere below HOME (`fs_browse::writable_in`) |
 | Sent by the client | Anything its user picks, except Pulsar's own folders |
