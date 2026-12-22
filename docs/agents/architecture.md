@@ -203,6 +203,7 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   ways to start without control store nothing. The client's own "Only
   watch" is separate: it only holds back that client's input.
 - **File manager**: jailed to HOME; Pulsar's own folders are never served (`fs_browse::is_own`).
+  Copying: [file-transfer.md](file-transfer.md).
 
 ## Startup without a window (locked session)
 

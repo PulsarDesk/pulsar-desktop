@@ -45,6 +45,7 @@ pulsar-desktop/
     src/pkg_update.rs     #   Linux .deb/.rpm in-app update (pkexec apt-get/dnf)
     src/pad_wake.rs       #   pad wake / bring forward (+ mac_activate.rs on macOS)
     src/firewall*.rs      #   Windows program rules, macOS Application Firewall
+    src/transfers.rs      #   copying files and folders over a session (file-transfer.md)
     src/{auth,avatar,connections,files,fs_browse,audio_io,io_cmds,…}.rs
     tauri.conf.json       #   frameless 1200×780 window; updater plugin (minisign)
   src/                    # SvelteKit frontend
