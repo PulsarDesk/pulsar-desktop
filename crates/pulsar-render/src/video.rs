@@ -1594,7 +1594,7 @@ const CU_MEMORYTYPE_ARRAY: u32 = 3;
 const CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD: u32 = 2;
 
 /// The libcuda entry points the interop needs, plus the two registered GL textures
-/// (Y as LUMINANCE, UV as LUMINANCE_ALPHA — the same layout the NV12 upload path uses).
+/// (the same texture formats the NV12 / P010 upload paths use).
 struct CudaGl {
 	push: unsafe extern "C" fn(*mut c_void) -> CuResult,
 	pop: unsafe extern "C" fn(*mut *mut c_void) -> CuResult,
@@ -1610,8 +1610,10 @@ struct CudaGl {
 	/// it (so a decoder switch can't free the context under live registrations), and the
 	/// Y size the textures were allocated at.
 	ctx: *mut c_void,
-	dev: *mut ff::AVBufferRef,
+	dev: Option<CudaOwner>,
 	dims: (i32, i32),
+	/// The textures are the 10-bit pair (see `cuda_copy`).
+	deep: bool,
 }
 
 impl CudaGl {
@@ -1635,8 +1637,9 @@ impl CudaGl {
 			copy: std::mem::transmute(sym(b"cuMemcpy2D_v2\0")?),
 			res: [ptr::null_mut(); 2],
 			ctx: ptr::null_mut(),
-			dev: ptr::null_mut(),
+			dev: None,
 			dims: (0, 0),
+			deep: false,
 		})
 	}
 
@@ -1654,19 +1657,41 @@ impl CudaGl {
 		}
 		self.res = [ptr::null_mut(); 2];
 		self.ctx = ptr::null_mut();
-		ff::av_buffer_unref(&mut self.dev);
+		self.dev = None;
+	}
+}
+
+/// A reference that keeps a decoder's CUDA context alive (libav: on the device buffer; GStreamer:
+/// on the `GstCudaContext`, `gst_cuda.rs`).
+#[cfg(not(feature = "libav"))]
+type CudaOwner = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+#[cfg(feature = "libav")]
+struct CudaOwner(*mut ff::AVBufferRef);
+#[cfg(feature = "libav")]
+impl Drop for CudaOwner {
+	fn drop(&mut self) {
+		unsafe { ff::av_buffer_unref(&mut self.0) };
 	}
 }
 
 /// Where an AV_PIX_FMT_CUDA frame lives: its CUDA context (AVCUDADeviceContext's first
 /// field), the device buffer that owns that context, and the frames' software layout.
+#[cfg(feature = "libav")]
 struct CudaFrameCtx {
 	ctx: *mut c_void,
 	device_ref: *mut ff::AVBufferRef,
 	sw_format: ff::AVPixelFormat,
 }
 
+#[cfg(feature = "libav")]
+impl CudaFrameCtx {
+	unsafe fn own(&self) -> CudaOwner {
+		CudaOwner(ff::av_buffer_ref(self.device_ref))
+	}
+}
+
 /// None for a frame without a CUDA frames context.
+#[cfg(feature = "libav")]
 unsafe fn cuda_frame_ctx(f: *const ff::AVFrame) -> Option<CudaFrameCtx> {
 	let fr = (*f).hw_frames_ctx;
 	if fr.is_null() {
@@ -1682,6 +1707,18 @@ unsafe fn cuda_frame_ctx(f: *const ff::AVFrame) -> Option<CudaFrameCtx> {
 		device_ref: (*fctx).device_ref,
 		sw_format: (*fctx).sw_format,
 	})
+}
+
+#[cfg(not(feature = "libav"))]
+impl ff::CudaPicture {
+	fn own(&self) -> CudaOwner {
+		self.owner.clone()
+	}
+}
+
+#[cfg(not(feature = "libav"))]
+unsafe fn cuda_frame_ctx(f: *const ff::AVFrame) -> Option<ff::CudaPicture> {
+	(*f).cuda.clone()
 }
 
 /// How the current frame reaches GL — logged on change, so a session log shows whether
@@ -1727,7 +1764,8 @@ pub struct Presenter {
 	pq_ref: (f32, f32),
 	colour_u: ColourUniforms,
 	zc_tex: [glow::Texture; 2],
-	// CUDA↔GL interop targets (LUMINANCE + LUMINANCE_ALPHA) — the NV12 shader.
+	// CUDA↔GL interop targets (LUMINANCE + LUMINANCE_ALPHA, the NV12 shader; for P010
+	// LUMINANCE_ALPHA + RGBA, the 10-bit one).
 	cuda_tex: [glow::Texture; 2],
 	cuda: Option<CudaGl>,
 	cuda_load_tried: bool,
@@ -2341,35 +2379,43 @@ impl Presenter {
 		false
 	}
 
-	/// Copy an NV12 CUDA frame into `cuda_tex` without leaving the GPU (CUDA↔GL interop).
-	/// False when this GL isn't the CUDA device's (e.g. a Mesa context on a hybrid laptop),
-	/// libcuda is missing, or the frames aren't 8-bit NV12 — the caller falls back.
-	unsafe fn cuda_copy(&mut self, gl: &glow::Context, f: *mut ff::AVFrame, w: i32, h: i32) -> bool {
+	/// Copy an NV12 or P010 CUDA frame into `cuda_tex` without leaving the GPU (CUDA↔GL interop).
+	/// P010 goes over as byte pairs, the texels of the 10-bit upload (`deep_fragment`), because
+	/// GLES has no 16-bit normalised textures without an extension. Returns whether it is the
+	/// 10-bit pair; None when this GL isn't the CUDA device's (e.g. a Mesa context on a hybrid
+	/// laptop), libcuda is missing, or the frames have another layout — the caller falls back.
+	unsafe fn cuda_copy(&mut self, gl: &glow::Context, f: *mut ff::AVFrame, w: i32, h: i32) -> Option<bool> {
 		use glow::HasContext;
 		if !self.cuda_load_tried {
 			self.cuda_load_tried = true;
 			self.cuda = CudaGl::load();
 		}
-		let Some(fc) = cuda_frame_ctx(f) else { return false };
-		if fc.sw_format != ff::AVPixelFormat::AV_PIX_FMT_NV12 {
-			return false;
-		}
+		let fc = cuda_frame_ctx(f)?;
+		let deep = match fc.sw_format {
+			ff::AVPixelFormat::AV_PIX_FMT_NV12 => false,
+			ff::AVPixelFormat::AV_PIX_FMT_P010LE => true,
+			_ => return None,
+		};
 		let ctx = fc.ctx;
 		let (cw, ch) = ((w + 1) / 2, (h + 1) / 2);
 		let tex = self.cuda_tex;
-		let Some(cu) = self.cuda.as_mut() else { return false };
+		let cu = self.cuda.as_mut()?;
 		// (Re)allocate + register the targets on a size or context change; the old
 		// registrations go first, under their own (still referenced) context.
-		let fresh = cu.dims != (w, h) || cu.ctx != ctx || cu.res[0].is_null();
+		let fresh = cu.dims != (w, h) || cu.deep != deep || cu.ctx != ctx || cu.res[0].is_null();
 		if fresh {
 			cu.release();
 		}
 		if (cu.push)(ctx) != 0 {
-			return false;
+			return None;
 		}
 		let ok = 'copy: {
 			if fresh {
-				let planes = [(w, h, glow::LUMINANCE), (cw, ch, glow::LUMINANCE_ALPHA)];
+				let planes = if deep {
+					[(w, h, glow::LUMINANCE_ALPHA), (cw, ch, glow::RGBA)]
+				} else {
+					[(w, h, glow::LUMINANCE), (cw, ch, glow::LUMINANCE_ALPHA)]
+				};
 				for (i, (pw, ph, fmt)) in planes.into_iter().enumerate() {
 					gl.bind_texture(glow::TEXTURE_2D, Some(tex[i]));
 					gl.tex_image_2d(
@@ -2399,14 +2445,16 @@ impl Presenter {
 					}
 				}
 				cu.dims = (w, h);
+				cu.deep = deep;
 				cu.ctx = ctx;
-				cu.dev = ff::av_buffer_ref(fc.device_ref);
+				cu.dev = Some(fc.own());
 			}
 			if (cu.map)(2, cu.res.as_mut_ptr(), ptr::null_mut()) != 0 {
 				break 'copy false;
 			}
 			let mut ok = true;
-			for (i, (bytes, rows)) in [(w, h), (cw * 2, ch)].into_iter().enumerate() {
+			let sample = if deep { 2 } else { 1 };
+			for (i, (bytes, rows)) in [(w * sample, h), (cw * 2 * sample, ch)].into_iter().enumerate() {
 				let mut arr: *mut c_void = ptr::null_mut();
 				if (cu.array)(&mut arr, cu.res[i], 0, 0) != 0 {
 					ok = false;
@@ -2442,7 +2490,7 @@ impl Presenter {
 		};
 		let mut popped: *mut c_void = ptr::null_mut();
 		(cu.pop)(&mut popped);
-		ok
+		ok.then_some(deep)
 	}
 
 	/// Frame-selection half of `draw()`: take the next decoded frame per the pacing policy (or
@@ -2604,12 +2652,12 @@ impl Presenter {
 				path = PresentPath::DmabufComposed;
 			}
 		} else if is_cuda {
-			if !self.cuda_copy(gl, cur, vw, vh) {
+			let Some(deep) = self.cuda_copy(gl, cur, vw, vh) else {
 				return self.zero_copy_failed(&imgs, "CUDA-GL interop");
-			}
-			let prog = pick(self.nv_prog, 2);
+			};
+			let prog = if deep { self.deep_progs[1][usize::from(pq)] } else { pick(self.nv_prog, 2) };
 			gl.use_program(Some(prog));
-			self.colour_u.apply(gl, prog, frame_colour(cur), 8, false);
+			self.colour_u.apply(gl, prog, frame_colour(cur), if deep { 10 } else { 8 }, deep);
 			for i in 0..2 {
 				gl.active_texture(glow::TEXTURE0 + i as u32);
 				gl.bind_texture(glow::TEXTURE_2D, Some(self.cuda_tex[i]));

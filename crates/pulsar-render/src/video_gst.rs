@@ -100,7 +100,7 @@ fn start(codec: Codec, sel: &Selected, dmabuf: bool) -> Option<Running> {
 				}
 				let incaps = dec.upgrade().and_then(|d| decode_input_caps(&d));
 				let colour = decode::colour_of_sample(incaps.as_deref(), sample.caps());
-				let mut f = match decode::frame_from_sample(&sample, colour) {
+				let mut f = match decode::frame_from_sample(&sample, colour, dmabuf) {
 					Ok(f) => f,
 					Err(e) => {
 						if !o.bad.swap(true, Ordering::Relaxed) {

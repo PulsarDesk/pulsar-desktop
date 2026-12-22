@@ -6,7 +6,7 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
 The old in-webview WebCodecs video path (`h264.ts`) was **removed — too slow**.
 Video renders **natively on every platform** via the separate `pulsar-render`
-process: Linux GStreamer (VA-API dmabuf → EGL zero-copy, else a system-memory upload; rkmpp
+process: Linux GStreamer (VA-API and V4L2 dmabuf → EGL, NVDEC → CUDA-GL interop, else a system-memory upload; rkmpp
 through libavcodec on Rockchip builds), Windows MF+D3D11 zero-copy (DXVA), macOS
 VideoToolbox+Metal zero-copy (mpv only as a fallback — see "macOS renderer" below). The egui overlay draws on the video natively. Audio is native
 too (`src-tauri/src/native_audio.rs`, libopus + SDL3; see audio.md), so no media
@@ -15,8 +15,8 @@ reaches the webview. Don't resurrect a webview video path.
 **Linux decode backends** (`crates/pulsar-render/Cargo.toml` features):
 
 - `gst` (default; every release bundle): GStreamer. `gst_probe.rs` picks a decoder per codec by
-  really decoding a canned keyframe (order: `va*dec` on the display GPU → `vaapi*dec` →
-  `nv*dec` → VA on another GPU / V4L2 → software `avdec_*`, `openh264dec`, `libde265dec`,
+  really decoding a canned keyframe (order: `nv*dec` when the display GPU is NVIDIA → `va*dec` on
+  the display GPU → `vaapi*dec` → `nv*dec` → VA on another GPU / every V4L2 decoder → software `avdec_*`, `openh264dec`, `libde265dec`,
   `dav1ddec`, `av1dec`), `video_gst.rs` runs it. It links no FFmpeg, so one build runs on every distro (issue #24), but
   the decoder PLUGINS must be installed or bundled.
 - `libav` (`--no-default-features --features libav`): libavcodec linked directly (`decode.rs` +
@@ -28,6 +28,12 @@ reaches the webview. Don't resurrect a webview video path.
 the AppImage smoke test stop the release on it. The AppImage smoke test wants H.265 and AV1 too.
 
 - `PULSAR_HW_DECODE=0`: software decoders only; the GPU is not probed.
+- A decoder that fails in a session is replaced in the same decode pass, never by a new session
+  (`video_gst.rs` `Decoder`): bus error → 3 restarts → next candidate; hang (input not taken for
+  2 s, or a stop that does not return) → next; pictures that cannot be shown → same decoder with
+  system-memory output → next; no picture for 120 access units from a keyframe on → one restart →
+  next. A hardware candidate that hangs in the start-up check is given up after 10 s. Test:
+  `a_failing_hardware_decoder_falls_to_the_next` (fake decoders, `PULSAR_FALLBACK_TEST=1`, no GPU).
 - No decoder for the stream's codec: the video window names the codec (en, tr, zh) and the
   renderer prints `vidsink-nodec <h264|h265|av1>`.
 - Software-decoded 10-bit pictures stay 10-bit up to the shader; HDR is tone-mapped (the window
@@ -255,16 +261,28 @@ experimental-features` shows that blur case, shows the one-time hint `hint.xwayl
 ## Linux desktop GPUs — zero-copy needs the decoder on the DISPLAY GPU
 
 `crates/pulsar-render/src/gpu.rs` asks EGL (`EGL_EXT_device_query`) which render node
-the renderer's GL runs on; `decode.rs` then ranks the hwaccels display-GPU-first:
-VAAPI on that node → CUDA → VAAPI on any other node → Vulkan → DRM (each still
-validated on the canned keyframe). How frames reach GL (`present path …` in the log):
+the renderer's GL runs on; `gst_probe.rs` ranks the decoders display-GPU-first (order above),
+`decode.rs` (libav build) VAAPI on that node → CUDA → VAAPI on any other node → Vulkan → DRM.
+Each is still validated on the canned keyframe. How frames reach GL (`present path …` in the log):
 
 | Decoder | Display GPU | Path |
 | --- | --- | --- |
 | VAAPI (Mesa AMD/Intel, nouveau, nvidia-vaapi-driver) | same GPU | `DmabufLayers` — two-layer R8+GR88 dmabuf, two TEXTURE_2D EGLImages |
-| CUDA | NVIDIA | `CudaInterop` — GPU-side copy into GL textures (libcuda dlopen'ed) |
+| NVDEC (`nv*dec`, libav CUDA) | NVIDIA | `CudaInterop` — GPU-side copy into GL textures (libcuda dlopen'ed), NV12 and P010 |
+| V4L2, linear NV12 / P010 (Raspberry Pi H.264, Snapdragon, Rockchip mainline) | the SoC's GPU | `DmabufLayers` |
+| V4L2, NV12 in 128-byte columns (`SAND128`, Raspberry Pi HEVC), NV15, planar 4:2:0 | the SoC's GPU | one whole-picture EGLImage, sampled as `samplerExternalOES` |
 | any | another GPU / unknown | `Nv12Upload` — readback (the old path) |
 
+- GStreamer NVDEC (`gst_cuda.rs`, 2026-12-22, **untested on hardware**): the caps offer
+  `memory:CUDAMemory`; the frame's device pointers come from a `GST_MAP_CUDA` map, the CUDA
+  context from `gst_cuda_context_get_handle` (GStreamer ≥ 1.22) or `cuPointerGetAttribute` (1.20,
+  the AppImage's version, whose `GstCudaMemory` keeps the plane layout in the struct).
+- V4L2 (2026-12-22, **untested on hardware**): `DMA_DRM` caps list only layouts with an import
+  path (`drm_layout`), so a decoder never picks a tiled one we cannot show. GStreamer older than
+  1.24 (stateless) / 1.26 (stateful) gives system-memory caps over exported dmabufs; those are
+  imported as linear. Raspberry Pi HEVC needs GStreamer ≥ 1.26 (`NV12:0x0700000000000004`), and
+  its 10-bit format (NC30) has no GStreamer name yet. Qualcomm's compressed formats have none
+  either, so Snapdragon decoders give linear pictures.
 - Hybrid laptops (iGPU + NVIDIA) decode on the iGPU now; under PRIME offload the GL is on
   NVIDIA and CUDA interop wins. A dmabuf can't cross GPUs (tiled layouts), and interop
   only exists inside an NVIDIA GL — so "use the stronger NVDEC" means a copy there.
@@ -671,7 +689,7 @@ renderer really decodes AND presents that codec's 10-bit stream without making i
 | --- | --- | --- | --- |
 | Windows | MF picks P010 when the decoder lists it ahead of NV12; PQ from `MF_MT_TRANSFER_FUNCTION` (unset on 10-bit = PQ). Probe decodes `testdata/test-hdr10.*` on its own thread under a 4 s budget, after the MFT enumeration (a wedged driver only clears `ten_bit`, never the base caps). | P010 skips the VideoProcessor (its HDR colour-space support is optional per driver) → `win/hdr.rs` shader; a P010 picture the decoder does not flag PQ is drawn as BT.709 SDR (`ps_709`). Monitor in HDR mode (`IDXGIOutput6` colour space): checked at most every 500 ms with `MonitorFromWindow` + a cached factory's `IsCurrent()`, outputs re-walked only on a change; a swapchain that refuses HDR10 is latched SDR until the display setup changes (no ResizeBuffers retry hitch). HDR monitor: swapchain R10G10B10A2 + `RGB_FULL_G2084_NONE_P2020`, PQ passes through, egui re-encoded to PQ at 203 nits. SDR monitor: tone-mapped, then FSR / SGSR (the GPU's VSR is a VideoProcessor feature → FSR there; own failure flag, the overlay names the upscaler that really runs). | Real NVENC HDR10 stream decoded + tone-mapped on the Snapdragon laptop (ignored test `real_hdr10_stream_decodes_and_tone_maps`). HDR10 swapchain switch untested (no HDR monitor here; no windows opened). AV1 10-bit untested (no AV1 MFT on the test laptop). `PULSAR_HDR_OUT=0/1` forces SDR / HDR output, `PULSAR_DEC_10BIT=0` keeps NV12. |
 | macOS | VideoToolbox; a format description tagged PQ asks for x420 / xf20 first (8-bit first otherwise). PQ from `kCVImageBufferTransferFunctionKey`. Probe really decodes `testdata/test-hdr10.*`: `ten_bit` only for a 10-bit picture tagged PQ. | `video_fs` tone-maps every PQ-tagged frame (8 or 10 bit) to the 8-bit SDR layer. True HDR output (EDR: RGBA16Float `CAMetalLayer`, `wantsExtendedDynamicRangeContent`, PQ / extended-linear colour space) is not wired. | cargo check aarch64-apple-darwin only; MSL not compiled here. |
-| Linux | **`ten_bit` is reported false** (the client never asks for HDR): on every path but one the picture would be worse than the SDR stream with no HDR benefit (the output is 8-bit SDR anyway). Software decode and every hwaccel readback (NVDEC's CUDA interop is NV12-only) go through a single-threaded CPU 10 → 8-bit shift (`video.rs::ten_bit_to_8`; several ms per 1080p frame, and 8-bit PQ bands worse than 8-bit sRGB). rkmpp / v4l2m2m (Orange Pi, RK3588) hand 10-bit out as NV15 / AFBC dmabufs with no import path, and the kiosk's KMS plane has no PQ handling. Only VAAPI's two-layer R16 + GR1616 dmabuf keeps 10 bits to the tone-map; unverified on hardware → `PULSAR_LINUX_TEN_BIT=1` advertises HEVC / AV1 10-bit for that test. A stream that is HDR anyway (`PULSAR_HDR`, an old host) still shows right: readback copies the frame props (`av_frame_copy_props`, the PQ tag survives), PQ frames take tone-mapping twins of all four GL programs (`pq_fragment`, `hdr_ref` uniform), and the DRM-lease KMS plane declines PQ frames (`kms_lease::frame_ok`) so they take the GL path. The external-OES path only fixes the transfer (the driver's matrix converts YUV). X11 / EGL has no HDR output; Wayland colour management could take PQ — not wired. | Not compiled here (no Linux build on this machine), untested on hardware. |
+| Linux | **`ten_bit` is reported false** (the client never asks for HDR): on every path but one the picture would be worse than the SDR stream with no HDR benefit (the output is 8-bit SDR anyway). Software decode and every hwaccel readback of the libav build go through a single-threaded CPU 10 → 8-bit shift (`video.rs::ten_bit_to_8`; several ms per 1080p frame, and 8-bit PQ bands worse than 8-bit sRGB). rkmpp / v4l2m2m (Orange Pi, RK3588) hand 10-bit out as NV15 / AFBC dmabufs with no import path, and the kiosk's KMS plane has no PQ handling. VAAPI's two-layer R16 + GR1616 dmabuf and the CUDA interop (P010) keep 10 bits to the tone-map; unverified on hardware → `PULSAR_LINUX_TEN_BIT=1` advertises HEVC / AV1 10-bit for that test. A stream that is HDR anyway (`PULSAR_HDR`, an old host) still shows right: readback copies the frame props (`av_frame_copy_props`, the PQ tag survives), PQ frames take tone-mapping twins of all four GL programs (`pq_fragment`, `hdr_ref` uniform), and the DRM-lease KMS plane declines PQ frames (`kms_lease::frame_ok`) so they take the GL path. The external-OES path only fixes the transfer (the driver's matrix converts YUV). X11 / EGL has no HDR output; Wayland colour management could take PQ — not wired. | Not compiled here (no Linux build on this machine), untested on hardware. |
 
 ## macOS renderer (`crates/pulsar-render/src/mac/`, 2026-11-14, UNTESTED on Mac hardware)
 

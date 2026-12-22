@@ -1922,7 +1922,9 @@ pub unsafe fn frame_ok(f: *const ff::AVFrame) -> bool {
 		return false;
 	}
 	let d = (*f).data[0] as *const ff::AVDRMFrameDescriptor;
-	!d.is_null() && (*d).nb_layers == 1
+	// Only libavcodec's rkmpp frames were ever scanned out. The GStreamer build's one-layer frames
+	// (V4L2: Raspberry Pi column format, planar 4:2:0) go through GL.
+	cfg!(feature = "libav") && !d.is_null() && (*d).nb_layers == 1
 }
 
 /// Whether to re-fit the toplevel after a release (`PULSAR_KMS_REFIT=0` turns it off).
