@@ -19,6 +19,8 @@ export const relayAuth = $state({
 	needTotp: false,
 	/** The previous answer was rejected (wrong password / 2FA) — shown inside the prompt. */
 	failed: false,
+	/** The relay did not even check it: too many wrong ones from this address lately. */
+	throttled: false,
 	/** A retry is in flight (registration is being attempted with what was typed). */
 	busy: false,
 	/** The relay address the prompt is for, shown so the user knows what they're unlocking. */
@@ -35,13 +37,16 @@ export function promptRelayAuth(password: boolean, totp: boolean, relay: string)
 	relayAuth.needTotp = totp;
 	relayAuth.relay = relay;
 	relayAuth.failed = false;
+	relayAuth.throttled = false;
 	relayAuth.busy = false;
 	relayAuth.open = true;
 }
 
-/** The credential just tried was rejected — keep the prompt open and say so. */
-export function markRelayAuthFailed() {
-	relayAuth.failed = true;
+/** The credential just tried was rejected (`throttled`: not checked at all, see there) — keep the
+ * prompt open and say so. */
+export function markRelayAuthFailed(throttled = false) {
+	relayAuth.failed = !throttled;
+	relayAuth.throttled = throttled;
 	relayAuth.busy = false;
 	relayAuth.open = true;
 }
@@ -51,6 +56,7 @@ export function markRelayAuthFailed() {
 export function clearRelayAuth() {
 	relayAuth.open = false;
 	relayAuth.failed = false;
+	relayAuth.throttled = false;
 	relayAuth.busy = false;
 	relayAuth.needPassword = false;
 	relayAuth.needTotp = false;

@@ -63,6 +63,8 @@
 
 			{#if relayAuth.failed}
 				<div class="rerr">{t('relayAuth.failed')}</div>
+			{:else if relayAuth.throttled}
+				<div class="rerr">{t('relayAuth.throttled')}</div>
 			{/if}
 
 			{#if relayAuth.needPassword}

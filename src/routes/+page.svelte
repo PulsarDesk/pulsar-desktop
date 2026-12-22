@@ -638,6 +638,22 @@
 				connecting = false;
 				return;
 			}
+			// The relay refuses logins from this address for some minutes. A login the user just
+			// typed: say it in the prompt and wait for them. Else (a stored key) keep retrying.
+			if (msg === 'RELAY_AUTH_THROTTLED') {
+				connError = t('relayAuth.throttled');
+				if (relayAuth.open) {
+					markRelayAuthFailed(true);
+					versionBlocked = true;
+				}
+				connecting = false;
+				return;
+			}
+			if (msg === 'RELAY_FULL') {
+				connError = `${t('connErr.relayFull')} — ${t('status.willRetry')}`;
+				connecting = false;
+				return;
+			}
 			// The relay replied with a version-mismatch error during initial registration
 			// (ErrCode::Protocol mapped to ConnError::IncompatibleVersion in node.rs).
 			// Show the clean "update required" message and block auto-retry — every retry
@@ -653,6 +669,8 @@
 			}
 		} finally {
 			connecting = false;
+			// Whatever the answer was, a login typed into the prompt is not on its way any more.
+			relayAuth.busy = false;
 		}
 	}
 

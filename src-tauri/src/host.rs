@@ -3530,6 +3530,14 @@ pub(crate) async fn bring_online(
 			tracing::warn!("relay authentication failed (wrong password / 2FA)");
 			return Err("RELAY_AUTH_FAILED".to_string());
 		}
+		Err(pulsar_core::ConnError::RelayAuthThrottled) => {
+			tracing::warn!("the relay checks no logins from this address for now (too many failed ones)");
+			return Err("RELAY_AUTH_THROTTLED".to_string());
+		}
+		Err(pulsar_core::ConnError::RelayFull) => {
+			tracing::warn!("the relay takes no more devices from this address");
+			return Err("RELAY_FULL".to_string());
+		}
 		Err(e) => {
 			tracing::info!(error = %e, "relay unreachable — staying offline, LAN discovery + serving still active");
 			return Err(e.to_string());

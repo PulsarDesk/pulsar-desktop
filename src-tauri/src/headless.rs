@@ -152,5 +152,7 @@ mod tests {
 		assert!(needs_user("RELAY_AUTH_FAILED"));
 		assert!(needs_user("relay: incompatible protocol version (5 vs 4)"));
 		assert!(!needs_user("relay unreachable: timed out"));
+		// Both pass without the user.
+		assert!(!needs_user("RELAY_AUTH_THROTTLED") && !needs_user("RELAY_FULL"));
 	}
 }
