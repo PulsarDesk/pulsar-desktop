@@ -6,6 +6,7 @@
 			"deb": {
 				"recommends": [
 					"gstreamer1.0-libav",
+					"pulseaudio-utils",
 					"gstreamer1.0-plugins-bad (>= 1.22) | gstreamer1.0-vaapi",
 					"ffmpeg",
 					"libmpv2 | libmpv1"
@@ -29,6 +30,7 @@
 					"gstreamer1(element-libde265dec)()(64bit)",
 					"gstreamer1(element-avdeinterlace)()(64bit)",
 					"gstreamer1(element-x264enc)()(64bit)",
+					"/usr/bin/parec",
 					"/usr/bin/ffmpeg",
 					"libmpv.so.2()(64bit)"
 				],
