@@ -2448,6 +2448,9 @@ pub(super) fn make_on_stream(
 	// changed" fast paths (in-process libav / X11 gst) nor the bitrate-step absorbs below take
 	// it (new capture geometry / an IDR). Every OS.
 	host_restart: Arc<std::sync::atomic::AtomicBool>,
+	// The channel those watchers use: a start that failed with every encoder tries itself again
+	// through it (`FailedStart`).
+	retry_tx: tokio::sync::mpsc::Sender<StreamReq>,
 	// Set by failover.rs right before it re-issues a request through the restream channel: the
 	// next request is a restart the host ordered (this session's native capture stalled, or
 	// NVENC is back for a session on a fallback encoder) and is carried out in full.
@@ -2533,6 +2536,10 @@ pub(super) fn make_on_stream(
 	// the in-process libav and Wayland pipelines take steps live above, and a stream on one of
 	// them clears this so a request for a dead engine is never absorbed.
 	let mut last_ff_req: Option<(StreamReq, std::time::Instant)> = None;
+	// Set while no encoder could be started for the last request: when it is tried again.
+	let mut failed_start: Option<FailedStart> = None;
+	// Counts the full (re)starts: a retry queued for an older one does nothing.
+	let start_no = Arc::new(std::sync::atomic::AtomicU64::new(0));
 	// Cancel flag for the current stream's G2 native encode-stats reporter thread (spawned per
 	// native (re)stream below). Held across restreams so a slow-path restream/teardown can stop
 	// the PRIOR reporter before a new one starts — binding the reporter to its stream generation
@@ -2884,7 +2891,9 @@ pub(super) fn make_on_stream(
 		// restart, native ones included: for a native stream it is what keeps the client's
 		// periodic, unchanged re-request from restarting it (the live fast path above returns only
 		// on a change); retiring a native thread clears it.
-		if let Some((prev, at)) = last_ff_req.as_ref().filter(|_| !forced && !host_ordered) {
+		if let Some((prev, at)) =
+			last_ff_req.as_ref().filter(|_| !forced && !host_ordered && failed_start.is_none())
+		{
 			let mut probe = prev.clone();
 			probe.bitrate_kbps = req.bitrate_kbps;
 			if probe == req && cli_bitrate_absorbs(prev.bitrate_kbps, req.bitrate_kbps, at.elapsed()) {
@@ -2898,6 +2907,26 @@ pub(super) fn make_on_stream(
 				return;
 			}
 		}
+		// Nothing could be started for this request a moment ago: not again before the retry is due,
+		// whoever asks (the client's keyframe requests re-issue it every 1.5 s). Each attempt holds
+		// the session for seconds and may leave a thread behind in a GPU driver.
+		let same_as_failed = match (&failed_start, last_ff_req.as_ref()) {
+			(Some(f), Some((prev, _))) => {
+				let mut probe = prev.clone();
+				probe.bitrate_kbps = req.bitrate_kbps;
+				let same = probe == req;
+				if same && !forced && !f.due(std::time::Instant::now()) {
+					refresh_last_req(&last_req_store, &req);
+					return;
+				}
+				same
+			}
+			_ => false,
+		};
+		if !same_as_failed {
+			failed_start = None;
+		}
+		let this_start = start_no.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
 		last_ff_req = Some((req.clone(), std::time::Instant::now()));
 		let cfg = stream_cfg.lock().unwrap().clone();
 		// A (re-)stream supersedes any prior cursor poller; the (maybe) new KMS branch below
@@ -3804,8 +3833,16 @@ pub(super) fn make_on_stream(
 		};
 		// Nothing here encodes the negotiated codec: keep it, so the stream ends in one clear error
 		// below instead of an H.264 stream on an HEVC / AV1 decoder (black for good).
+		// (Linux hosts have more encoders than `encoder` names: only its software pick is settled.)
 		let codec = match want {
 			Some(w) if encoder == HwEncoder::Software => w,
+			Some(w)
+				if cfg!(any(windows, target_os = "macos"))
+					&& (req.decode_codecs.is_empty()
+						|| req.decode_codecs.iter().any(|c| codec_from_str(c) == w)) =>
+			{
+				w
+			}
 			_ => codec,
 		};
 		// Linux X11: when ffmpeg has no working HW encoder (terminal Software — the
@@ -4305,8 +4342,15 @@ pub(super) fn make_on_stream(
 		// GPU encodes it, else 4:2:0 — `CaptureConfig::yuv444`; an HDR10 build is 4:2:0). The
 		// Media Foundation path and the software encoder stream SDR 4:2:0 for either request.
 		// PULSAR_FFMPEG_CAPTURE still forces ffmpeg.
+		// Set when the screen itself could not be captured (UAC prompt, lock screen, exclusive
+		// fullscreen): no encoder is to blame, and the next one would wait for the same screen.
+		#[cfg(windows)]
+		let mut capture_refused = false;
 		#[cfg(windows)]
 		let mut try_native = |native_encoder: pulsar_capture::NativeEncoder| -> bool {
+			if capture_refused {
+				return false;
+			}
 			let ncodec = native_codec(codec);
 			// Clamp the client-requested monitor index to the current attached-output count.
 			// A stale client picker (built from an earlier QueryStreamCaps) may send an index
@@ -4386,6 +4430,11 @@ pub(super) fn make_on_stream(
 					// silicon) host produced a dead stream with zero trace anywhere. Log it,
 					// and remember an nvenc-shaped failure so the ffmpeg chain skips nvenc.
 					let msg = e.to_string();
+					if msg.starts_with(pulsar_capture::CAPTURE_INIT_ERROR) {
+						tracing::warn!(error = %msg, encoder = ?native_encoder, "native capture could not get the screen");
+						capture_refused = true;
+						return false;
+					}
 					native_tried.push(native_label(native_encoder).label());
 					if native_encoder != pulsar_capture::NativeEncoder::Nvenc {
 						// This encoder could not start here (no MFT for the codec, a refused media
@@ -4492,7 +4541,10 @@ pub(super) fn make_on_stream(
 					native_tried.push(HwEncoder::VideoToolbox.label());
 					if e.kind() == std::io::ErrorKind::PermissionDenied {
 						permission_told = true;
-						notify_screen_permission(&app_h, &stats_out);
+						// Once, not on every retry of a start that failed.
+						if failed_start.is_none() {
+							notify_screen_permission(&app_h, &stats_out);
+						}
 					}
 					mac_sck_unusable =
 						matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::TimedOut);
@@ -5008,7 +5060,12 @@ pub(super) fn make_on_stream(
 			}
 			let h264_works = codec != pipeline::VCodec::H264
 				&& crate::process::software_codecs(&ffmpeg).contains(&pipeline::VCodec::H264);
-			let msg = no_encoder_message(&tried, codec, h264_works);
+			#[cfg(windows)]
+			let refused = capture_refused && candidates.is_empty();
+			#[cfg(not(windows))]
+			let refused = false;
+			let msg =
+				if refused { NO_SCREEN.to_string() } else { no_encoder_message(&tried, codec, h264_works) };
 			let app_fail = app_h.clone();
 			let peer_fail = peer.clone();
 			let stats_fail = stats_out.clone();
@@ -5029,14 +5086,37 @@ pub(super) fn make_on_stream(
 				);
 			};
 			if candidates.is_empty() {
-				// Nothing left to start: say so now. The next full request tries every native
-				// encoder again.
-				tracing::error!(?codec, ?tried, "no usable video encoder on this host");
+				// Nothing left to start: say so once, and try every native encoder again later
+				// (`FailedStart`). The client need not ask: without a picture it may send nothing.
 				#[cfg(windows)]
-				native_off.clear();
-				if !permission_told {
-					on_failed();
+				{
+					native_off.clear();
+					// A driver that hangs keeps NVENC off by itself (`process::nv`).
+					native_stalled_at = None;
 				}
+				let mut failed = FailedStart::after(failed_start.as_ref(), std::time::Instant::now());
+				tracing::error!(?codec, ?tried, refused, retry_in = ?failed.wait, "the stream did not start");
+				// A refused screen is often back within seconds (a UAC prompt): only the second time,
+				// since a client that is still connecting gives up at the error line.
+				if !failed.told && (!refused || failed.count > 1) {
+					failed.told = true;
+					if !permission_told {
+						on_failed();
+					}
+				}
+				let (tx, flag, latest, store) =
+					(retry_tx.clone(), host_restart.clone(), start_no.clone(), last_req_store.clone());
+				let wait = failed.wait;
+				tokio::spawn(async move {
+					tokio::time::sleep(wait).await;
+					if latest.load(std::sync::atomic::Ordering::SeqCst) != this_start {
+						return; // another start came since
+					}
+					let Some(req) = store.lock().unwrap().clone() else { return };
+					// Closed = the session ended; full = a restart is queued already.
+					let _ = super::send_host_restart(&tx, &flag, req);
+				});
+				failed_start = Some(failed);
 				false
 			} else {
 				crate::process::spawn_encode_with_fallback(
@@ -5054,6 +5134,7 @@ pub(super) fn make_on_stream(
 			}
 		};
 		if started {
+			failed_start = None;
 			// (Not over the error line of a stream that did not start.)
 			let _ = stats_out.try_send(DataMsg::Stats(base_label));
 		}
@@ -5160,6 +5241,55 @@ const NO_AUDIO: &str = "no sound: the system audio capture did not start";
 const NO_AUDIO: &str = "no sound: recording system audio needs macOS 13 with the Screen Recording permission, or ffmpeg";
 #[cfg(not(any(windows, target_os = "macos")))]
 const NO_AUDIO: &str = "no sound: install pulseaudio-utils (parec) or ffmpeg";
+
+/// The client's error line when the screen could not be captured at all.
+#[cfg(windows)]
+const NO_SCREEN: &str =
+	"The host's screen cannot be captured right now (lock screen, a UAC prompt or a fullscreen app).";
+#[cfg(not(windows))]
+const NO_SCREEN: &str = "The host's screen cannot be captured right now.";
+
+/// A stream no encoder could be started for, and when it is tried again: after 5 s, then twice as
+/// long each time, at most a minute.
+struct FailedStart {
+	count: u32,
+	at: std::time::Instant,
+	wait: std::time::Duration,
+	/// The client and the host's window were told.
+	told: bool,
+}
+
+impl FailedStart {
+	/// One more failure at `now`, after `prev` (of the same request).
+	fn after(prev: Option<&FailedStart>, now: std::time::Instant) -> Self {
+		let count = prev.map_or(0, |p| p.count) + 1;
+		let secs = (5u64 << (count - 1).min(4)).min(60);
+		FailedStart { count, at: now, wait: std::time::Duration::from_secs(secs), told: prev.is_some_and(|p| p.told) }
+	}
+
+	fn due(&self, now: std::time::Instant) -> bool {
+		now.saturating_duration_since(self.at) >= self.wait
+	}
+}
+
+#[cfg(test)]
+mod failed_start_tests {
+	use super::FailedStart;
+	use std::time::{Duration, Instant};
+
+	#[test]
+	fn the_retry_waits_longer_each_time_up_to_a_minute() {
+		let t = Instant::now();
+		let mut prev: Option<FailedStart> = None;
+		for want in [5, 10, 20, 40, 60, 60] {
+			let f = FailedStart::after(prev.as_ref(), t);
+			assert_eq!(f.wait, Duration::from_secs(want));
+			assert!(!f.due(t + Duration::from_secs(want - 1)));
+			assert!(f.due(t + Duration::from_secs(want)));
+			prev = Some(f);
+		}
+	}
+}
 
 fn push_note(detail: &mut String, note: &str) {
 	if !detail.is_empty() {

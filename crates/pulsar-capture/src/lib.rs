@@ -800,6 +800,10 @@ fn set_no_444(codec: Codec) {
 	NO_444.fetch_or(codec_bit(codec), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// How the error of [`start_capture_encode`] begins when the screen itself could not be captured
+/// (by neither source): no encoder was tried, and another one would not help.
+pub const CAPTURE_INIT_ERROR: &str = "screen capture failed";
+
 /// Spawn the dedicated capture+encode thread.
 ///
 /// All fallible init (DXGI device + duplication + NVENC open + RTP header) happens *inside*
@@ -967,7 +971,7 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 				// `announced` is the "already streaming" flag — true ⇒ this is an in-session SWITCH
 				// (or revert) build, so normally we use the SHORT transient-retry budget: a switch to
 				// a fullscreen monitor must not freeze video for ~5 s (and the revert would pay it
-				// again). The initial build (announced=false) keeps the long budget. (B30)
+				// again). The initial build (announced=false) stays inside the init handshake. (B30)
 				//
 				// EXCEPTION (C3): a same-index rebuild triggered by RunExit::Switch(output_idx) is a
 				// RESOLUTION CHANGE on the SAME monitor (pacing.rs:147-150), NOT a cross-monitor
@@ -975,13 +979,19 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 				// budget converts a transient >600ms unavailability (e.g. a fullscreen-exclusive game
 				// taking the output) into permanent thread death. Use the LONG budget for same-index
 				// rebuilds so the mode transition resolves within ~5 s and capture recovers.
-				let fast_transient = announced && output_idx != prev_good_output;
+				let transient_attempts = if !announced {
+					dxgi::RETRY_FIRST
+				} else if output_idx != prev_good_output {
+					dxgi::RETRY_SWITCH
+				} else {
+					dxgi::RETRY_REBUILD
+				};
 				// PER-WINDOW (WGC) vs full-monitor (DXGI) source selection (Phase 2b). When the
 				// host requested a window capture, build the WGC source; it follows ITS window
 				// regardless of output_idx (no monitor switching). Otherwise the existing DXGI
 				// duplication on `output_idx`. Both produce the same BGRA Frame for the encoder.
 				let build_result = if let Some(hwnd) = cfg.window_hwnd {
-					wgc::WgcCaptureDevice::create(hwnd, output_idx, hdr_ok, stop_t.clone(), fast_transient)
+					wgc::WgcCaptureDevice::create(hwnd, output_idx, hdr_ok, stop_t.clone(), transient_attempts)
 						.map(CapSource::Wgc)
 				} else {
 					let build = |s: path::MonSource| match s {
@@ -991,7 +1001,7 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 							output_idx,
 							hdr_ok,
 							stop_t.clone(),
-							fast_transient,
+							transient_attempts,
 						)
 						.map(CapSource::Dxgi),
 						path::MonSource::Wgc => {
@@ -1029,7 +1039,7 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 					Err(e) => {
 						if !announced {
 							cap_log(&format!("BUILD #{build_no} cap FAILED output={output_idx}: {e:?} — initial, fall to ffmpeg"));
-							let _ = init_tx.send(Err(format!("dxgi init: {e:?}")));
+							let _ = init_tx.send(Err(format!("{CAPTURE_INIT_ERROR}: {e:?}")));
 							return;
 						}
 						// A SWITCH-build failed (e.g. target monitor mid-fullscreen, DuplicateOutput

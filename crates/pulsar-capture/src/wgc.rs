@@ -168,7 +168,7 @@ impl WgcCaptureDevice {
     /// session (border suppressed), and `StartCapture`. Any failure is an `Err` so the host
     /// can fall back to ffmpeg, exactly like `CaptureDevice::create`.
     ///
-    /// `_fast_transient` is accepted for signature-parity with `CaptureDevice::create`
+    /// `_transient_attempts` is accepted for signature-parity with `CaptureDevice::create`
     /// (WGC has no equivalent transient-duplication retry budget); it is ignored. `output_idx`
     /// is likewise carried only so a content-resize rebuild can round-trip it back to lib.rs
     /// (WGC follows a window, not a monitor).
@@ -179,7 +179,7 @@ impl WgcCaptureDevice {
         // monitor is in HDR mode and this device is the NVIDIA one.
         want_hdr: bool,
         stop: Arc<AtomicBool>,
-        _fast_transient: bool,
+        _transient_attempts: u32,
     ) -> windows::core::Result<Self> {
         let hwnd = HWND(hwnd as *mut core::ffi::c_void);
         if !IsWindow(Some(hwnd)).as_bool() {
