@@ -137,7 +137,7 @@ pub(super) async fn hold_session(
 	encoder_h: String,
 	codec_h: String,
 	game_mode: bool,
-	decode_codecs: Vec<String>,
+	mut decode_codecs: Vec<String>,
 	// Codecs the renderer decodes in 4:4:4 (`play::yuv444_request`): a re-request with another
 	// codec re-decides 4:4:4 for it.
 	decode_yuv444: Vec<String>,
@@ -1905,6 +1905,9 @@ pub(super) async fn hold_session(
 							// The rungs' minimum bitrates follow the codec's efficiency.
 							ctl.set_codec(pulsar_core::adapt::codec_from_wire(&c));
 							cur_codec = c;
+							// Switched because its decoder failed here: the host must not fall
+							// back to it either.
+							decode_codecs = super::decoder::without_failed(&decode_codecs);
 							// HDR10 follows the codec (its decoder may not do 10-bit).
 							cur_hdr = hdr_neg.want(&cur_codec) || (hdr_accepted && hdr_neg.possible(&cur_codec));
 							// RFI reaches the new codec or not: the flip's mode follows.
