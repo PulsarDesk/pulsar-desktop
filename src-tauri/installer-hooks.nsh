@@ -15,15 +15,18 @@
 ; compiles standalone.
 !include "LogicLib.nsh"
 !include "x64.nsh"
-; ${VersionCompare} for the usbip-win2 "missing or older" check (Tauri's installer.nsi
-; includes it too; the header has its own include guard).
-!include "WordFunc.nsh"
 
-; usbip-win2 (virtual wired DualSense on the host). Bump together with
-; scripts/fetch-drivers.mjs (USBIP_VERSION + sha256) and crates/pulsar-setup/src/drivers.rs.
-!define USBIP_VERSION "0.9.8.1"
-; Inno Setup uninstall key = AppId + "_is1" (64-bit registry view, read via HKLM64 below).
-!define USBIP_UNINST_KEY "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{199505b0-b93d-4521-a8c7-897818e0205a}_is1"
+; usbip-win2 (virtual wired DualSense on the host): pulsar.exe decides and does the work
+; (src-tauri/src/usbip_driver). Its exit codes; a test there compares the numbers. 0 = fine.
+!define USBIP_WOULD_ACT 100
+!define USBIP_RESTART 3010
+!define USBIP_NOT_ELEVATED 5
+!define USBIP_USB_BOOT 20
+!define USBIP_OLD_WINDOWS 21
+!define USBIP_OTHER_PROGRAM 26
+!define USBIP_IN_USE 27
+; A sentence for the closing message when the driver could not be installed.
+Var UsbipNote
 
 ; Substring matching uses StrFunc's ${StrLoc}, which Tauri's generated installer.nsi
 ; already declares (`${StrLoc}` near the top of that file) before it !includes this
@@ -80,38 +83,32 @@
     DetailPrint "Pulsar: installing the ViGEmBus gamepad driver..."
     ExecWait '"$INSTDIR\resources\ViGEmBus_Setup.exe" /quiet /norestart'
 
-  ; usbip-win2 — the host's virtual wired DualSense (pulsar_core::input::ds5::attach runs
-  ; %ProgramFiles%\USBip\usbip.exe to attach pulsar-core's loopback USB/IP server). One
-  ; signed Inno Setup installer per arch is bundled (resources/usbip/USBip-<arch>.exe, only
-  ; the build's arch); a kernel driver must match the NATIVE arch, so an x64 Pulsar on an
-  ; ARM64 PC finds no matching file and skips. Installed only when missing or older than
-  ; USBIP_VERSION, so updates do not re-run it. A usbip.exe without the Inno uninstall key
-  ; (manual / source install) is left alone. This installer is already elevated
-  ; (perMachine), so the Inno child inherits admin and shows no prompt of its own.
-  ; Never uninstalled by Pulsar's uninstaller (same as ViGEmBus / Interception / VAD).
-  StrCpy $0 ""
-  ${If} ${IsNativeARM64}
-    StrCpy $0 "$INSTDIR\resources\usbip\USBip-arm64.exe"
-  ${ElseIf} ${IsNativeAMD64}
-    StrCpy $0 "$INSTDIR\resources\usbip\USBip-x64.exe"
-  ${EndIf}
-  StrCmp $0 "" usbip_done
-  IfFileExists "$0" 0 usbip_done
-  ClearErrors
-  ReadRegStr $1 HKLM64 "${USBIP_UNINST_KEY}" "DisplayVersion"
-  StrCmp $1 "" 0 usbip_cmp
-    IfFileExists "$PROGRAMFILES64\USBip\usbip.exe" usbip_present usbip_install
-  usbip_cmp:
-  ; $2: 0 = same, 1 = installed is newer, 2 = bundled is newer.
-  ${VersionCompare} "$1" "${USBIP_VERSION}" $2
-  StrCmp $2 "2" usbip_install usbip_present
-  usbip_install:
-    DetailPrint "Pulsar: installing usbip-win2 ${USBIP_VERSION} (virtual DualSense driver)..."
-    ExecWait '"$0" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOICONS /COMPONENTS=main,client /TASKS=vcredist' $3
-    DetailPrint "Pulsar: usbip-win2 install finished (exit code $3)."
-    Goto usbip_done
-  usbip_present:
-    DetailPrint "Pulsar: usbip-win2 already installed ($1), skipped."
+  ; usbip-win2 — the host's virtual wired DualSense. Two signed driver packages
+  ; (resources/usbip), installed by `pulsar.exe --usbip-setup`: only when no usbip-win2 is
+  ; there. An official one, or another program's, is never touched; an update does nothing
+  ; unless Pulsar's own driver is older. This installer is already elevated. The command ends
+  ; by itself (time limits inside) and never restarts the PC. Installing makes Windows restart
+  ; the USB hubs once, so mouse and keyboard can pause for a second or two.
+  ; Older releases bundled usbip-win2's own 26 MB installer; an update leaves it behind.
+  Delete "$INSTDIR\resources\usbip\USBip-x64.exe"
+  Delete "$INSTDIR\resources\usbip\USBip-arm64.exe"
+  StrCpy $UsbipNote ""
+  IfFileExists "$INSTDIR\pulsar.exe" 0 usbip_done
+    DetailPrint "Pulsar: virtual DualSense driver (USB devices can pause for a moment)..."
+    ClearErrors
+    ExecWait '"$INSTDIR\pulsar.exe" --usbip-setup' $0
+    ${If} ${Errors}
+      StrCpy $0 "not started"
+    ${EndIf}
+    DetailPrint "Pulsar: virtual DualSense driver finished (code $0)."
+    ${If} $0 == ${USBIP_USB_BOOT}
+      StrCpy $UsbipNote "The virtual DualSense driver was not installed: Windows runs from a USB disk, or its disk type could not be read. Pulsar works without it."
+    ${ElseIf} $0 == ${USBIP_OLD_WINDOWS}
+      StrCpy $UsbipNote "The virtual DualSense driver was not installed: it needs Windows 10 version 1903 or newer. Pulsar works without it."
+    ${ElseIf} $0 != 0
+    ${AndIf} $0 != ${USBIP_RESTART}
+      StrCpy $UsbipNote "The virtual DualSense driver could not be installed (code $0). Pulsar works without it; you can try again in Settings, Controllers."
+    ${EndIf}
   usbip_done:
 
   ; Virtual Audio Driver — a sinkless render endpoint we redirect the default
@@ -206,12 +203,19 @@
   ; /SD IDOK: a scripted `/S` install (no /UPDATE) must not wait on this box either — it is
   ; invisible there (e.g. over SSH) and the installer would hang forever (2026-11-10).
   ${If} $UpdateMode <> 1
-    MessageBox MB_OK|MB_ICONINFORMATION "Pulsar is installed. Restart the computer once so the keyboard/gamepad and virtual audio drivers take effect." /SD IDOK
+    ${If} $UsbipNote == ""
+      MessageBox MB_OK|MB_ICONINFORMATION "Pulsar is installed. Restart the computer once so the keyboard/gamepad and virtual audio drivers take effect." /SD IDOK
+    ${Else}
+      MessageBox MB_OK|MB_ICONINFORMATION "Pulsar is installed. Restart the computer once so the keyboard/gamepad and virtual audio drivers take effect.$\r$\n$\r$\n$UsbipNote" /SD IDOK
+    ${EndIf}
   ${EndIf}
 !macroend
 
 ; Uninstall: remove our firewall rules (only this install's paths) while pulsar.exe still
-; exists. The drivers stay (shared system components, see windows-drivers.md).
+; exists. The drivers stay (shared system components, see windows-drivers.md), except the
+; usbip-win2 driver when Pulsar itself installed it and nothing else uses it: then the user is
+; asked, and "No" is the default. Never asked, never removed: in an update (`$UpdateMode`, the
+; old version's uninstaller runs first) and in a silent or passive uninstall.
 !macro NSIS_HOOK_PREUNINSTALL
   ; Remove the SYSTEM input agent service (its exe is deleted with $INSTDIR).
   Push $0
@@ -223,4 +227,26 @@
   Pop $0
   IfFileExists "$INSTDIR\pulsar.exe" 0 +2
     ExecWait '"$INSTDIR\pulsar.exe" --firewall-remove'
+  Push $0
+  ${If} $UpdateMode <> 1
+  ${AndIf} $PassiveMode <> 1
+    IfFileExists "$INSTDIR\pulsar.exe" 0 usbip_un_done
+    ExecWait '"$INSTDIR\pulsar.exe" --usbip-remove --check' $0
+    ${If} $0 == ${USBIP_WOULD_ACT}
+      MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Pulsar installed the virtual DualSense driver (usbip-win2) and no other program uses it. Remove it too?$\r$\n$\r$\nUSB devices such as the mouse and keyboard can stop for a few seconds." /SD IDNO IDNO usbip_un_done
+      DetailPrint "Pulsar: removing the virtual DualSense driver..."
+      ExecWait '"$INSTDIR\pulsar.exe" --usbip-remove' $0
+      DetailPrint "Pulsar: virtual DualSense driver removal finished (code $0)."
+      ${If} $0 == ${USBIP_RESTART}
+        MessageBox MB_OK|MB_ICONINFORMATION "The driver is removed after the next restart of the computer." /SD IDOK
+      ${ElseIf} $0 == ${USBIP_OTHER_PROGRAM}
+      ${OrIf} $0 == ${USBIP_IN_USE}
+        MessageBox MB_OK|MB_ICONINFORMATION "The virtual DualSense driver was kept: another program, or another user's Pulsar, uses it." /SD IDOK
+      ${ElseIf} $0 != 0
+        MessageBox MB_OK|MB_ICONEXCLAMATION "The virtual DualSense driver could not be removed (code $0). It does no harm; Pulsar itself is being uninstalled." /SD IDOK
+      ${EndIf}
+    ${EndIf}
+    usbip_un_done:
+  ${EndIf}
+  Pop $0
 !macroend

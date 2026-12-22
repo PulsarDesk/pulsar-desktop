@@ -97,7 +97,8 @@ Plug any controller into the computer you connect **from** (USB or Bluetooth). T
 
 - Pick the virtual pad per controller in the Controllers panel; *Automatic* uses DualShock 4 for PlayStation pads.
 - The PS / Xbox button brings Pulsar forward in game mode.
-- The Windows installer adds the drivers (ViGEmBus, usbip-win2); Linux uses the kernel's `uinput` and `vhci-hcd`.
+- The Windows installer adds the drivers (ViGEmBus, and the two signed drivers of
+  [usbip-win2](https://github.com/vadimgrn/usbip-win2), BSD-2-Clause); Linux uses the kernel's `uinput` and `vhci-hcd`.
 - Linux host: remote input needs write access to `/dev/uinput`. The .deb / .rpm install a udev rule
   (`70-pulsar-uinput.rules`); with the AppImage, click Pulsar's notice to install it.
 - macOS hosts have no virtual controllers yet.

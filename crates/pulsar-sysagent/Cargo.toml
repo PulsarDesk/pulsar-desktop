@@ -47,3 +47,7 @@ windows-sys = { version = "0.61", features = [
 	"Win32_UI_Input_Pointer",
 	"Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+# Links the MSVC runtime statically (a no-op for other targets), see build.rs.
+static_vcruntime = "3"

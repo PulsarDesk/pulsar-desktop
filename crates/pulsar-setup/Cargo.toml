@@ -11,9 +11,9 @@
 # The kernel drivers (Interception/ViGEmBus) are NOT installed here — they need
 # admin + reboot. The app itself elevates at runtime (request_admin); a client-only
 # user never pays the UAC prompt for them. Exception: usbip-win2 (the host's virtual
-# DualSense) — the interactive install runs its signed installer through its OWN UAC
-# prompt when it is missing or older (src/drivers.rs). Declining it never fails the
-# install, and the headless `/S` path never prompts.
+# DualSense) — the interactive install lets `pulsar.exe --usbip-setup` install its two
+# signed drivers behind the firewall rules' UAC prompt when there is none (src/drivers.rs).
+# Declining it never fails the install, and the headless `/S` path never prompts.
 [package]
 name = "pulsar-setup"
 version.workspace = true
@@ -54,3 +54,7 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[build-dependencies]
+# Links the MSVC runtime statically (a no-op for other targets), see build.rs.
+static_vcruntime = "3"

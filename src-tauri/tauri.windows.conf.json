@@ -13,7 +13,13 @@
 			"resources/virtual-audio-driver/virtualaudiodriver.cat",
 			"resources/nefcon/x64/nefconw.exe",
 			"resources/nefcon/arm64/nefconw.exe",
-			"resources/usbip/*"
+			"resources/usbip/usbip2_filter.cat",
+			"resources/usbip/usbip2_filter.inf",
+			"resources/usbip/usbip2_filter.sys",
+			"resources/usbip/usbip2_ude.cat",
+			"resources/usbip/usbip2_ude.inf",
+			"resources/usbip/usbip2_ude.sys",
+			"resources/usbip/LICENSE-usbip-win2.txt"
 		],
 		"windows": {
 			"nsis": {

@@ -24,8 +24,10 @@ pub enum Msg {
 	Entry(usize, String),
 	/// Post-extract bookkeeping stage (shortcuts / registry / uninstaller copy).
 	Finishing,
-	/// The usbip-win2 driver installer is running behind its own UAC prompt.
+	/// The virtual DualSense driver is being installed (behind the UAC prompt).
 	Driver,
+	/// It is not (fully) there; what to tell the user (`drivers::Note`).
+	DriverNote(crate::drivers::Note),
 	Done,
 	Err(String),
 }
@@ -71,8 +73,9 @@ pub fn default_install_dir() -> PathBuf {
 
 /// The full install: stop a running Pulsar, extract the payload, copy this exe in
 /// as the uninstaller, write shortcuts + the uninstall registry entry. With `drivers`
-/// (the interactive install only), also install usbip-win2 when it is missing or older
-/// (UAC prompt; never fatal, see drivers.rs) and the firewall rules (firewall.rs). Blocking — run on a worker thread.
+/// (the interactive install only), also set up the usbip-win2 driver when there is none
+/// (never fatal, see drivers.rs) and the firewall rules (firewall.rs), both behind one UAC
+/// prompt. Blocking — run on a worker thread.
 pub fn install(dir: &Path, desktop_shortcut: bool, drivers: bool, tx: &Sender<Msg>) {
 	let r = (|| -> Result<(), String> {
 		if !have_payload() {
@@ -119,16 +122,31 @@ pub fn install(dir: &Path, desktop_shortcut: bool, drivers: bool, tx: &Sender<Ms
 		}
 		write_shortcuts(dir, desktop_shortcut);
 		write_uninstall_registry(dir);
+		crate::drivers::delete_old_installer(dir);
 		if drivers {
-			if let Some(installer) = crate::drivers::bundled_usbip(dir).filter(|_| crate::drivers::usbip_needed()) {
-				let _ = tx.send(Msg::Driver);
-				// Not fatal: without usbip-win2 the host just does not offer the virtual DualSense.
-				let _ = crate::drivers::install_usbip(&installer);
-			}
-			// One UAC prompt for the firewall rules instead of one Windows prompt per program on
-			// first use. Interactive install only (a silent update keeps the rules: same paths).
+			// One UAC prompt for the driver and the firewall rules together (the rules save one
+			// Windows prompt per program on first use). Interactive install only: a silent
+			// update must not prompt, and it keeps the rules (same paths).
+			let mut flags = Vec::new();
 			if !crate::firewall::rules_present(dir) {
-				let _ = crate::firewall::run_elevated(dir, "--firewall-setup");
+				flags.push("--firewall-setup");
+			}
+			let driver = match crate::drivers::setup_needed(dir) {
+				Ok(needed) => needed,
+				Err(note) => {
+					let _ = tx.send(Msg::DriverNote(note));
+					false
+				}
+			};
+			if driver {
+				flags.push(crate::drivers::SETUP);
+				let _ = tx.send(Msg::Driver);
+			}
+			if !flags.is_empty() {
+				let code = crate::firewall::run_elevated(dir, &flags);
+				if let Some(note) = driver.then(|| crate::drivers::setup_outcome(dir, code)).flatten() {
+					let _ = tx.send(Msg::DriverNote(note));
+				}
 			}
 		}
 		Ok(())
@@ -165,16 +183,21 @@ pub fn silent_install() -> Result<(), String> {
 
 /// Remove the app: kill it, delete shortcuts + the registry entry, then delete the
 /// install dir via a detached `cmd` (this exe LIVES in that dir, so it can't remove
-/// itself while running — the shell does it after we exit).
-pub fn uninstall() {
-	let dir = registered_install_dir()
-		.or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
-		.unwrap_or_else(default_install_dir);
+/// itself while running — the shell does it after we exit). With `driver` (the user ticked
+/// it), also the usbip-win2 driver Pulsar installed. Blocking; what to tell about the driver.
+pub fn uninstall(driver: bool) -> Option<crate::drivers::Note> {
+	let dir = installed_dir();
 	kill_running();
 	// Our firewall rules go with the app (elevated; declined → they stay, harmless).
+	let mut flags = Vec::new();
 	if crate::firewall::rules_present(&dir) {
-		let _ = crate::firewall::run_elevated(&dir, "--firewall-remove");
+		flags.push("--firewall-remove");
 	}
+	if driver {
+		flags.push(crate::drivers::REMOVE);
+	}
+	let code = if flags.is_empty() { 0 } else { crate::firewall::run_elevated(&dir, &flags) };
+	let note = driver.then(|| crate::drivers::remove_note(code)).flatten();
 	remove_shortcuts();
 	remove_uninstall_registry();
 	#[cfg(windows)]
@@ -197,6 +220,14 @@ pub fn uninstall() {
 	{
 		let _ = std::fs::remove_dir_all(&dir);
 	}
+	note
+}
+
+/// The install an uninstall removes: the registered one, else the folder of this exe.
+pub fn installed_dir() -> PathBuf {
+	registered_install_dir()
+		.or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+		.unwrap_or_else(default_install_dir)
 }
 
 /// Launch an app exe (detached), from its own directory.

@@ -1,0 +1,47 @@
+{
+	"version": "0.9.8.1",
+	"x64": {
+		"installer": "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe",
+		"sha256": "38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a",
+		"block": 24694554,
+		"callTransform": true,
+		"sizes": {
+			"usbip2_filter.cat": 11425,
+			"usbip2_filter.inf": 2051,
+			"usbip2_filter.sys": 61928,
+			"usbip2_ude.cat": 11404,
+			"usbip2_ude.inf": 2964,
+			"usbip2_ude.sys": 157200
+		},
+		"files": {
+			"usbip2_filter.cat": "f259d60bdb5ad9d7a976418bfc9156b788dfcec9b67c8d05d036eb03fb18ffe1",
+			"usbip2_filter.inf": "b7fe01b04793d2f83cf3407601f2c835f1a10c2618e32a52c8fdef1da6b79bff",
+			"usbip2_filter.sys": "b93a5fc3c23d56f9b49634742374e32f269e53f764caa2d5fcb43e3259f7eced",
+			"usbip2_ude.cat": "84dd6cc5985857adf1514a9ee202210ff3ee1384c9be40fd49d6810e23e25f3a",
+			"usbip2_ude.inf": "1ae9e8dc497929de1a6be1291ae1dca6a19e7fd6c0351e8c266f65dd91f15073",
+			"usbip2_ude.sys": "abd4fc43dce40e027e4acc884cbfe92433e026206f6565c5ee5284a39441169a"
+		}
+	},
+	"arm64": {
+		"installer": "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-arm64.exe",
+		"sha256": "cab7ff97f79275eeb5c5b8bb2eb3111ff6b6c4eead07d9bec9be5bd1e3a35800",
+		"block": 17684771,
+		"callTransform": false,
+		"sizes": {
+			"usbip2_filter.cat": 11985,
+			"usbip2_filter.inf": 2052,
+			"usbip2_filter.sys": 63608,
+			"usbip2_ude.cat": 11965,
+			"usbip2_ude.inf": 2965,
+			"usbip2_ude.sys": 154248
+		},
+		"files": {
+			"usbip2_filter.cat": "7c7f8d6c10235a9ab907349894297b27ecb32717880390e4f9c2f205a8385117",
+			"usbip2_filter.inf": "437286c8742e652e414efcef310b866b984dc33d1e94464783f9f9b1dff20c62",
+			"usbip2_filter.sys": "29734c76f96a33dcfdfbaf633997deb8af98df5b8f5c11195e5ac955f0a97399",
+			"usbip2_ude.cat": "14c2aa313740e362256d4da721e18751f0ecf0dc19b5c5f3887f084145a6af78",
+			"usbip2_ude.inf": "04b6ac34874198fc73b6bb11c003fc89f87df9d504f78109eb2b500d05ef09c1",
+			"usbip2_ude.sys": "38c64546938ea99b6c3ec69f3e5169ad79afc47a59faceb51cfb35d038e249a2"
+		}
+	}
+}

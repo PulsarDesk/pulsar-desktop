@@ -5373,6 +5373,7 @@ dependencies = [
  "pulsar-prio",
  "serde_json",
  "socket2",
+ "static_vcruntime",
  "windows",
  "x11",
 ]
@@ -5385,6 +5386,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde_json",
+ "static_vcruntime",
  "windows-sys 0.61.2",
  "winresource",
  "zip 9.0.5",
@@ -5394,6 +5396,7 @@ dependencies = [
 name = "pulsar-sysagent"
 version = "0.1.0-dev.27"
 dependencies = [
+ "static_vcruntime",
  "windows-sys 0.61.2",
 ]
 
