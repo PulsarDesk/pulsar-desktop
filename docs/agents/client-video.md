@@ -12,6 +12,40 @@ VideoToolbox+Metal zero-copy (mpv only as a fallback — see "macOS renderer" be
 too (`src-tauri/src/native_audio.rs`, libopus + SDL3; see audio.md), so no media
 reaches the webview. Don't resurrect a webview video path.
 
+## Decoder order, and when a codec does not work (2026-12-22, not run on hardware)
+
+| Client | Order for one codec |
+| --- | --- |
+| Windows | Media Foundation (DXVA) on the default GPU; if it has no profile for the codec, the whole renderer runs on the GPU that has one (`win/adapter.rs`, `PULSAR_DECODE_OTHER_GPU=0` = off); a fresh synchronous GPU decoder; the same MFT on the CPU |
+| Linux, desktop on NVIDIA | `nv*dec`, `va*dec`, `vaapi*dec`, V4L2, software |
+| Linux, else | `va*dec` on the display GPU, `vaapi*dec`, `nv*dec`, VA on another GPU and V4L2, software |
+| Linux, RK3588 vendor kernel (libav build) | `rkmpp`, other hardware, software |
+| macOS | VideoToolbox (it picks hardware or software itself), one fresh session |
+
+The automatic codec pick is AV1, HEVC, H.264 among the codecs decoded in hardware, then among the
+others. A codec only a second GPU decodes counts only when the first decodes none in hardware.
+
+**The renderer replaces a decoder by itself, the app replaces the codec** (`src-tauri/src/play/decoder.rs`):
+
+- `vidsink-nodec <codec>` (all three renderers) = nothing here decodes the stream. The app restarts
+  it in another negotiated codec: hardware first, then H.264, HEVC, AV1. With none left the session
+  gets `!@session.noDecoder…`. The codec stays out of new sessions for 10 minutes, unless it is the
+  only one.
+- `vidsink-decsw <codec>` (all three) = it decodes on the CPU. The app moves on only when the probe
+  had promised hardware for it and another codec has hardware. Not printed with `PULSAR_YUV444`:
+  4:4:4 may be on the CPU on purpose.
+- The host's error names another codec (`host_gave_up`) = its encoder is gone. The app takes
+  H.264, or after a failed AV1 start the automatic pick among the rest. Once per codec and session;
+  other hosts are still asked for that codec. pulsar-mobile and pulsar-ps5 do not do this yet.
+- "Dead" on Windows and macOS (`health.rs`): 45 access units and 1 s from a keyframe on without a
+  picture. Linux has its own walk (below).
+- A connecting session survives a host error for 25 s (`HOST_RETRY_GRACE_MS`), because the host
+  tries again after 5 and 15 s; the connecting screen says so. The app's own `!@…` errors end it at
+  once.
+- **Store extension:** when a GPU decodes AV1 or HEVC and only the Microsoft Store extension is
+  missing, the probe says `store-extension-missing` and the app asks once per codec whether to open
+  the Store page.
+
 **Linux decode backends** (`crates/pulsar-render/Cargo.toml` features):
 
 - `gst` (default; every release bundle): GStreamer. `gst_probe.rs` picks a decoder per codec by
@@ -566,8 +600,8 @@ side (stall vs congestion, mobile start, adaptive off): pulsar-core `docs/adapti
     skipped picture order count, a stand-in (the last picture's slices with the missing
     `slice_pic_order_cnt_lsb` patched in; `take_stand_ins`, `AccessUnit.conceal` = decode, never
     show). Windows only (`rtp::HEVC_CONCEAL`). Safety net: `recovery::DecodeStall` — 6 AUs over
-    250 ms without a picture → `vidsink-needidr` (re-asked ≤ 1/s); the 45-AU zero-output decoder
-    rebuild asks for an IDR too (it waited for one forever on an IR stream).
+    250 ms without a picture → `vidsink-needidr` (re-asked ≤ 1/s); a rebuilt decoder (`health.rs`)
+    asks for an IDR too (it waited for one forever on an IR stream).
   - *RFI on a reordering path*: a hole was reported after a fixed 3 ms, so every packet the
     tether delivered 5–60 ms late became an invalidation + recovery frame, and release-at-tag
     then skipped past packets still in flight (reordering turned into loss): 11–13 fps, 0.5–1 s
@@ -705,6 +739,7 @@ pulsar-render`); never run on a Mac. The macOS analogue of `win/`:
 | `metalfx.rs` | MetalFX spatial scaler through `dlopen` + `msg_send!` (no link-time dependency) |
 | `view.rs` | pure: fit / stretch / original, rotation (quad UVs), upscale mode + `pick` (MetalFX / FSR / none), YUV constants (tests on every host) |
 | `window.rs` | the panel + `CVDisplayLink` refresh counter |
+| `../health.rs` | when a decoder without output is replaced or given up (shared with Windows) |
 | `ffi.rs` | hand-written CF / CM / CV / VT / CG-window-list bindings |
 
 - **Why a panel, not a child window:** macOS has no cross-process child windows (an `NSView`

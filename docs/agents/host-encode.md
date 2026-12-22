@@ -2,6 +2,34 @@
 
 Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
+## Encoder order (2026-12-22, nothing of it run on hardware)
+
+One rule on every OS: the GPU that shows the picture, then another GPU, then the CPU. Every step
+has to encode the codec the client decodes; the host never sends another codec by itself. The
+caps answer, the settings list and the stream start use the same order.
+
+| Host | Order |
+| --- | --- |
+| Windows, monitor on NVIDIA | NVENC SDK, Media Foundation on another GPU, Microsoft's software H.264 |
+| Windows, monitor on AMD / Intel / Qualcomm, no NVIDIA GPU | Media Foundation on that GPU, Media Foundation on another GPU, software H.264 |
+| Windows, monitor on AMD / Intel, NVIDIA GPU present | NVENC SDK (DXGI or WGC as measured, or that GPU's own encoder where it won the measurement), Media Foundation on the monitor's GPU, on another GPU, software H.264 |
+| Linux X11, or a Wayland desktop on an NVIDIA GPU | NVENC SDK, then as the next row |
+| Linux, else | Rockchip MPP, `va` (Intel low-power first), `vaapi`, NVIDIA (SDK, then gst), x264 |
+| macOS | VideoToolbox (hardware, else its software encoder) |
+
+- After these: an installed ffmpeg CLI, where there is one. On Linux X11 its hardware encoder goes
+  before x264.
+- A family the user or the client picked goes first, if it has the codec.
+- AV1: listed for the automatic pick only from NVENC on Windows (or an installed ffmpeg there).
+  AMD / Intel on Windows and every Linux encoder: only for a client that picks AV1 by name
+  (`av1-by-request`). Qualcomm: off.
+- "Desktop on an NVIDIA GPU" = an NVIDIA GPU has a lit screen and no other GPU has one
+  (`drm_node::nvidia_shows_the_desktop`).
+- When nothing is left for the codec, the host's error names the way out ("Choose H.264 as the
+  codec…", "AV1 could not start on this host…"). A desktop client acts on it by itself: see "When
+  a codec does not work" in client-video.md. The words are shared constants
+  (`host::CHOOSE_H264`, `host::AV1_FAILED`); keep them.
+
 ## Host capture/encode paths
 
 - **Windows, NVENC present** — `crates/pulsar-capture`: DXGI Desktop Duplication
@@ -66,7 +94,7 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   macOS. The streamed display is process-wide: two
   sessions streaming different displays map the pointer onto the one published last.
 - **Linux X11 (default build)** — **in-process GStreamer**: `ximagesrc` → the gst encoder
-  family this box validated (`process::pick_gst`: MPP → VA-API → NVIDIA → x264) → RTP; the
+  family this box validated (`process::pick_gst`, "Encoder order" above) → RTP; the
   runners are described under "Linux X11 through GStreamer" below. On an NVIDIA GPU the NVENC
   SDK encoder comes first, on `ximagesrc`'s raw frames ("Linux NVENC SDK" below). Live bitrate,
   keyframe on request, short-GOP recovery; H.264 / HEVC, and AV1 when the client picks it by
@@ -337,7 +365,23 @@ CLI cannot be asked for one) and no RFI. Now `make_on_stream` starts the native 
   from the tag on (ffmpeg framemd5, H.264 and HEVC; HEVC logs "Could not find ref with POC"
   for an unused RPS entry). No intra refresh (`GradualIntraRefresh` exists, not wired; FEAT_IR
   stays NVENC-only).
-- **Failover**: init failure / timeout → ffmpeg chain for that session (`native_mf_off`); a
+- **Another GPU** (`NativeEncoder::MediaFoundationOther`, `MfEncoder::new_other_gpu`, untested):
+  when the monitor's GPU does not encode the codec, the encoder runs on a D3D11 device of its own
+  on a GPU that does; each frame is copied over system memory. SDR 4:2:0. The label says
+  "(other GPU)", also for NVENC with the monitor on another GPU. The codecs of a GPU without a
+  monitor are advertised only when the GPUs with one encode nothing.
+- **Size limits** (`encode/limits.rs`, untested): NVENC tells its largest width, height and block
+  count, and a larger picture is scaled down in its own shape. Media Foundation has no such query:
+  a refused size is tried again inside 4096x2304, 3840x2160 and 1920x1080. The label says
+  "2304p (encoder limit)". NVENC's rate limit is only logged. A client on "auto" takes HEVC (8192)
+  before H.264 anyway; only an H.264 pick is scaled. Linux does not check the size: an H.264
+  picture past 4096 fails in NVENC and falls through the order.
+- **Dead encoder** (`limits::FailWatch`): an encoder that fails on every frame for 1 s is rebuilt
+  once; if it fails again within 30 s the host takes the next one (`CaptureStats::failed`). One
+  that hangs without an error falls under the 5/8 s watchdogs below.
+- **A start that failed everywhere** is tried again after 5, 10, 20, 40, then every 60 s; the
+  client is told once. A refused screen (UAC, lock screen) blames no encoder.
+- **Failover**: init failure / timeout → the next encoder of the order (`native_off`); a
   stall (the reporter's 5/8 s watchdogs, a thread that does not stop) → restart onto ffmpeg for
   that session. Never reported as an NVENC stall. The MF path refuses an NVIDIA capture GPU.
 - **Caps**: the MF family's codecs come from a native probe (`pulsar_capture::mf_vendor_codecs`:
@@ -352,7 +396,7 @@ CLI cannot be asked for one) and no RFI. Now `make_on_stream` starts the native 
   followed AV1 encoding there. `PULSAR_MF_AV1=0` turns it off everywhere. MFTs are chosen by
   adapter LUID (`MFTEnum2`), with the vendor match as fallback. The stats label names "Media Foundation" (also on an AMF/QSV host).
 - **Knobs**: `PULSAR_NATIVE_MF=0` (ffmpeg CLI as before), `PULSAR_FFMPEG_CAPTURE=1` (all native
-  paths off), `PULSAR_MF_AV1=1`, `PULSAR_MF_LTR=0`, `PULSAR_MF_QVS`, `PULSAR_MF_SYSMEM=1`,
+  paths off), `PULSAR_MF_AV1=1`, `PULSAR_MF_LTR=0` (off) / `=1` (also on AMD / Intel, H.264 only, untested; Qualcomm is on by default), `PULSAR_MF_QVS`, `PULSAR_MF_SYSMEM=1`,
   `PULSAR_MF_SURFACES`, `PULSAR_MF_RC`, `PULSAR_MF_FLUSH=0`, `PULSAR_MF_SOFTWARE=0`,
   `PULSAR_MF_SW_CPU_CONVERT=1`, `PULSAR_MF_TRACE=1`; log
   `C:\Users\Public\pulsar-capture-dbg.txt` ("mf: encoder …", "mf: encode latency p50 …" each
@@ -500,15 +544,15 @@ Host column = what `auto` resolves to, in fallback order (each step falls back t
 
 | OS | GPU | Host encode (auto order) | Client decode (`pulsar-render`) |
 | --- | --- | --- | --- |
-| Windows x64 | NVIDIA | native NVENC SDK (DXGI or WGC, `path.rs`; a hybrid panel may pick the iGPU's MF encoder) → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_nvenc` → libx264. H.264 / HEVC / AV1 (AV1 on RTX 40+); HDR10 (HEVC / AV1, monitor in HDR mode) and 4:4:4 (H.264 / HEVC) only on the native path. **Measured** (RTX 3080 Laptop) | Media Foundation, synchronous MFT on the default adapter. `hw` per codec = the MFT is D3D11-aware AND the adapter has the DXVA profile (`win/decode.rs::probe_json`). HEVC needs the HEVC Video Extensions, AV1 the AV1 Video Extension. **Measured**: the RTX 3080 Laptop + Vega box opens the Vega as default adapter → H.264/HEVC hw, AV1 software |
-| Windows x64 | AMD | native Media Foundation path (DXGI / WGC → VideoProcessor → AMD's MFT in-process, SDR 4:2:0; "Windows without NVENC" above) → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_amf` (CPU bounce to NV12, SDR 4:2:0: HDR10 and 4:4:4 are native-NVENC only) → libx264. The native MF path never ran on AMD; only the hybrid box's Vega iGPU ran AMF (failover from a hung NVENC); a discrete-AMD-only host never ran | same MF probe; hw where the GPU has the DXVA profile |
-| Windows x64 | Intel | native Media Foundation path (Intel's MFT, SDR 4:2:0) → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_qsv` (fully on GPU, SDR 4:2:0) → libx264. Never run on hardware | same MF probe |
+| Windows x64 | NVIDIA | native NVENC SDK (DXGI or WGC, `path.rs`; a hybrid panel may pick the iGPU's MF encoder) → another GPU's MFT → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_nvenc` → libx264. H.264 / HEVC / AV1 (AV1 on RTX 40+); HDR10 (HEVC / AV1, monitor in HDR mode) and 4:4:4 (H.264 / HEVC) only on the native path. **Measured** (RTX 3080 Laptop) | Media Foundation, synchronous MFT on the default adapter. `hw` per codec = the MFT is D3D11-aware AND the adapter has the DXVA profile (`win/decode.rs::probe_json`). HEVC needs the HEVC Video Extensions, AV1 the AV1 Video Extension. **Measured**: the RTX 3080 Laptop + Vega box opens the Vega as default adapter → H.264/HEVC hw, AV1 software |
+| Windows x64 | AMD | native Media Foundation path (DXGI / WGC → VideoProcessor → AMD's MFT in-process, SDR 4:2:0; "Windows without NVENC" above) → another GPU's encoder → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_amf` (CPU bounce to NV12, SDR 4:2:0: HDR10 and 4:4:4 are native-NVENC only) → libx264. The native MF path never ran on AMD; only the hybrid box's Vega iGPU ran AMF (failover from a hung NVENC); a discrete-AMD-only host never ran | same MF probe; hw where the GPU has the DXVA profile |
+| Windows x64 | Intel | native Media Foundation path (Intel's MFT, SDR 4:2:0) → another GPU's encoder → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_qsv` (fully on GPU, SDR 4:2:0) → libx264. Never run on hardware | same MF probe |
 | Windows ARM64 | Qualcomm Adreno | native Media Foundation path (Qualcomm MFT in-process, SDR 4:2:0, LTR loss recovery; measured headless, untested in a real session) → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `h264_mf` / `hevc_mf` (Qualcomm MFT; NV12 CPU bounce, SDR 4:2:0) → libx264. **Measured**: the Snapdragon laptop has been a daily host + client since 2026-11-07 (on the ffmpeg CLI) | MF: **measured** H.264/HEVC hw (DXVA); AV1 not available (no AV1 MFT installed) |
 | macOS | Apple silicon / Intel | native ScreenCaptureKit (a display or one window) → VideoToolbox (H.264/HEVC) → an installed ffmpeg: `avfoundation` + `*_videotoolbox` → libx264; AV1 = software SVT-AV1 via ffmpeg only. Never run on hardware | VideoToolbox; `--probe` asks `VTIsHardwareDecodeSupported` (`mac/decode.rs`): H.264/HEVC always ok (hw or not), AV1 only in hardware (M3+). Never run on hardware |
-| Linux X11 | NVIDIA | NVENC SDK on `ximagesrc` frames (RFI) → gst in-process + `nvh26xenc` → an ffmpeg CLI on PATH → x264enc. AV1 by request. Never run on hardware | tiered probe (`gst_probe.rs`): VA-API (nvidia-vaapi-driver) / NVDEC (`nv*dec`, system memory) / V4L2 → software |
+| Linux X11 | NVIDIA | NVENC SDK on `ximagesrc` frames (RFI) → gst in-process + `nvh26xenc` → an ffmpeg CLI on PATH → x264enc. AV1 by request. Never run on hardware | tiered probe (`gst_probe.rs`): NVDEC (`nv*dec`, zero-copy through CUDA-GL; never run) → VA-API / V4L2 → software |
 | Linux X11 | Intel / AMD | gst in-process (`ximagesrc`) + `vah26xlpenc` / `vah26xenc` / `vaapih26xenc` → an ffmpeg CLI on PATH → x264enc. AV1 by request. Never run on hardware | VA-API (dmabuf zero-copy on the display GPU) / V4L2 → software |
 | Linux X11 | Rockchip RK3588 | gst `mpph26xenc` in-process (`x11_gst.rs`: live bitrate / IDR), else a `gst-launch` child (KMS zero-copy when probed), → x264enc. **Measured** (Orange Pi 5B, the `gst-launch` child; the in-process runner is untested) | the rkmpp renderer variant / opi5 build (`decode.rs`): tier 0 zero-copy `rkmpp` (DRM PRIME) → hwaccel → software. **Measured** (Orange Pi 5B client) |
-| Linux Wayland | any | portal → PipeWire → the gst family `pick_gst` validated (MPP → VA-API → NVIDIA → x264; NVIDIA through the NVENC SDK frame path). AV1 by request. Not run on hardware since the hardware families were added | same tiered probe as X11 |
+| Linux Wayland | any | portal → PipeWire → the family `pick_gst` takes ("Encoder order" above; NVIDIA through the NVENC SDK frame path). AV1 by request. Not run on hardware since the hardware families were added | same tiered probe as X11 |
 
 Codec negotiation (`play.rs::resolve_codec`): `allowed` = host-encodable ∩ client `ok`; `auto`
 picks av1 > h265 > h264 among the allowed codecs the client probe reports `hw` first, then among
@@ -699,8 +743,8 @@ GPU runs the **same NVENC SDK session as Windows**:
   (`src-tauri/src/host/nvenc_frames.rs`, the SDK encoder). Built on the first frame at the
   cast's size, rebuilt on a size change. If it cannot be built or no frame arrives in 4 s,
   the gst-encoder pipeline runs on the SAME portal session (no second share dialog). Chosen
-  when the pick is the NVIDIA family, which `process::linux_encoders` lists before x264 as soon
-  as the SDK works (an AppImage whose bundled `nvh264enc` cannot open a 5xx driver then still
+  when the pick is the NVIDIA family, which `host::linux_encoders` lists as soon as the SDK works:
+  first when an NVIDIA GPU shows the desktop, else before x264 (an AppImage whose bundled `nvh264enc` cannot open a 5xx driver then still
   gets NVENC, HEVC included). `WaylandCapture::request_rfi` forwards
   the loss; bitrate / keyframe / short GOP reach the SDK encoder through the same calls.
 - `host.rs` advertises `FEAT_RFI` on Linux once a background probe (`linux_nvenc_sdk`,
@@ -722,7 +766,7 @@ GPU runs the **same NVENC SDK session as Windows**:
   intra refresh, so an RFI-only encoder needs the cadence). X11: `libav::recovery_cadence`;
   Wayland: `nvenc_frames::short_gop`, fed by the raw-frame factory (`BuiltHeals`). The Windows
   native path always absorbed it (`live_change`).
-- A stream whose encoder has no RFI (libavcodec fallback, a Wayland window cast, a non-NVENC
+- A stream whose encoder has no RFI (libavcodec fallback, a non-NVENC
   pick) ignores `MediaRfi` while the host still advertises `rfi`: no keyframe answer, since a
   hole the client's NACK repair fills must cost nothing; the client renderer asks for the
   keyframe early until the stream has shown a recovery frame (client-video.md).
@@ -920,6 +964,7 @@ Moonlight-model startup probe, re-run every launch, no persistence:
   x264enc, any OS = what an installed ffmpeg lists. Caps `backend` = `native` / `ffmpeg` / `gst`
   (`gst` also for software on Linux without ffmpeg).
 - **RFI and intra refresh** are taken out of a caps answer unless the encoder that would start has
-  them (`host.rs` `limit_loss_features`): native NVENC both, Qualcomm MF only RFI, Linux both only
-  on Wayland with the NVENC SDK, everything else neither.
+  them (`host.rs` `limit_loss_features`): native NVENC both, Media Foundation only RFI and only where
+  `pulsar_capture::mf_ltr_allowed` says so (Qualcomm; AMD / Intel with `PULSAR_MF_LTR=1`), Linux both
+  only with the NVENC SDK, everything else neither.
 - `PULSAR_FFMPEG_CAPTURE` / `PULSAR_NATIVE_MF=0` take the native families out of the probe.
