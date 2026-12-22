@@ -3148,7 +3148,7 @@ pub(super) fn make_on_stream(
 				super::linux_av1::report(&stats_out, &app_h, &peer, sid, crate::i18n::wire("host.av1Failed").to_string());
 				return;
 			}
-			if let Some(msg) = other_codec_error(&req, (!validated.is_empty()).then_some(gcodec)) {
+			if let Some(msg) = other_codec_error(&req.codec, &req.decode_codecs, (!validated.is_empty()).then_some(gcodec)) {
 				cap_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 				if let Some(old) = cap_slot.lock().unwrap().take() {
 					tokio::spawn(old.stop());
@@ -3950,7 +3950,7 @@ pub(super) fn make_on_stream(
 			// No encoder here has the negotiated codec any more, and an installed ffmpeg has none in
 			// hardware either: the client moves on by this error.
 			if let Some((_, got)) = picked.filter(|_| !libav_engine) {
-				if let Some(msg) = other_codec_error(&req, Some(got)).filter(|_| !want.is_some_and(&ff_hw)) {
+				if let Some(msg) = other_codec_error(&req.codec, &req.decode_codecs, Some(got)).filter(|_| !want.is_some_and(&ff_hw)) {
 					super::linux_av1::report(&stats_out, &app_h, &peer, sid, msg);
 					return;
 				}
@@ -5481,12 +5481,26 @@ fn no_encoder_message(tried: &[&str], codec: pipeline::VCodec, h264_works: bool)
 /// codec than the negotiated one: the client's decoder cannot follow, the picture would stay
 /// black. `None` = nothing is wrong.
 #[cfg(target_os = "linux")]
-fn other_codec_error(req: &pulsar_core::service::StreamReq, got: Option<pipeline::VCodec>) -> Option<String> {
-	let want = pipeline::VCodec::from_wire(&req.codec).filter(|w| Some(*w) != got)?;
+fn other_codec_error(want: &str, client_decodes: &[String], got: Option<pipeline::VCodec>) -> Option<String> {
+	let want = pipeline::VCodec::from_wire(want).filter(|w| Some(*w) != got)?;
 	let h264_works = got == Some(pipeline::VCodec::H264)
-		&& (req.decode_codecs.is_empty()
-			|| req.decode_codecs.iter().any(|c| codec_from_str(c) == pipeline::VCodec::H264));
+		&& (client_decodes.is_empty() || client_decodes.iter().any(|c| codec_from_str(c) == pipeline::VCodec::H264));
 	Some(no_encoder_message(&[], want, h264_works))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod other_codec_tests {
+	use super::other_codec_error;
+	use pulsar_core::pipeline::VCodec;
+
+	#[test]
+	fn a_codec_no_encoder_has_is_an_error_that_names_h264() {
+		let says_h264 = |m: Option<String>| m.map(|m| m.contains(crate::host::CHOOSE_H264));
+		assert_eq!(other_codec_error("h265", &[], Some(VCodec::H265)), None);
+		assert_eq!(says_h264(other_codec_error("h265", &[], Some(VCodec::H264))), Some(true));
+		assert_eq!(says_h264(other_codec_error("h265", &[], None)), Some(false));
+		assert_eq!(says_h264(other_codec_error("h265", &["h265".into()], Some(VCodec::H264))), Some(false));
+	}
 }
 
 /// The encoder family a native capture encoder is shown as.
