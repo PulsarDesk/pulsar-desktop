@@ -233,6 +233,10 @@ pub(crate) struct ConnInfo {
 	/// dropped before injection while the stream keeps running (AnyDesk-style). Files, the
 	/// clipboard, game launch and the role swap are refused too (see [`has_control`]).
 	pub(crate) view_only: bool,
+	/// The host user took it by hand ("Block control"), or this session follows one where they
+	/// did. Not for a session that merely started without control: only this is kept when the
+	/// device pairs (`pairing::add_in`).
+	pub(crate) blocked: bool,
 	/// The client's static X25519 public key, so a further session of the same device can
 	/// inherit `view_only` (see `auth::preauth`).
 	pub(crate) peer_key: Option<[u8; 32]>,
@@ -254,19 +258,26 @@ pub(crate) fn peer_key(active: &Mutex<HashMap<u64, ConnInfo>>, sid: u64) -> Opti
 
 /// Take control from every live session of the device with this key; returns their ids.
 pub(crate) fn take_control(active: &Mutex<HashMap<u64, ConnInfo>>, key: &[u8; 32]) -> Vec<u64> {
-	set_control(active, key, false)
-}
-
-/// Give control to every live session of the device with this key, or take it.
-pub(crate) fn set_control(active: &Mutex<HashMap<u64, ConnInfo>>, key: &[u8; 32], on: bool) -> Vec<u64> {
 	let mut g = active.lock().unwrap();
 	g.iter_mut()
 		.filter(|(_, ci)| ci.peer_key.as_ref() == Some(key))
 		.map(|(sid, ci)| {
-			ci.view_only = !on;
+			ci.view_only = true;
 			*sid
 		})
 		.collect()
+}
+
+/// The host user gives control to every live session of the device with this key, or blocks it.
+pub(crate) fn set_control(active: &Mutex<HashMap<u64, ConnInfo>>, key: &[u8; 32], on: bool) {
+	for ci in active.lock().unwrap().values_mut().filter(|ci| ci.peer_key.as_ref() == Some(key)) {
+		(ci.view_only, ci.blocked) = (!on, !on);
+	}
+}
+
+/// Does the device with this key have a live session the host user blocked?
+pub(crate) fn blocked_by_hand(active: &Mutex<HashMap<u64, ConnInfo>>, key: &[u8; 32]) -> bool {
+	active.lock().unwrap().values().any(|ci| ci.blocked && ci.peer_key.as_ref() == Some(key))
 }
 
 /// Does the device with this key have a live session without control?
@@ -537,6 +548,7 @@ mod tests {
 			since_ms: 0,
 			mode: ConnMode::Remote,
 			view_only,
+			blocked: false,
 			peer_key: Some([key; 32]),
 			cursor_label: true,
 		};
@@ -558,7 +570,11 @@ mod tests {
 		// Every pane of the device, and nobody else.
 		active.lock().unwrap().insert(5, conn(true, 1));
 		take_control(&active, &[4; 32]);
-		assert_eq!(set_control(&active, &[1; 32], true).len(), 2);
+		assert!(!blocked_by_hand(&active, &[4; 32]));
+		set_control(&active, &[1; 32], false);
+		assert!(blocked_by_hand(&active, &[1; 32]) && !blocked_by_hand(&active, &[4; 32]));
+		set_control(&active, &[1; 32], true);
+		assert!(!blocked_by_hand(&active, &[1; 32]));
 		assert!(has_control(&active, 1) && has_control(&active, 5) && !has_control(&active, 4));
 	}
 }

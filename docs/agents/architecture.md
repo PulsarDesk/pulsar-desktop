@@ -191,7 +191,8 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   (`control::Start`). "Block control" on a PAIRED
   device is stored with its key (`pairing::set_block`, `PairedDevice::blocked`): all its sessions,
   however let in, until the host user allows it (Connections window, Settings → Paired devices)
-  or removes the pairing. A client that unpairs itself stays blocked (`left_blocked`). The other
+  or removes the pairing. A client that unpairs itself stays blocked (`left_blocked`). A device
+  blocked by hand (`ConnInfo::blocked`) before it pairs takes the block along (`pairing::add_in`). The other
   ways to start without control store nothing. The client's own "Only
   watch" is separate: it only holds back that client's input.
 - **File manager**: jailed to HOME; Pulsar's own folders are never served (`fs_browse::is_own`).

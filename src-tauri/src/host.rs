@@ -1149,8 +1149,8 @@ pub(crate) async fn bring_online(
 					}
 				}
 				// Without control from the start? See `control::Start`.
-				let starts_view_only = || {
-					control::Start {
+				let start = || {
+					let s = control::Start {
 						blocked: crate::pairing::is_blocked(&app_h, peer_pubkey.as_ref()),
 						allowed_to_watch: approved_view_only,
 						reverse_back,
@@ -1158,8 +1158,10 @@ pub(crate) async fn bring_online(
 						via: auth_via,
 						preauth_watches: peer_pubkey.is_some_and(|k| crate::auth::preauth::view_only(&k)),
 						live_watches: peer_pubkey.is_some_and(|k| crate::state::watches_only(&active, &k)),
-					}
-					.view_only()
+						preauth_blocked: peer_pubkey.is_some_and(|k| crate::auth::preauth::blocked(&k)),
+						live_blocked: peer_pubkey.is_some_and(|k| crate::state::blocked_by_hand(&active, &k)),
+					};
+					(s.view_only(), s.by_hand())
 				};
 				if approved {
 					crate::auth::throttle::clear(&src);
@@ -1173,7 +1175,8 @@ pub(crate) async fn bring_online(
 					// matching `preauth::remove` runs on this session's teardown (both paths).
 					if require_auth {
 						if let Some(pk) = peer_pubkey {
-							crate::auth::preauth::add(pk, sid, starts_view_only());
+							let (view_only, blocked) = start();
+							crate::auth::preauth::add(pk, sid, view_only, blocked);
 						}
 					}
 				}
@@ -1258,7 +1261,7 @@ pub(crate) async fn bring_online(
 				// remains listed + kickable the moment the window is open for a real session.
 				let stop_tx_opt: Option<oneshot::Sender<()>> = {
 					// Read again: the host user may have changed it since the approval.
-					let view_only = starts_view_only();
+					let (view_only, blocked) = start();
 					active.lock().unwrap().insert(
 						sid,
 						crate::state::ConnInfo {
@@ -1267,6 +1270,7 @@ pub(crate) async fn bring_online(
 							// Unknown until StartStream; make_on_stream will overwrite.
 							mode: crate::state::ConnMode::Remote,
 							view_only,
+							blocked,
 							peer_key: peer_pubkey,
 							cursor_label: true,
 						},

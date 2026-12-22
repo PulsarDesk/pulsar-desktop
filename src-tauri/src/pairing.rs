@@ -14,7 +14,8 @@
 //! the authenticator code (the safer default — pairing replaces the first factor, not both).
 //!
 //! "Block control" on a paired device is stored with it ([`set_block`]): every session of that
-//! key starts without control, however it got in, until the host user allows it again.
+//! key starts without control, however it got in, until the host user allows it again. A device
+//! that pairs after it was blocked by hand takes the block along ([`add_in`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -369,36 +370,52 @@ pub(crate) fn touch(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>) {
 }
 
 fn add(app: &AppHandle, key: &[u8; 32], name: &str, id: &str) {
-	let path = store_path(app);
-	{
-		let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-		let mut s = TrustStore::load(&path);
-		s.add(key, name, id, now_ms());
-		s.save(&path);
-	}
+	add_in(&store_path(app), &app.state::<crate::state::AppState>().active, key, name, id, |_| true);
 	note_added(app, id);
+}
+
+/// Trust `key` in the store at `path` when `may` (told whether it is trusted already) says so.
+/// When the host user blocked the device by hand before, the block is stored with it and covers
+/// all its sessions from now on. All under the lock [`set_block`] takes: a click on "Block control"
+/// at this moment is either seen here or finds the device paired.
+fn add_in(
+	path: &Path,
+	active: &Mutex<HashMap<u64, crate::state::ConnInfo>>,
+	key: &[u8; 32],
+	name: &str,
+	id: &str,
+	may: impl FnOnce(bool) -> bool,
+) -> bool {
+	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let mut s = TrustStore::load(path);
+	if !may(s.is_trusted(key)) {
+		return false;
+	}
+	s.add(key, name, id, now_ms());
+	if crate::state::blocked_by_hand(active, key) || crate::auth::preauth::blocked(key) {
+		s.set_blocked(key, true);
+		crate::state::set_control(active, key, false);
+	}
+	s.save(path);
+	true
 }
 
 /// Trust `key` when its session may pair without asking. Decided and stored under one lock, so a
 /// revoke happens before it (and is seen) or after it (and removes the key again).
 fn add_unasked(app: &AppHandle, key: &[u8; 32], name: &str, id: &str, via: AuthVia, control: impl Fn() -> bool) -> bool {
-	let path = store_path(app);
-	{
-		let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-		let mut s = TrustStore::load(&path);
-		if pair_decision(via, control(), s.is_trusted(key)) != PairDecision::Accept {
-			return false;
-		}
-		s.add(key, name, id, now_ms());
-		s.save(&path);
+	let added = add_in(&store_path(app), &app.state::<crate::state::AppState>().active, key, name, id, |paired| {
+		pair_decision(via, control(), paired) == PairDecision::Accept
+	});
+	if added {
+		note_added(app, id);
 	}
-	note_added(app, id);
-	true
+	added
 }
 
 fn note_added(app: &AppHandle, id: &str) {
 	tracing::info!(%id, "pairing: client key trusted");
 	let _ = app.emit("paired-devices-changed", ());
+	let _ = app.emit("connections-changed", ());
 	crate::seat::trust_changed();
 }
 
@@ -487,13 +504,14 @@ pub(crate) fn session_listed(app: &AppHandle, key: Option<&[u8; 32]>) {
 
 /// The host user blocks (`on`) or allows the control of a paired device: kept across reconnects
 /// and restarts, and applied to all its live sessions. `Ok(false)` = nothing to keep (not a
-/// paired device, or it was not blocked): the caller changes the one session only.
-pub(crate) fn set_block(app: &AppHandle, key: &[u8; 32], on: bool) -> Result<bool, String> {
+/// paired device, or it was not blocked): `one` changed the one session only, under the store's lock.
+pub(crate) fn set_block(app: &AppHandle, key: &[u8; 32], on: bool, one: impl FnOnce()) -> Result<bool, String> {
 	let path = store_path(app);
 	let stored = {
 		let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 		let mut s = TrustStore::load(&path);
 		if !s.is_listed(key) || !(on || s.is_blocked(key)) {
+			one();
 			return Ok(false);
 		}
 		if s.set_blocked(key, on) {
@@ -582,7 +600,7 @@ pub(crate) fn revoke_paired_device(app: AppHandle, key: String) -> bool {
 #[tauri::command]
 pub(crate) fn allow_paired_device(app: AppHandle, key: String) -> Result<bool, String> {
 	match parse_key(&key) {
-		Some(k) => set_block(&app, &k, false),
+		Some(k) => set_block(&app, &k, false, || {}),
 		None => Ok(false),
 	}
 }
@@ -783,6 +801,51 @@ mod tests {
 		assert!(!s.is_listed(&A), "removing the pairing removes the block");
 		s.add(&A, "Laptop", "1", 7);
 		assert!(!s.is_blocked(&A));
+	}
+
+	/// Blocked by hand and paired afterwards: the block is stored. Merely started without
+	/// control: it is not.
+	#[test]
+	fn a_block_set_before_pairing_is_stored_with_it() {
+		use crate::auth::preauth;
+		let p = tmp("block-first");
+		let key = |n: u8| [n; 32];
+		let conn = |k, view_only, blocked| crate::state::ConnInfo {
+			peer: "1".into(),
+			since_ms: 0,
+			mode: crate::state::ConnMode::Remote,
+			view_only,
+			blocked,
+			peer_key: Some(k),
+			cursor_label: true,
+		};
+		let active = Mutex::new(HashMap::from([
+			(1, conn(key(0xD1), true, true)),
+			// A second pane of the blocked device that still has control.
+			(2, conn(key(0xD1), false, false)),
+			(3, conn(key(0xD2), true, false)),
+		]));
+		let stored = |k: u8| {
+			let s = TrustStore::load(&p);
+			(s.is_trusted(&key(k)), s.is_blocked(&key(k)))
+		};
+		assert!(!add_in(&p, &active, &key(0xD1), "a", "1", |_| false));
+		assert_eq!(stored(0xD1), (false, false), "refused: nothing is stored");
+		assert!(add_in(&p, &active, &key(0xD1), "a", "1", |_| true));
+		assert_eq!(stored(0xD1), (true, true));
+		assert!(!crate::state::has_control(&active, 2), "the block covers the whole device");
+		assert!(add_in(&p, &active, &key(0xD2), "b", "2", |_| true));
+		assert_eq!(stored(0xD2), (true, false), "started without control: no block");
+		// The blocked session is gone, the device came back on its pre-authorization.
+		preauth::add(key(0xD3), 9, false, false);
+		preauth::set_view_only(&key(0xD3), true);
+		assert!(add_in(&p, &active, &key(0xD3), "c", "3", |_| true));
+		assert_eq!(stored(0xD3), (true, true));
+		// Allowed again before it paired.
+		preauth::add(key(0xD4), 10, true, true);
+		preauth::set_view_only(&key(0xD4), false);
+		assert!(add_in(&p, &active, &key(0xD4), "d", "4", |_| true));
+		assert_eq!(stored(0xD4), (true, false));
 	}
 
 	#[test]

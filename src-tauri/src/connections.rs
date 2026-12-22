@@ -222,7 +222,8 @@ pub(crate) async fn list_connections(state: State<'_, AppState>) -> Result<Vec<C
 /// loop's input handler drops its events while set, and files, clipboard and launch are
 /// refused (`state::has_control`); the stream keeps running. Keyed by
 /// the row's `sid` so one pane of a same-host co-op pair can be view-only-d alone. A PAIRED
-/// device is blocked as a whole, and stays so until allowed again (`pairing::set_block`).
+/// device is blocked as a whole, and stays so until allowed again (`pairing::set_block`);
+/// one that pairs while blocked takes the block along.
 #[tauri::command]
 pub(crate) async fn set_view_only(
 	app: AppHandle,
@@ -230,19 +231,22 @@ pub(crate) async fn set_view_only(
 	sid: u64,
 	on: bool,
 ) -> Result<(), String> {
-	if let Some(k) = crate::state::peer_key(&state.active, sid) {
-		if crate::pairing::set_block(&app, &k, on)? {
-			return Ok(());
+	let one = || {
+		if let Some(ci) = state.active.lock().unwrap().get_mut(&sid) {
+			(ci.view_only, ci.blocked) = (on, on);
+			// A follow-up session of this device starts the same way.
+			if let Some(k) = &ci.peer_key {
+				crate::auth::preauth::set_view_only(k, on);
+			}
+		}
+	};
+	match crate::state::peer_key(&state.active, sid) {
+		Some(k) => crate::pairing::set_block(&app, &k, on, one).map(|_| ()),
+		None => {
+			one();
+			Ok(())
 		}
 	}
-	if let Some(ci) = state.active.lock().unwrap().get_mut(&sid) {
-		ci.view_only = on;
-		// A follow-up session of this device starts the same way.
-		if let Some(k) = &ci.peer_key {
-			crate::auth::preauth::set_view_only(k, on);
-		}
-	}
-	Ok(())
 }
 
 /// Sidebar "Connections" button → reveal/focus the (possibly hidden) window.

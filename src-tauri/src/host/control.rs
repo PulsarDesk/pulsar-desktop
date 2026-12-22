@@ -30,15 +30,27 @@ pub(super) struct Start {
 	pub preauth_watches: bool,
 	/// The device has a live session without control.
 	pub live_watches: bool,
+	/// The host user blocked, by hand, the pre-authorization / a live session of the device.
+	pub preauth_blocked: bool,
+	pub live_blocked: bool,
 }
 
 impl Start {
 	pub(super) fn view_only(&self) -> bool {
+		self.blocked
+			|| self.allowed_to_watch
+			|| (!self.reverse_back && (self.setting || self.inherits(self.live_watches, self.preauth_watches)))
+	}
+
+	/// Does it follow a block the host user set by hand (`ConnInfo::blocked`)?
+	pub(super) fn by_hand(&self) -> bool {
+		self.blocked || (!self.reverse_back && self.inherits(self.live_blocked, self.preauth_blocked))
+	}
+
+	fn inherits(&self, live: bool, preauth: bool) -> bool {
 		// A device that may only watch must not get control by opening one more session. The
 		// host user's Allow on the popup is newer than that, so it counts.
-		let inherited = (self.live_watches && self.via != AuthVia::Operator)
-			|| (self.preauth_watches && self.via == AuthVia::PreAuth);
-		self.blocked || self.allowed_to_watch || (!self.reverse_back && (self.setting || inherited))
+		(live && self.via != AuthVia::Operator) || (preauth && self.via == AuthVia::PreAuth)
 	}
 }
 
@@ -182,6 +194,8 @@ mod tests {
 			via,
 			preauth_watches: false,
 			live_watches: false,
+			preauth_blocked: false,
+			live_blocked: false,
 		};
 		for via in [Unattended, PreAuth, Paired, Password, Operator] {
 			assert!(!start(via).view_only(), "{via:?}: control by default");
@@ -193,6 +207,12 @@ mod tests {
 			assert_eq!(Start { live_watches: true, ..start(via) }.view_only(), via != Operator);
 			// Its last session only watched: a new login counts, the pre-authorization does not.
 			assert_eq!(Start { preauth_watches: true, ..start(via) }.view_only(), via == PreAuth);
+			// Only a block set by hand is passed on as one.
+			let watches = Start { setting: true, allowed_to_watch: true, live_watches: true, preauth_watches: true, ..start(via) };
+			assert!(!watches.by_hand());
+			assert!(Start { blocked: true, ..start(via) }.by_hand());
+			assert_eq!(Start { live_blocked: true, ..start(via) }.by_hand(), via != Operator);
+			assert_eq!(Start { preauth_blocked: true, ..start(via) }.by_hand(), via == PreAuth);
 		}
 	}
 

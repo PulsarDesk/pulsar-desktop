@@ -2931,6 +2931,7 @@ pub(super) fn make_on_stream(
 					since_ms,
 					mode,
 					view_only: true,
+					blocked: false,
 					peer_key: None,
 					cursor_label: true,
 				});
