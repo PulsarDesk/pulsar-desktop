@@ -263,6 +263,14 @@ fn a_frame_without_parameter_sets_is_not_searched() {
 	assert_eq!(complete_sdr_colour(Codec::H264, slice.clone()), slice);
 }
 
+/// `PULSAR_TEST_KEEP=<folder>`: the encoder tests put a keyframe there as the encoder made it, before
+/// the colour is completed. The `mf-*` files of pulsar-render's testdata are made this way.
+pub(crate) fn keep_keyframe(encoder: &str, codec: Codec, au: &[u8]) {
+	let Ok(dir) = std::env::var("PULSAR_TEST_KEEP") else { return };
+	let ext = if codec == Codec::H264 { "h264" } else { "h265" };
+	std::fs::write(std::path::Path::new(&dir).join(format!("{encoder}.{ext}")), au).unwrap();
+}
+
 /// Real encoders' SPSs: read to the end, completed once, nothing else moved.
 #[test]
 fn real_streams_are_completed() {

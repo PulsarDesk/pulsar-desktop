@@ -381,6 +381,8 @@ impl Mft {
 			}
 			if key {
 				au = with_parameter_sets(&self.transform, Codec::H264, au, &mut self.seq_header);
+				#[cfg(test)]
+				crate::vui::tests::keep_keyframe("mf-software", Codec::H264, &au);
 				au = crate::vui::complete_sdr_colour(Codec::H264, au);
 			}
 			super::submit::dump_bitstream(&au);

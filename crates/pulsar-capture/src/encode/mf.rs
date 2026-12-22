@@ -215,7 +215,11 @@ impl OutputSide {
 			au = match self.hdr.as_ref() {
 				Some(m) => crate::hdr::with_hdr_metadata(self.codec, &au, m),
 				// AMD's encoder takes the colour attributes but leaves the matrix out.
-				None => crate::vui::complete_sdr_colour(self.codec, au),
+				None => {
+					#[cfg(test)]
+					crate::vui::tests::keep_keyframe("mf", self.codec, &au);
+					crate::vui::complete_sdr_colour(self.codec, au)
+				}
 			};
 		}
 		if meta.recovery.is_some() && !key {

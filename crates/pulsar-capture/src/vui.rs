@@ -467,4 +467,4 @@ fn escape(rbsp: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
