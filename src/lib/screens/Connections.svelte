@@ -5,6 +5,7 @@
 	// Opens forward for a Remote connection, hidden for a Game one (decided host-side).
 	import { onMount } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
+	import TransferList from '#lib/TransferList.svelte';
 	import { api, onCallState, onConnectionsChanged, onHostChat, onOpenChat, onPeerAvatar, onPeerName, onPeerId, onSessionEvent } from '#lib/api.js';
 	import type { CallPhase } from '#lib/types.js';
 	import { fmtPeerId } from '#lib/peers.svelte.js';
@@ -390,6 +391,10 @@
 							<span class="klabel">{t('host.disconnect')}</span>
 						</button>
 					</div>
+					<!-- They belong to the device: once, under its first session. -->
+					{#if rows.find((x) => x.peer === r.peer)?.sid === r.sid}
+						<TransferList side="host" session={r.sid} />
+					{/if}
 				</div>
 			{/each}
 		</div>

@@ -33,7 +33,8 @@ const LIFETIME: Duration = Duration::from_secs(7);
 /// mouse / keyboard cannot reach this host — `name` holds the cause, a click fixes what can be
 /// fixed: input_notice::fix), `input-on` (that fix worked), `guess-2fa` (`name` = how many wrong
 /// codes; stays until closed); the file manager has no remote delete/rename yet, so
-/// `file-del` / `file-mod` are reserved.
+/// `file-del` / `file-mod` are reserved. `file-out`: a copy to the other side is through;
+/// `file-stop`: one stopped (`note` = why).
 #[derive(Clone, Serialize)]
 pub(crate) struct Toast {
 	id: u64,
@@ -56,18 +57,54 @@ pub(crate) struct Toast {
 	call: Option<crate::call::CallKey>,
 	/// Call cards: wall-clock ms the phase began (the talk timer).
 	since: u64,
+	/// File notices: why a copy stopped (an id of `pulsar_core::transfer::Reason`), `left_out`
+	/// when some of its files were, or empty.
+	note: String,
+	/// `file-out` / `file-stop` on a client: the play whose Files window a click opens.
+	#[serde(skip)]
+	play: Option<u64>,
 }
 
 static TOASTS: Mutex<Vec<Toast>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// A file from `peer` was saved at `path`.
-pub(crate) fn file_received(app: &AppHandle, peer: &str, path: &Path) {
-	let name = path
-		.file_name()
-		.map(|n| n.to_string_lossy().into_owned())
-		.unwrap_or_default();
-	push(app, "file-in", name, peer.to_string(), Some(path.to_path_buf()));
+/// Files from `peer` were saved; `path` is the (first) file or folder. `note`: see [`Toast`].
+pub(crate) fn file_received(app: &AppHandle, peer: &str, name: &str, path: &Path, note: &str) {
+	file_notice(app, "file-in", name, peer, note, Some(path), None);
+}
+
+/// A copy to the other side is through (`file-out`), or one stopped (`file-stop`). `play`: the
+/// client session it belongs to.
+pub(crate) fn file_note(app: &AppHandle, kind: &'static str, name: &str, peer: &str, note: &str, play: Option<u64>) {
+	file_notice(app, kind, name, peer, note, None, play);
+}
+
+fn file_notice(
+	app: &AppHandle,
+	kind: &'static str,
+	name: &str,
+	peer: &str,
+	note: &str,
+	path: Option<&Path>,
+	play: Option<u64>,
+) {
+	let id = insert(
+		app,
+		Toast {
+			id: 0,
+			kind,
+			name: name.into(),
+			peer: peer.into(),
+			path: path.map(|p| p.to_string_lossy().into_owned()),
+			chat_peer: None,
+			input: None,
+			call: None,
+			since: 0,
+			note: note.into(),
+			play,
+		},
+	);
+	expire(app, id);
 }
 
 /// macOS: the input capture needs the Accessibility permission (`kbdhook/mac.rs`). Clicking the
@@ -120,6 +157,8 @@ pub(crate) fn guessing(app: &AppHandle, wrong: usize) {
 		input: None,
 		call: None,
 		since: 0,
+		note: String::new(),
+		play: None,
 	});
 	// Inside a locked session no window opens: show it once the host user is back.
 	let app = app.clone();
@@ -172,6 +211,8 @@ pub(crate) fn call_card(app: &AppHandle, kind: &'static str, peer: &str, key: cr
 		input: None,
 		call: Some(key),
 		since,
+		note: String::new(),
+		play: None,
 	})
 }
 
@@ -222,8 +263,14 @@ fn push_full(
 			input,
 			call: None,
 			since: 0,
+			note: String::new(),
+			play: None,
 		},
 	);
+	expire(app, id);
+}
+
+fn expire(app: &AppHandle, id: u64) {
 	let app = app.clone();
 	tauri::async_runtime::spawn(async move {
 		tokio::time::sleep(LIFETIME).await;
@@ -347,13 +394,8 @@ pub(crate) fn toast_close(app: AppHandle, id: u64) {
 /// permission notice the permission's settings; any notice is then dismissed.
 #[tauri::command]
 pub(crate) fn toast_open(app: AppHandle, id: u64) {
-	let (kind, path, chat_peer, input, call) = TOASTS
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
-		.iter()
-		.find(|t| t.id == id)
-		.map(|t| (t.kind, t.path.clone(), t.chat_peer.clone(), t.input, t.call))
-		.unwrap_or(("", None, None, None, None));
+	let found = TOASTS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|t| t.id == id).cloned();
+	let Some(Toast { kind, path, chat_peer, input, call, play, peer, .. }) = found else { return };
 	// A call card acts through its buttons only (toast_call); a click elsewhere keeps it.
 	if call.is_some() {
 		return;
@@ -367,7 +409,10 @@ pub(crate) fn toast_open(app: AppHandle, id: u64) {
 	if kind == "chat-in" {
 		crate::connections::open_chat(&app, chat_peer);
 	}
-	if kind == "connected" {
+	if let Some(play) = play {
+		tauri::async_runtime::spawn(crate::files_window::open_files_window(app.clone(), play, peer));
+	}
+	if kind == "connected" || (kind == "file-stop" && play.is_none()) {
 		crate::connections::open_or_update(&app, crate::connections::Surface::Forward);
 	}
 	if let Some(p) = path {
@@ -399,41 +444,51 @@ pub(crate) fn reveal_in_folder(path: &Path) {
 		use std::os::windows::process::CommandExt;
 		// Explorer parses `/select,"<path>"` itself; let Rust's own quoting stay out of it.
 		let mut cmd = std::process::Command::new("explorer");
-		cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+		cmd.raw_arg(format!("/select,\"{}\"", crate::files::for_explorer(path)));
 		let _ = cmd.spawn();
 	}
 	#[cfg(target_os = "macos")]
 	{
 		let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
 	}
+	// On its own thread: starting a file manager over D-Bus takes seconds, and a command runs on
+	// the window's thread.
 	#[cfg(all(unix, not(target_os = "macos")))]
 	{
-		let uri = file_uri(path);
-		let shown = std::process::Command::new("gdbus")
-			.args([
-				"call",
-				"--session",
-				"--dest",
-				"org.freedesktop.FileManager1",
-				"--object-path",
-				"/org/freedesktop/FileManager1",
-				"--method",
-				"org.freedesktop.FileManager1.ShowItems",
-			])
-			.arg(format!("['{uri}']"))
-			.arg("")
-			.status()
-			.map(|s| s.success())
-			.unwrap_or(false);
-		if !shown {
-			if let Some(dir) = path.parent() {
-				let mut c = std::process::Command::new("xdg-open");
-				c.arg(dir);
-				// A file manager must not keep a session boost (pulsar-prio).
-				pulsar_prio::unboost_command(&mut c);
-				let _ = c.spawn();
-			}
-		}
+		let path = path.to_path_buf();
+		std::thread::spawn(move || show_items(&path));
+	}
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn show_items(path: &Path) {
+	let shown = std::process::Command::new("gdbus")
+		.args([
+			"call",
+			"--session",
+			"--timeout",
+			"8",
+			"--dest",
+			"org.freedesktop.FileManager1",
+			"--object-path",
+			"/org/freedesktop/FileManager1",
+			"--method",
+			"org.freedesktop.FileManager1.ShowItems",
+		])
+		.arg(format!("['{}']", file_uri(path)))
+		.arg("")
+		.status()
+		.map(|s| s.success())
+		.unwrap_or(false);
+	if shown {
+		return;
+	}
+	if let Some(dir) = path.parent() {
+		let mut c = std::process::Command::new("xdg-open");
+		c.arg(dir);
+		// A file manager must not keep a session boost (pulsar-prio).
+		pulsar_prio::unboost_command(&mut c);
+		let _ = c.status();
 	}
 }
 
@@ -469,6 +524,8 @@ mod tests {
 			input: None,
 			call: None,
 			since: 0,
+			note: String::new(),
+			play: None,
 		};
 		let mut list = vec![toast(1, "guess-2fa")];
 		for id in 2..20 {

@@ -1,5 +1,5 @@
-// Side channels for a remote-desktop session — clipboard, file transfer, two-way chat, and
-// microphone — lifted out of Session.svelte. Owns the chat/clipboard/file/mic state shown in
+// Side channels for a remote-desktop session — clipboard, two-way chat, and
+// microphone — lifted out of Session.svelte. Owns the chat/clipboard/mic state shown in
 // the menu and routes inbound chat/clipboard events for THIS play back into it. Behaviour is
 // identical to the original inline script.
 //
@@ -31,7 +31,6 @@ export class SessionSideChannels {
 	chatInput = $state('');
 	unread = $state(0);
 	chatBox = $state<HTMLDivElement | null>(null);
-	fileInput: HTMLInputElement | undefined = $state();
 
 	constructor(inputs: Inputs) {
 		this.#in = inputs;
@@ -88,30 +87,6 @@ export class SessionSideChannels {
 		api.sendClipboard(playId, text).catch(() => {});
 		this.flash(t('session.clipboardSent'));
 		api.renderToast(playId, t('session.clipboardSent')).catch(() => {});
-	};
-
-	// File → remote.
-	pickFile = () => {
-		this.fileInput?.click();
-	};
-	onFilePicked = async (e: Event) => {
-		const input = e.currentTarget as HTMLInputElement;
-		const file = input.files?.[0];
-		input.value = '';
-		const playId = this.#in.playId();
-		if (!file || playId < 0) return;
-		if (file.size > 50 * 1024 * 1024) {
-			this.flash(t('session.fileTooBig'));
-			return;
-		}
-		this.flash(t('session.fileSending', { name: file.name }));
-		try {
-			const buf = new Uint8Array(await file.arrayBuffer());
-			await api.sendFile(playId, file.name, Array.from(buf));
-			this.flash(t('session.fileSent', { name: file.name }));
-		} catch {
-			this.flash(t('session.fileError', { name: file.name }));
-		}
 	};
 
 	// Microphone → remote.

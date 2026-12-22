@@ -343,6 +343,9 @@ pub(crate) async fn unpair_device(app: AppHandle, state: State<'_, AppState>, ta
 	update(&app, &entry_key(&relay, &target), |e| e.paired = false);
 	let remote = async {
 		let (mut sess, _) = open_authed(&app, &state, &target).await.ok()??;
+		if let Some(k) = sess.peer_pubkey().await {
+			crate::transfers::forget(&app, crate::transfers::Side::Play, &k);
+		}
 		let r = pulsar_core::service::pair_exchange(
 			&mut sess,
 			pulsar_core::service::DataMsg::Unpair,

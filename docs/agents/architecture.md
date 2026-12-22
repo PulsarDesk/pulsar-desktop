@@ -194,8 +194,10 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   (both ways), game launch, reverse direction and leaving apps out of the audio, read per
   message (`state::has_control`). `host/control.rs` takes the parts that act on the host out of
   its stream requests (`adapt`, `mute_host`) and drops clipboard / file data still queued when
-  control goes. A refused file request, and an upload cut half way (once, `control::CutUploads`), gets a
-  listing with one notice line (`fs_browse::no_control`);
+  control goes. A copy of files stops at once, and the sender is told once
+  ([file-transfer.md](file-transfer.md)). A refused file request of an older client, and its upload
+  cut half way (once, `transfers::OldUploads`), gets a listing with one notice line
+  (`fs_browse::no_control`);
   the protocol has no refusal for clipboard, launch and reverse direction. A
   follow-up session that skips the password (pre-auth) inherits it, and so does any further session
   of a device while one of its sessions only watches, unless the host user clicks Allow for it
@@ -208,6 +210,7 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   ways to start without control store nothing. The client's own "Only
   watch" is separate: it only holds back that client's input.
 - **File manager**: jailed to HOME; Pulsar's own folders are never served (`fs_browse::is_own`).
+  Copying: [file-transfer.md](file-transfer.md).
 
 ## Startup without a window (locked session)
 

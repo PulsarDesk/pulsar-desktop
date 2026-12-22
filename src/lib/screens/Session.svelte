@@ -16,6 +16,7 @@
 	import VideoStatus from './Session/VideoStatus.svelte';
 	import StatusBar, { STATUS_BAR_H } from './Session/StatusBar.svelte';
 	import { caps } from '#lib/caps.svelte.js';
+	import DropCover from '#lib/DropCover.svelte';
 	import { SessionMedia } from './Session/media.svelte';
 	import {
 		api,
@@ -32,6 +33,7 @@
 		onOverlayFs,
 		onOverlayFiles,
 		onFsEntries,
+		onFileDrop,
 		onHostPointerLock,
 		onPeerAvatar,
 		onPeerName,
@@ -789,7 +791,34 @@
 	}
 
 	// Side channels — clipboard, file transfer, two-way chat, microphone (remote-desktop only).
-	// Owns the chat/clipboard/file/mic state + the inbound-events effect; the active menu body
+	const openFiles = () => api.openFilesWindow(playId, displayTarget.name).catch(() => {});
+	// Files dropped on the picture go to the host's folder for received files; the Files window
+	// shows how it goes. In a split only the focused pane takes them.
+	let dropping = $state(false);
+	$effect(() => {
+		if (!active || playId < 0) return;
+		const id = playId;
+		let off: (() => void) | undefined;
+		let gone = false;
+		void onFileDrop((kind, paths) => {
+			dropping = kind === 'over';
+			if (kind !== 'drop' || !paths.length) return;
+			api
+				.transferSend(id, paths, '')
+				.then(openFiles)
+				.catch((e) => {
+					sidechan.flash(String(e));
+					api.renderToast(id, String(e)).catch(() => {});
+				});
+		}).then((u) => (gone ? u() : (off = u)));
+		return () => {
+			gone = true;
+			dropping = false;
+			off?.();
+		};
+	});
+
+	// Owns the chat/clipboard/mic state + the inbound-events effect; the active menu body
 	// (`panel`) lives here too (chat is a side channel). See Session/sidechannels.svelte.ts.
 	const sidechan = new SessionSideChannels({
 		playId: () => playId,
@@ -1340,7 +1369,7 @@
 		// Overlay Files box → the dedicated per-session file window (we own the
 		// peer label; the renderer only signals the click).
 		scope.add(onOverlayFiles((id) => {
-			if (id === playId) api.openFilesWindow(playId, displayTarget.name).catch(() => {});
+			if (id === playId) openFiles();
 		}));
 		// End/Close carry the play id — gate like onOverlayChat/onOverlayFs, or one
 		// native overlay's End would terminate EVERY mounted session tab.
@@ -1465,8 +1494,7 @@
 		</div>
 	{/if}
 
-	<!-- hidden picker for "send file" -->
-	<input class="filepick" type="file" bind:this={sidechan.fileInput} onchange={sidechan.onFilePicked} />
+	{#if dropping}<DropCover icon="upload" text={t('files.drop')} />{/if}
 </div>
 
 {#if showBar}
@@ -1565,9 +1593,6 @@
 		/* While controlling (and not using local OS cursor), the HOST's cursor is the pointer —
 		   hide the local one over the video so there aren't two arrows fighting. */
 		cursor: none;
-	}
-	.filepick {
-		display: none;
 	}
 	/* invisible pointer target matching the renderer-drawn Pulsar-mark button
 	   (drag-movable; left/top come inline from ui.overlayBtnPos in egui pt × 1.25

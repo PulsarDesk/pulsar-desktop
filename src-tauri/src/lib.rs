@@ -129,6 +129,7 @@ mod render_stats;
 mod controllers;
 #[cfg(not(target_os = "linux"))]
 mod touchpad_mouse;
+mod transfers;
 mod session_cmds;
 mod remote_cursor;
 mod splash;
@@ -173,13 +174,13 @@ use io_cmds::{
 	chat_log, confine_pointer, host_send_chat, input_button, input_char, input_key, input_pen,
 	input_pinch, input_pointer, input_scroll, input_touch, kbd_capture_start, kbd_capture_stop, kbd_engage,
 	kbd_os_capture, kbd_request_permission, kbd_web_key, list_input_devices, mic_start,
-	mic_stop, native_view_rect, read_clipboard_text, send_chat, send_clipboard, send_file,
-	send_file_path, set_active_session, set_controller_lock, set_kbm_lock, input_identify, set_pane_count,
+	mic_stop, native_view_rect, read_clipboard_text, send_chat, send_clipboard,
+	set_active_session, set_controller_lock, set_kbm_lock, input_identify, set_pane_count,
 	set_window_fullscreen, write_clipboard_text,
 };
 use play::{start_remote_play, stop_stream};
 use session_cmds::{
-	fs_get, fs_list, host_window_list, render_banner, render_chat, render_fs, render_hint,
+	fs_list, host_window_list, render_banner, render_chat, render_fs, render_hint,
 	render_chat_open, render_kin, render_nav, render_toast, reverse_play, set_cursor_label, set_watch_only, set_frame_pacing, set_overlay,
 	set_overlay_button, set_overlay_button_pos, set_mouse_sensitivity, set_touchpad_gestures, set_pointer_free, set_local_cursor, set_host_cursor, set_ds4_headset, set_play_adapt, set_play_audio, set_play_audio_quality, set_play_bitrate, set_play_auto_adjust, hdr_suggest_answer,
 	set_play_codec, set_play_encoder, set_play_fps, set_play_monitor, set_play_quality,
@@ -545,6 +546,8 @@ pub fn run() {
 				crate::i18n::set_lang(&cfg.language);
 			}
 			*app.state::<AppState>().config.lock().unwrap() = cfg;
+			crate::files::load_received_dir(app.handle());
+			crate::transfers::sweep(app.handle());
 
 			// The main window (tauri.conf `create:false`, `visible:false`) + the splash. Built
 			// right here in a usable session — the frontend swaps them via `splash_done` once
@@ -1102,10 +1105,15 @@ pub fn run() {
 			send_chat,
 			host_send_chat,
 			chat_log,
-			send_file,
-			send_file_path,
+			transfers::transfer_send,
+			transfers::send_file_path,
+			transfers::transfer_pick,
+			transfers::transfer_list,
+			transfers::transfer_action,
+			transfers::received_folder,
+			transfers::pick_received_folder,
 			fs_list,
-			fs_get,
+			transfers::fs_get,
 			local_ls,
 			mic_start,
 			mic_stop,

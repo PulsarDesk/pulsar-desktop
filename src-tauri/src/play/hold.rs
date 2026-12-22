@@ -28,7 +28,7 @@ use pulsar_core::adapt::pong::PongMatcher;
 use pulsar_core::adapt::recovery::{flip_recovery, rfi_reach};
 use pulsar_core::adapt::{Controller, ShortfallNotice};
 use crate::events::{
-	AvatarPayload, DataPayload, FilePayload, FsEntriesPayload, PlayRtt, PlayStats,
+	AvatarPayload, DataPayload, FsEntriesPayload, PlayRtt, PlayStats,
 };
 use crate::state::Restream;
 
@@ -314,8 +314,6 @@ pub(super) async fn hold_session(
 	// Opening phase (Windows `--hold-reveal`): reveal the video once the bitrate has settled.
 	let mut revealed = false;
 	let mut first_frames_at: Option<std::time::Instant> = None;
-	// The host's display name (DataMsg::PeerName), for the "file arrived" toasts.
-	let mut host_name = String::new();
 	// The host's mic during a voice call (`call`), played on this computer's output.
 	let mut host_voice = crate::pcm_out::voice_sink();
 	// Frame-clock probe (diagnostics): over ~2 s, how far the host's RTP clock advanced vs our
@@ -457,38 +455,8 @@ pub(super) async fn hold_session(
 	// reconnect.
 	let mut ladder_mon: Option<(u32, u32, u32)> =
 		host_displays.iter().find(|m| m.0 == init_display).map(|m| (m.0, m.1, m.2));
-	// Inbound file reassembly (file-manager downloads — the host streams an FsGet
-	// back as FileBegin/Chunk/End): Begin → state, Chunk → store BY INDEX,
-	// End → save in the received-files folder. The session transport is unordered UDP,
-	// so chunks can arrive reordered or duplicated; keying by index (not appending
-	// in arrival order) lets reorders/dups self-heal — only a genuinely lost chunk
-	// fails the transfer. Each transfer carries a per-stream `id`, so concurrent
-	// downloads keep separate reassembly state keyed by that id and interleaved
-	// messages no longer clobber each other. Mirrors the host's make_on_file.
-	/// Idle transfers older than this are swept from the map on the next FileBegin.
-	const F_XFER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-	/// Maximum concurrent in-flight transfers. If a new FileBegin would push us over
-	/// this limit we first evict a headless entry (`expected == None` — FileBegin was
-	/// lost, can never complete) and only fall back to oldest-by-last_activity among
-	/// active entries, to avoid silently killing a slow-but-legitimate transfer.
-	const F_MAX_CONCURRENT_XFERS: usize = 8;
-	struct FileReasm {
-		/// Set by FileBegin. `None` means chunks arrived before FileBegin (UDP
-		/// reorder); the entry was lazily created to buffer them. A FileEnd with
-		/// `expected == None` is treated as incomplete (Begin never arrived).
-		name: String,
-		expected: Option<u32>,
-		chunks: std::collections::BTreeMap<u32, Vec<u8>>,
-		// Running total of buffered bytes (sum of every stored chunk's len, dup-safe).
-		// Capped against MAX_XFER_BYTES so a peer can't OOM us by announcing a huge
-		// chunk count and streaming distinct-index chunks without ever sending FileEnd.
-		received: u64,
-		/// Updated on FileBegin and every FileChunk; entries idle beyond
-		/// F_XFER_IDLE_TIMEOUT are swept on the next FileBegin so a lost FileEnd
-		/// (UDP, no retransmit) can't leak buffered bytes for the session lifetime.
-		last_activity: std::time::Instant,
-	}
-	let mut f_xfers: std::collections::HashMap<u32, FileReasm> = std::collections::HashMap::new();
+	// Copies of files and folders with this host; what an earlier session left goes on here.
+	let files = crate::transfers::client(&app_ev, id, &sess).await;
 	// Pending host-window-list query (Phase 2b co-op picker, Bug 4). When the
 	// `host_window_list` command hands us a oneshot reply-sender we fire a `QueryWindows`
 	// over the session and stash the sender + a deadline here — then resolve it from the
@@ -674,6 +642,12 @@ pub(super) async fn hold_session(
 			},
 			inbound = sess.recv() => match inbound {
 				Some(bytes) => {
+					// Its bulk (a download) can come at any rate, so before everything else. It
+					// says that the link is alive as media does.
+					if files.t.on_payload(&bytes) {
+						last_media = std::time::Instant::now();
+						continue;
+					}
 					// Media-over-session fast path: [tag][rtp…] frames → forward the raw
 					// RTP datagram to its local consumer (renderer / audio viewer port).
 					// Checked FIRST — these are the highest-rate payloads on the session.
@@ -954,7 +928,7 @@ pub(super) async fn hold_session(
 							DataMsg::PeerName(name) => {
 								// The host's display name — the UI updates the session target
 								// chip and the recents cache. Kept for the file toasts too.
-								host_name = name.clone();
+								crate::transfers::set_name(crate::transfers::Side::Play, id, &name);
 								replay_tap.host_name(&name);
 								crate::call::set_peer_name(crate::call::CallKey::Client(id), &name);
 								// The renderer labels the host pointer with it (issue #7).
@@ -1135,201 +1109,9 @@ pub(super) async fn hold_session(
 								// A host directory listing for the file panel's remote pane.
 								let _ = app_ev.emit("fs-entries", FsEntriesPayload { id, path, entries });
 							}
-							DataMsg::FileBegin { id: xfer, name, size: _, chunks } => {
-								// Evict stale entries (lost FileEnd / lost middle chunk) so a
-								// long-lived session over a lossy link can't accumulate unbounded
-								// dead reassemblers.
-								let now = std::time::Instant::now();
-								f_xfers.retain(|_, r| now.duration_since(r.last_activity) < F_XFER_IDLE_TIMEOUT);
-								// Hard cap: if still at the concurrent limit, evict the
-								// least-harmful entry — but not the lazy placeholder for THIS
-								// id (don't evict the entry we're about to complete).
-								// Prefer headless entries (expected == None; their FileBegin
-								// was lost so they can never complete) over active ones;
-								// tie-break by oldest last_activity.
-								if f_xfers.len() >= F_MAX_CONCURRENT_XFERS && !f_xfers.contains_key(&xfer) {
-									let victim = f_xfers
-										.iter()
-										.min_by_key(|(_, r)| (r.expected.is_some() as u8, r.last_activity))
-										.map(|(k, _)| *k);
-									if let Some(vid) = victim {
-										f_xfers.remove(&vid);
-									}
-								}
-								// If early FileChunks created a lazy entry (UDP reorder), merge
-								// the name + expected into it to preserve buffered chunks.
-								// Otherwise insert a fresh entry.
-								let sane_name = crate::files::sanitize_filename(&name);
-								if let Some(r) = f_xfers.get_mut(&xfer) {
-									r.name = sane_name.clone();
-									r.expected = Some(chunks);
-									r.last_activity = now;
-									// Prune any pre-buffered chunks whose index is now >= chunks.
-									// They arrived before FileBegin (expected was None) so the
-									// in_range guard passed them all through; now that we know the
-									// count, out-of-range indices must be removed so they cannot
-									// substitute for a genuinely lost in-range chunk.
-									r.chunks.retain(|&idx, data| {
-										if idx < chunks {
-											true
-										} else {
-											r.received = r.received.saturating_sub(data.len() as u64);
-											false
-										}
-									});
-								} else {
-									f_xfers.insert(xfer, FileReasm {
-										name: sane_name.clone(),
-										expected: Some(chunks),
-										chunks: std::collections::BTreeMap::new(),
-										received: 0,
-										last_activity: now,
-									});
-								}
-								// Notify the client UI that the host has started streaming
-								// this file — the concurrency guard must NOT release the
-								// wire slot on the short wall-clock timeout once a FileBegin
-								// has been seen (the transfer is legitimately in flight).
-								// xfer_id lets the UI associate this event with the exact
-								// download() call that triggered it (keyed by id, not name),
-								// preventing a timed-out same-name download from draining a
-								// different in-flight slot (C21 fix).
-								let _ = app_ev.emit("file-begin", crate::events::FileBeginPayload {
-									peer: id.to_string(),
-									name: sane_name,
-									xfer_id: xfer,
-								});
-							}
-							DataMsg::FileChunk { id: xfer, index, data } => {
-								// If no entry exists yet (FileBegin hasn't arrived — UDP reorder),
-								// create a lazy placeholder so the chunk is buffered rather than
-								// dropped. FileBegin will fill in `name` and `expected` when it
-								// arrives, keeping the already-stored chunks intact.
-								if !f_xfers.contains_key(&xfer) {
-									// Mirror the FileBegin guard: sweep idle entries and enforce
-									// the concurrent cap before inserting a new headless entry.
-									// Without this a chunk-only flood bypasses both the retain()
-									// and the cap, allowing unbounded HashMap growth.
-									let now = std::time::Instant::now();
-									f_xfers.retain(|_, r| now.duration_since(r.last_activity) < F_XFER_IDLE_TIMEOUT);
-									if f_xfers.len() >= F_MAX_CONCURRENT_XFERS {
-										let victim = f_xfers
-											.iter()
-											.min_by_key(|(_, r)| (r.expected.is_some() as u8, r.last_activity))
-											.map(|(k, _)| *k);
-										if let Some(vid) = victim {
-											f_xfers.remove(&vid);
-										}
-									}
-									f_xfers.insert(xfer, FileReasm {
-										name: String::new(),
-										expected: None,
-										chunks: std::collections::BTreeMap::new(),
-										received: 0,
-										last_activity: now,
-									});
-								}
-								// Ignore an index past the announced count (bogus); a re-sent
-								// index just overwrites with the identical bytes. Before FileBegin
-								// (expected == None) we buffer all indices — the overflow check
-								// runs once expected is known.
-								let overflow = if let Some(r) = f_xfers.get_mut(&xfer) {
-									r.last_activity = std::time::Instant::now();
-									let in_range = r.expected.map_or(true, |e| index < e);
-									if in_range {
-										let prev_len = r.chunks.get(&index).map(|p| p.len() as u64).unwrap_or(0);
-										let projected = r.received - prev_len + data.len() as u64;
-										if projected > crate::files::MAX_XFER_BYTES {
-											true
-										} else {
-											r.chunks.insert(index, data);
-											r.received = projected;
-											false
-										}
-									} else {
-										false
-									}
-								} else {
-									false
-								};
-								if overflow {
-									// Peer is overshooting the sane transfer ceiling — drop the
-									// whole transfer so the buffer can't grow unbounded. Emit
-									// file-recv{ok:false} BEFORE removing so the download UI
-									// learns the transfer was rejected instead of hanging forever
-									// on 'indiriliyor…' with no feedback.
-									if let Some(r) = f_xfers.remove(&xfer) {
-										let _ = app_ev.emit("file-recv", FilePayload {
-											peer: id.to_string(),
-											name: r.name.clone(),
-											bytes: 0,
-											ok: false,
-											xfer_id: xfer,
-										});
-									}
-								}
-							}
-							DataMsg::FileEnd { id: xfer } => {
-								// End the transfer: a repeated/stray FileEnd (no matching
-								// Begin) must not re-save — `remove` drops the state so a
-								// second End for the same id is a no-op.
-								let Some(r) = f_xfers.remove(&xfer) else { continue };
-								// Save only complete transfers (unordered UDP — a missing
-								// index means a lost chunk; report a failed transfer instead
-								// of corrupting). Reorders/dups already self-healed above.
-								// `expected == Some(0)` is a legitimate empty file. If
-								// `expected` is still `None`, FileBegin never arrived (lost
-								// or extremely delayed); treat that as failed.
-								// Contiguous check: len == e is not sufficient — an
-								// out-of-range pre-Begin chunk (now pruned on FileBegin)
-								// could otherwise substitute for a lost in-range chunk.
-								let complete = r.expected.map_or(false, |e| {
-									r.chunks.len() == e as usize
-										&& (e == 0 || r.chunks.contains_key(&0) && r.chunks.contains_key(&(e - 1)))
-										&& (0..e).all(|i| r.chunks.contains_key(&i))
-								});
-								// Offload the blocking disk write to a thread-pool thread so the
-								// session loop (video RTP forwarding + input) is never stalled by a
-								// multi-GiB file flush. Move the reassembly state into the closure;
-								// clone the Tauri handles before spawning.
-								let app_ev_file = app_ev.clone();
-								let peer_str = id.to_string();
-								let name_fallback = r.name.clone();
-								let toast_peer = host_name.clone();
-								tokio::task::spawn_blocking(move || {
-									// Write chunks directly to disk without building a contiguous
-									// intermediate Vec — avoids ~2x peak memory at the MAX_XFER_BYTES
-									// ceiling (C24 fix).
-									let saved = if complete {
-										crate::files::save_received_file_chunks(
-											&r.name,
-											r.chunks.values(),
-											r.received,
-										)
-									} else {
-										None
-									};
-									let written = saved.as_ref().map(|(_, b)| *b).unwrap_or(0);
-									// Pulsar's own toast: "file arrived", click = its folder.
-									if let Some((p, _)) = saved.as_ref() {
-										crate::toast::file_received(&app_ev_file, &toast_peer, p);
-									}
-									// Use the actual on-disk filename (may have a dedup suffix like
-									// " (1)") so the UI flash names the file the user can actually open.
-									let saved_name = saved
-										.as_ref()
-										.and_then(|(p, _)| p.file_name())
-										.and_then(|n| n.to_str())
-										.unwrap_or(&name_fallback)
-										.to_string();
-									let _ = app_ev_file.emit("file-recv", FilePayload {
-										peer: peer_str,
-										name: saved_name,
-										bytes: written,
-										ok: saved.is_some(),
-										xfer_id: xfer,
-									});
-								});
+							// A host from before `pulsar_core::transfer` answers a download with these.
+							m @ (DataMsg::FileBegin { .. } | DataMsg::FileChunk { .. } | DataMsg::FileEnd { .. }) => {
+								files.t.on_legacy(m);
 							}
 							// Voice call: signalling, and the host's mic while the call is up.
 							DataMsg::Call(sig) => crate::call::on_signal(&app_ev, crate::call::CallKey::Client(id), sig),
@@ -1772,6 +1554,8 @@ pub(super) async fn hold_session(
 						point: ctl.stream_point(auto_on).label(),
 					};
 					let _ = send_data(&sess, &DataMsg::Stats(stats.to_json())).await;
+					// Our uploads share the air with the stream.
+					files.t.stream_suffers(sig.loss);
 					// Keep the renderer's resume mode in step with the stream's recovery mode
 					// (every window: a respawned renderer starts in the safe wait-for-IDR mode).
 					{

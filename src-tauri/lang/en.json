@@ -105,5 +105,7 @@
 	"call.call-ended": "Call ended",
 	"warn.notPqHost": "This connection isn't quantum-safe: the other device runs an older Pulsar. Update Pulsar there.",
 	"warn.notPqClient": "{peer} connected with an older Pulsar: the connection isn't quantum-safe. Update Pulsar on that device.",
-	"err.pqDowngrade": "This device used quantum-safe encryption before, but not now. The connection was refused for safety; if it was downgraded on purpose, forget the device and connect again."
+	"err.pqDowngrade": "This device used quantum-safe encryption before, but not now. The connection was refused for safety; if it was downgraded on purpose, forget the device and connect again.",
+	"err.oldPeer": "The other device runs an older Pulsar that can only copy single files. Update it to copy folders.",
+	"files.sending": "Sending {name}"
 }

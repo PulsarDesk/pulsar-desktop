@@ -2,6 +2,7 @@
 // outside Tauri (e.g. `vite dev` in a browser, or component tests) it falls back
 // to a mock so the UI is fully usable without the native shell.
 
+import type { Transfer } from './api.types';
 import type { Config } from './types';
 import { otpActive } from './otpRule';
 
@@ -79,6 +80,21 @@ let mockPaired: { key: string; fingerprint: string; name: string; id: string; pa
 	{ key: 'ab'.repeat(32), fingerprint: 'abab abab abab abab', name: 'Salon Laptopu', id: '641 724 395', pairedAt: 1_762_000_000_000, lastSeen: 0, blocked: false, paired: true }
 ];
 const credKey = (t: unknown) => String(t ?? '').replace(/\s/g, '');
+
+/** Browser preview: one copy that runs and one that is done, with files left out. */
+const previewTransfers: Transfer[] = [
+	{
+		id: 'b', peer: '', outgoing: false, name: 'fotograflar', state: 'done', files: 212, bytes: 1_840_000_000,
+		files_total: 214, bytes_total: 1_846_000_000, bytes_per_s: 0, current: '', problem_count: 2, links: 0,
+		problems: [{ path: 'fotograflar/2026/con.jpg', reason: 'bad_name' }, { path: 'fotograflar/catalog.db', reason: 'changed' }],
+		path: 'C:\\Users\\Pulsar\\Pulsar Received\\fotograflar', confirmed: true
+	},
+	{
+		id: 'a', peer: '', outgoing: true, name: 'Oyun', state: 'running', files: 8120, bytes: 41_200_000_000,
+		files_total: 32_400, bytes_total: 103_000_000_000, bytes_per_s: 38_500_000, current: 'Oyun/data/levels/castle_04.pak',
+		problems: [], problem_count: 0, links: 0, path: null, confirmed: true
+	}
+];
 
 export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 	if (isTauri) {
@@ -417,10 +433,8 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 		case 'send_clipboard':
 		case 'send_chat':
 		case 'host_send_chat':
-		case 'send_file':
-		case 'send_file_path':
+		case 'transfer_action':
 		case 'fs_list':
-		case 'fs_get':
 		case 'mic_start':
 		case 'mic_stop':
 		case 'toast_call':
@@ -548,6 +562,17 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 							{ name: 'notlar.txt', dir: false, size: 2048 }
 						]) as unknown as T
 			);
+		case 'transfer_send':
+		case 'send_file_path':
+		case 'fs_get':
+			return Promise.resolve('preview' as unknown as T);
+		case 'transfer_pick':
+			return Promise.resolve(false as unknown as T);
+		case 'received_folder':
+		case 'pick_received_folder':
+			return Promise.resolve('C:\\Users\\Pulsar\\Pulsar Received' as unknown as T);
+		case 'transfer_list':
+			return Promise.resolve({ old: false, items: args?.side === 'play' ? previewTransfers : [] } as unknown as T);
 		case 'call_states':
 			return Promise.resolve([] as unknown as T);
 		case 'pick_ringtone':

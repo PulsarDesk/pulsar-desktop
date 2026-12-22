@@ -105,5 +105,7 @@
 	"call.call-ended": "通话结束",
 	"warn.notPqHost": "此连接未使用抗量子加密：对方设备运行的是旧版 Pulsar。请在对方设备上更新 Pulsar。",
 	"warn.notPqClient": "{peer} 使用旧版 Pulsar 连接：此连接未使用抗量子加密。请在该设备上更新 Pulsar。",
-	"err.pqDowngrade": "此设备之前使用抗量子加密，这次没有使用。为安全起见已拒绝连接；如果是有意降级，请忘记该设备后重新连接。"
+	"err.pqDowngrade": "此设备之前使用抗量子加密，这次没有使用。为安全起见已拒绝连接；如果是有意降级，请忘记该设备后重新连接。",
+	"err.oldPeer": "对方设备的 Pulsar 版本较旧，只能逐个复制文件。请在对方设备上更新 Pulsar 后再复制文件夹。",
+	"files.sending": "正在发送 {name}"
 }

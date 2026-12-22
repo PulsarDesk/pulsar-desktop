@@ -1,5 +1,6 @@
-//! Session file manager (AnyDesk-style): HOME-jailed directory listing + file
-//! streaming. The host answers a client's `FsList`/`FsGet` through `make_on_fs`;
+//! Session file manager (AnyDesk-style): HOME-jailed directory listing, and the folders a peer
+//! may read from and write to (`transfers.rs` does the copying; `FsGet` streaming here is for
+//! clients from before it). The host answers a client's `FsList`/`FsGet` through `make_on_fs`;
 //! the client's left ("yerel") pane uses the same listing via the `local_ls`
 //! command — one code path so both panes behave identically.
 //!
@@ -14,8 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use pulsar_core::service::{DataMsg, FsEntry};
 use tokio::sync::mpsc::Sender;
 
-/// Chunk size for file streaming. MUST mirror the client's `send_file` chunker
-/// (io_cmds.rs): the session transport is one datagram per message, and
+/// Chunk size for file streaming to a client from before `pulsar_core::transfer`: the session
+/// transport is one datagram per message, and
 /// serde_json encodes `Vec<u8>` as a number array (≈4 chars/byte worst case),
 /// so 2 KiB raw ≈ 8.3 KB JSON — under even macOS's default 9216-byte UDP send
 /// limit (net.inet.udp.maxdgram). Bigger chunks fail EMSGSIZE and are silently
@@ -43,7 +44,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// The canonicalized HOME jail root — the prefix every resolved path must keep.
-fn canonical_home() -> Option<PathBuf> {
+pub(crate) fn canonical_home() -> Option<PathBuf> {
 	std::fs::canonicalize(home_dir()?).ok()
 }
 
@@ -51,7 +52,7 @@ fn canonical_home() -> Option<PathBuf> {
 /// per-user config / data / cache / log folders of every OS (all called `APP_ID`); `own` (the
 /// data dir in use, canonical too) covers a custom or linked place. Case-blind, like most
 /// file systems here.
-fn is_own(real: &Path, own: &Path) -> bool {
+pub(crate) fn is_own(real: &Path, own: &Path) -> bool {
 	let eq = |a: Component, b: Component| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
 	if real
 		.components()
@@ -71,7 +72,7 @@ pub(crate) fn resolve_jailed(rel: &str, own: &Path) -> Option<PathBuf> {
 	resolve_in(&canonical_home()?, rel, own)
 }
 
-fn resolve_in(home: &Path, rel: &str, own: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_in(home: &Path, rel: &str, own: &Path) -> Option<PathBuf> {
 	// An absolute/rooted request would *replace* the base in `join` — reject it
 	// outright instead of letting it address arbitrary paths.
 	let p = Path::new(rel);
@@ -91,8 +92,21 @@ fn resolve_in(home: &Path, rel: &str, own: &Path) -> Option<PathBuf> {
 	(real.starts_with(home) && !is_own(&real, &canonical_or_same(own))).then_some(real)
 }
 
-fn canonical_or_same(p: &Path) -> PathBuf {
+pub(crate) fn canonical_or_same(p: &Path) -> PathBuf {
 	std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The folder at `rel` when a client may save into it. HOME itself and the places where a new
+/// file changes what the system or a program does (hidden folders, `AppData`, `Library`) are
+/// left out: a client that could add an autostart entry there would keep control of this machine
+/// after the session. Steam's game folders are the exception, wherever they are.
+pub(crate) fn writable_in(home: &Path, rel: &str, own: &Path) -> Option<PathBuf> {
+	let real = resolve_in(home, rel, own).filter(|p| p.is_dir())?;
+	let below: Vec<String> =
+		real.strip_prefix(home).ok()?.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+	let system = |n: &String| n.starts_with('.') || n == "appdata" || n == "library";
+	let ok = !below.is_empty() && (!below.iter().any(system) || below.iter().any(|n| n == "steamapps"));
+	ok.then_some(real)
 }
 
 /// List a directory by its HOME-relative path, sorted dirs-first then
@@ -160,9 +174,8 @@ fn list_in(home: &Path, rel: &str, own: &Path) -> Vec<FsEntry> {
 }
 
 /// Stream one jailed file into a session's data queue: `FileBegin` (name + size
-/// + chunk count) → `CHUNK`-sized `FileChunk`s → `FileEnd` — the same wire flow as the
-/// webview's `send_file`, so the existing reassembly/save path on the receiving
-/// end applies unchanged. `None` = refused (jail) or an I/O error mid-stream.
+/// + chunk count) → `CHUNK`-sized `FileChunk`s → `FileEnd`, for a client from before
+/// `pulsar_core::transfer`. `None` = refused (jail) or an I/O error mid-stream.
 pub(crate) async fn send_file_at(
 	tx: &Sender<DataMsg>,
 	rel: &str,
@@ -172,16 +185,7 @@ pub(crate) async fn send_file_at(
 	stream_file(tx, &resolve_jailed(rel, own)?, allowed).await
 }
 
-/// Stream a file by its ABSOLUTE path into a session's data queue. This is the
-/// internal path for the native file-picker flow (the user explicitly chose the
-/// file through an OS dialog — no HOME-jail check is appropriate there). The wire
-/// format is identical to `send_file_at` so the receiver's reassembly path is
-/// unchanged. `None` = path is not a file or an I/O error occurred mid-stream.
-pub(crate) async fn send_file_abs(tx: &Sender<DataMsg>, abs: &Path) -> Option<()> {
-	stream_file(tx, abs, &|| true).await
-}
-
-/// The chunker behind both. `allowed` is asked before every chunk, so a transfer stops when
+/// The chunker behind it. `allowed` is asked before every chunk, so a transfer stops when
 /// the client loses control half way.
 async fn stream_file(
 	tx: &Sender<DataMsg>,
@@ -447,6 +451,30 @@ mod tests {
 		// The data dir itself given as a link.
 		symlink(&own, home.join("link")).unwrap();
 		assert!(resolve_in(&home, "custom/data/identity.key", &home.join("link")).is_none());
+		let _ = std::fs::remove_dir_all(&home);
+	}
+
+	#[test]
+	fn clients_save_into_ordinary_folders_only() {
+		let (home, own) = home("write");
+		for d in [".ssh", "AppData/Roaming/x", "Library/LaunchAgents", ".local/share/Steam/steamapps/common"] {
+			std::fs::create_dir_all(home.join(d)).unwrap();
+		}
+		assert_eq!(writable_in(&home, "docs", &own), Some(home.join("docs")));
+		assert!(writable_in(&home, ".local/share/Steam/steamapps/common", &own).is_some());
+		for p in [
+			"", ".", "docs/..", "..", "/", "docs/a.txt", "missing", ".ssh", "docs/../.ssh", "AppData/Roaming/x",
+			"Library/LaunchAgents", "custom/data", ".config/dev.pulsar.app", ".local/share",
+		] {
+			assert_eq!(writable_in(&home, p, &own), None, "{p}");
+		}
+		#[cfg(unix)]
+		{
+			std::os::unix::fs::symlink(home.join(".ssh"), home.join("docs/keys")).unwrap();
+			std::os::unix::fs::symlink("/tmp", home.join("docs/out")).unwrap();
+			assert_eq!(writable_in(&home, "docs/keys", &own), None);
+			assert_eq!(writable_in(&home, "docs/out", &own), None);
+		}
 		let _ = std::fs::remove_dir_all(&home);
 	}
 

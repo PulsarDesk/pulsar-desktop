@@ -460,6 +460,8 @@ fn forget(app: &AppHandle, key_hex: &str, take: impl FnOnce(&mut TrustStore) -> 
 		// within `preauth::RECENT_TTL` would still skip the password.
 		if let Some(k) = parse_key(key_hex) {
 			crate::auth::preauth::forget_recent(&k);
+			// What it copies here stops, and nothing of it is kept to go on with.
+			crate::transfers::forget(app, crate::transfers::Side::Host, &k);
 		}
 		tracing::info!("pairing: client key revoked");
 		let _ = app.emit("paired-devices-changed", ());

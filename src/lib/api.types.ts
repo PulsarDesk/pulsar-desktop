@@ -105,30 +105,57 @@ export interface DataText {
 	text: string;
 }
 
-/** A finished (or failed) inbound file transfer, host side — and client side for
- * file-manager downloads (`peer` = play id as string then).
- * `xferId` is the host-assigned transfer id (mirrors `FileBegin.xferId`) so the
- * client UI can key pending completions by transfer id rather than by filename,
- * preventing a timed-out same-name download from draining a different in-flight
- * download's concurrency slot (C21 fix). */
+/** Host: files from a client arrived (`ok`, in `folder`) or did not (`file-recv` event). */
 export interface FileRecv {
 	peer: string;
 	name: string;
-	bytes: number;
 	ok: boolean;
-	xferId: number;
+	folder: string;
 }
 
-/** Emitted to the client UI when the host starts streaming a file-manager download
- * (`FileBegin` datagram received). `peer` = play id as string. Signals that the
- * concurrency slot must NOT be released on the short wall-clock timeout — the
- * transfer is legitimately in flight.
- * `xferId` is the host-assigned transfer id used to associate this event with
- * the queued `download()` call for the same filename (C21 fix). */
-export interface FileBegin {
+/** Which role this device has in the session a copy belongs to; the session id is the play id
+ * or the `sid`. */
+export type TransferSide = 'play' | 'host';
+
+/** A copy of files and folders between the two devices (`pulsar_core::transfer::Status`). */
+export interface Transfer {
+	id: string;
 	peer: string;
+	outgoing: boolean;
 	name: string;
-	xferId: number;
+	state: 'waiting' | 'running' | 'paused' | 'failed' | 'done';
+	/** Why it is paused or failed: `xfer.r.<reason>`. */
+	reason?: string;
+	files: number;
+	bytes: number;
+	/** null while the sender still counts. */
+	files_total: number | null;
+	bytes_total: number | null;
+	bytes_per_s: number;
+	/** The file being copied. */
+	current: string;
+	/** Files left out: the first ones, and how many there are. */
+	problems: { path: string; reason: string }[];
+	problem_count: number;
+	/** Symbolic links, which are not copied. */
+	links: number;
+	/** Where it was saved here. */
+	path: string | null;
+	/** False: sent to an old Pulsar, which never tells whether it arrived. */
+	confirmed: boolean;
+}
+
+export interface TransferList {
+	/** The other side runs an older Pulsar that takes single files only. */
+	old: boolean;
+	items: Transfer[];
+}
+
+/** The `transfer` event: `sessions` are the live ones with that device. */
+export interface TransferEvent {
+	side: TransferSide;
+	sessions: number[];
+	item: Transfer;
 }
 
 /** One entry of a directory listing (file manager). Same JSON shape for the

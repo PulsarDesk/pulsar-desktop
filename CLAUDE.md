@@ -17,6 +17,7 @@ This file is the **index**. Read the topic file before working in its area:
 | Windows drivers | [docs/agents/windows-drivers.md](docs/agents/windows-drivers.md) | keyboard capture (Interception), ViGEmBus, the installer payload |
 | Audio | [docs/agents/audio.md](docs/agents/audio.md) | the Opus/RTP audio stream, mute policy, WASAPI loopback |
 | Usage modes + CLI | [docs/agents/modes.md](docs/agents/modes.md) | remote-vs-game behaviour, menus, `--connect` / `--relay` flags |
+| Copying files and folders | [docs/agents/file-transfer.md](docs/agents/file-transfer.md) | `transfers.rs`, the Files window, what a client may read and write |
 | UI conventions | [docs/agents/ui.md](docs/agents/ui.md) | modals, Escape, text selection, window controls, theming |
 | Status | [docs/agents/status.md](docs/agents/status.md) | what's done vs scaffolded, adaptive streaming, unverified hardware |
 

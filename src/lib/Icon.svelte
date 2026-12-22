@@ -43,6 +43,7 @@
 		arrowLeft: '<path d="M19 12H5M11 18l-6-6 6-6"/>',
 		split: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
 		play: '<path d="M7 4.5v15l12.5-7.5z"/>',
+		pause: '<path d="M8 5v14M16 5v14"/>',
 		library: '<rect x="3" y="4" width="5" height="16" rx="1"/><rect x="10" y="4" width="5" height="16" rx="1"/><path d="M17.5 5.2l3.4 14.3"/>',
 		wifi: '<path d="M5 12.5a10 10 0 0114 0M8.5 16a5 5 0 017 0M12 19.5h.01"/>',
 		sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/>',

@@ -5,9 +5,7 @@
 //! - [`limit_stream`]: a stream request loses the parts that act on the host (monitor mode,
 //!   virtual monitor, window size, muting the speakers).
 //! - [`gate_outbound`]: clipboard and file data already queued when control is taken away.
-//! - [`CutUploads`]: what is left of an upload when control is taken away.
 
-use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -180,112 +178,10 @@ pub(super) fn gate_outbound(
 	out
 }
 
-/// The uploads of one session that were refused or cut because the client has no control. What
-/// still arrives of them is dropped, also when control is back before their end, and the client
-/// is told once ([`tell`](Self::tell)).
-#[derive(Default)]
-pub(super) struct CutUploads {
-	/// The newest ones by transfer id. A late message of an older one starts nothing: without
-	/// its `FileBegin` it is never saved.
-	ids: VecDeque<u32>,
-	untold: bool,
-}
-
-impl CutUploads {
-	const KEEP: usize = 64;
-
-	/// Is `m` part of an upload that is not taken? `open` = the uploads under way: without
-	/// control they are all cut.
-	pub(super) fn drops<T>(&mut self, m: &DataMsg, allowed: bool, open: &mut HashMap<u32, T>) -> bool {
-		let (id, begin) = match m {
-			DataMsg::FileBegin { id, .. } => (*id, true),
-			DataMsg::FileChunk { id, .. } | DataMsg::FileEnd { id } => (*id, false),
-			_ => return false,
-		};
-		// An old client calls every transfer 0, so there a begin is always a new one.
-		if begin && (allowed || id == 0) {
-			self.ids.retain(|i| *i != id);
-		}
-		if allowed {
-			return self.ids.contains(&id);
-		}
-		for (id, _) in open.drain() {
-			self.cut(id);
-		}
-		// The end of an upload that is not known (any more) is no news.
-		if !matches!(m, DataMsg::FileEnd { .. }) {
-			self.cut(id);
-		}
-		true
-	}
-
-	fn cut(&mut self, id: u32) {
-		if self.ids.contains(&id) {
-			return;
-		}
-		if self.ids.len() == Self::KEEP {
-			self.ids.pop_front();
-		}
-		self.ids.push_back(id);
-		self.untold = true;
-	}
-
-	/// Must the client be told now? Once per upload; uploads cut together count as one.
-	pub(super) fn tell(&mut self) -> bool {
-		std::mem::take(&mut self.untold)
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-
-	/// The client hears once that its upload was cut, and nothing of it is taken afterwards.
-	#[test]
-	fn a_cut_upload_is_told_once() {
-		let begin = |id| DataMsg::FileBegin { id, name: "a".into(), size: 4, chunks: 2 };
-		let chunk = |id| DataMsg::FileChunk { id, index: 0, data: vec![1] };
-		let end = |id| DataMsg::FileEnd { id };
-		let mut c = CutUploads::default();
-		let mut open: HashMap<u32, ()> = HashMap::new();
-		let mut step = |m: DataMsg, allowed: bool, open: &mut HashMap<u32, ()>| (c.drops(&m, allowed, open), c.tell());
-		// With control everything is taken.
-		assert_eq!(step(begin(1), true, &mut open), (false, false));
-		assert_eq!(step(chunk(1), true, &mut open), (false, false));
-		open.extend([(1, ()), (2, ())]);
-		// Cut half way: both uploads go, one notice.
-		assert_eq!(step(chunk(1), false, &mut open), (true, true));
-		assert!(open.is_empty());
-		assert_eq!(step(chunk(1), false, &mut open), (true, false));
-		assert_eq!(step(chunk(2), false, &mut open), (true, false));
-		// Control is back before the end marker: the rest is still dropped, in silence.
-		assert_eq!(step(chunk(1), true, &mut open), (true, false));
-		assert_eq!(step(end(1), true, &mut open), (true, false));
-		// A new upload is taken.
-		assert_eq!(step(begin(3), true, &mut open), (false, false));
-		assert_eq!(step(end(3), true, &mut open), (false, false));
-		// The end marker is the first thing that arrives without control.
-		open.insert(4, ());
-		assert_eq!(step(end(4), false, &mut open), (true, true));
-		// Started without control: told once each, also when a chunk overtakes the begin.
-		assert_eq!(step(chunk(5), false, &mut open), (true, true));
-		assert_eq!(step(begin(5), false, &mut open), (true, false));
-		assert_eq!(step(end(5), false, &mut open), (true, false));
-		assert_eq!(step(begin(6), false, &mut open), (true, true));
-		// A stray end is no news.
-		assert_eq!(step(end(99), false, &mut open), (true, false));
-		// An old client: every transfer is 0.
-		for _ in 0..2 {
-			assert_eq!(step(begin(0), false, &mut open), (true, true));
-			assert_eq!(step(chunk(0), false, &mut open), (true, false));
-		}
-		assert_eq!(step(chunk(0), true, &mut open), (true, false));
-		assert_eq!(step(begin(0), true, &mut open), (false, false));
-		assert_eq!(step(chunk(0), true, &mut open), (false, false));
-		// Other messages are none of its business.
-		assert_eq!(step(DataMsg::Unpair, false, &mut open), (false, false));
-	}
 
 	#[test]
 	fn a_watching_device_gets_no_control_from_another_session() {

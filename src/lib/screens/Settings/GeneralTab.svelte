@@ -80,6 +80,16 @@
 	// report comes from). The path is shown so it can be found even when no file
 	// manager opens.
 	let logDir = $state('');
+	let received = $state('');
+	$effect(() => {
+		api.receivedFolder().then((p) => (received = p)).catch(() => {});
+	});
+	const pickReceived = (reset: boolean) =>
+		api
+			.pickReceivedFolder(reset)
+			.then((p) => (received = p))
+			.catch((e) => (receivedErr = String(e)));
+	let receivedErr = $state('');
 	if (isTauri) {
 		api.logDirPath()
 			.then((p) => (logDir = p))
@@ -413,6 +423,14 @@
 <div class="srow">
 	<div class="st"><b>{t('settings.touchpadMouse')}</b><span>{t('settings.touchpadMouseDesc')}</span></div>
 	<button class="toggle" aria-label={t('settings.touchpadMouse')} class:on={ui.touchpadAsMouse} aria-pressed={ui.touchpadAsMouse} onclick={() => { ui.touchpadAsMouse = !ui.touchpadAsMouse; saveUi(); }}><span class="knob"></span></button>
+</div>
+<div class="srow">
+	<div class="st">
+		<b>{t('settings.receivedFolder')}</b>
+		<span>{t('settings.receivedFolderDesc')}{#if received} <span class="mono path selectable">{received}</span>{/if}{#if receivedErr} <strong class="restart">· {receivedErr}</strong>{/if}</span>
+	</div>
+	<button class="act" onclick={() => pickReceived(true)}>{t('files.defaultFolder')}</button>
+	<button class="act" onclick={() => pickReceived(false)}>{t('files.changeFolder')}</button>
 </div>
 <div class="subgroup">{t('settings.subDiag')}</div>
 <div class="subdesc">{t('settings.subDiagDesc')}</div>
