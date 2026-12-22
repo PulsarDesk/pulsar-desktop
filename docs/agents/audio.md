@@ -14,8 +14,8 @@ ffmpeg CLI; an installed one is the last fallback, always in stereo.
   `ProcessLoopbackMode::Exclude` and our PID). It taps the app streams *before*
   the endpoint volume and mute, so a host muted or at 0 % still streams full-level
   audio. Measured on the Realtek host muted at 0 %: endpoint loopback = pure
-  silence, process loopback = a test tone at −14 dBFS. Fixed 48 kHz stereo
-  f32 format (5.1 / 7.1 has its own capture, below); Win10 20H1+. A launched game / picked window uses Include mode on
+  silence, process loopback = a test tone at −14 dBFS. 48 kHz f32, in stereo
+  while the output is stereo and in the output's own channels when it has more (below); Win10 20H1+. A launched game / picked window uses Include mode on
   its PID instead. Also used while a host-silent redirect to the virtual sink is
   armed: the host's volume slider is then the sink's, and that sink's endpoint
   loopback neither ignored it (−12 dB at 0.41 → 0.10) nor ran in real time
@@ -62,7 +62,8 @@ ffmpeg CLI; an installed one is the last fallback, always in stereo.
   (`endpoint_pcm.rs`); with one, a Rust thread still pipes PCM into ffmpeg `pipe:0`, which does
   Opus/RTP (with the 85 ms lumps above). Silence-filled so the timeline tracks
   wall-clock.
-- **5.1 / 7.1** (2026-12-22, not run on hardware): see "Surround" below.
+- **A stereo client of a 5.1 / 7.1 output**: see "Stereo from a wide output" below. **A client that
+  asked for 5.1 / 7.1**: see "Surround".
 - **Audio quality** (`StreamReq.audio_quality`, `AudioQuality`): Standard =
   Opus 128 kb/s, High = Opus 320 kb/s, Raw = uncompressed L16 (RTP PT 98, 5 ms
   / 960 B packets, ~1.6 Mb/s) from the in-process encoder; hosts that can send
@@ -115,6 +116,35 @@ ffmpeg CLI; an installed one is the last fallback, always in stereo.
   from the RTP stream whatever encoded it): RS(2+1) over 10 ms Opus, RS(4+2) over 5 ms L16 —
   ~20 ms per block, 50 % parity (+64 kbit/s on Standard). Every desktop host advertises
   `audio_fec`. The mobile host (Kotlin encoder, no forwarder parity) does not send it.
+
+## Stereo from a wide output (Windows, 2026-12-23, tests only: not run on hardware)
+
+A stereo process loopback of an output with more channels (real 5.1 / 7.1, a headset with virtual
+7.1, the virtual sink kept wide by a surround client) is folded down by Windows, 13.6 dB too quiet
+(measured on a 7.1 sink), front channels included. **Every release up to and including the one from
+main `fb4adb5` has this:** its only process loopback asks for two channels.
+
+- `surround_win.rs` now runs every client's sound. More than two channels at the output: process
+  loopback in all of them, `remix.rs` `stereo_routes` makes stereo: front full, centre and surrounds
+  -3 dB, LFE left out (pulsar-core's `downmix_frame`, for any speaker mask). Plain stereo sound gives
+  the very packets a stereo output gives (tested). What adds up past full scale is turned down by the
+  encoder's `Limiter`, which every stream has already: no added delay.
+- **A stereo output stays on pulsar-core's stereo capture**, unchanged. Also a DualSense as the
+  default output (its back pair is haptics).
+- The downmix happens in each capture, before the DualSense `Mux` and the App-sounds mixer. That
+  mixer cuts off at full scale, so remixed captures go through it at 1/8 (`REMIX_SCALE`).
+- **Endpoint loopback** had no quiet fold (`StereoConverter` downmixes itself) but cut loud sums off
+  before the limiter and knew only quad / 5.1 / 7.1; wide endpoints use the same downmix now, with the
+  volume compensation before the sum. A pad as the default output gives its front pair only. The
+  ffmpeg fallback keeps ffmpeg's downmix (same levels, checked).
+- The output is looked at every second as for surround: a changed one is followed after 1 to 2 s with
+  a new capture (sequence jump, a short dip). Until then a newly wide output is still quiet.
+- No capture of every channel: Windows' stereo as before (`no capture of every channel` in the log),
+  not the endpoint loopback, which has the host's volume and Pulsar's own sound in it.
+  `PULSAR_SURROUND_CAPTURE=endpoint` tries it for stereo clients too, `=0` gives the old capture.
+- Not covered: a program playing into another, wide output while the default one is stereo; and a
+  named capture device with 6 or 8 channels, which SDL folds to stereo about as quiet (front x 0.29 /
+  0.21).
 
 ## Surround (5.1 / 7.1)
 
