@@ -38,8 +38,8 @@ the AppImage smoke test stop the release on it. The AppImage smoke test wants H.
 | Package | H.264 | HEVC | AV1 |
 | --- | --- | --- | --- |
 | AppImage (bundled, GStreamer 1.20) | ours, then openh264 | ours, then libde265 | libaom |
-| .deb (x64 and arm64) | plugins-bad (openh264) | plugins-bad (libde265) | plugins-bad (libaom) |
-| .rpm (Fedora, openSUSE) | recommended openh264 plugin | none in the distributions' own repositories | plugins-bad (libaom) |
+| .deb (x64 and arm64) | gst-libav (recommended) or ours, then openh264 | gst-libav or ours, then libde265 | libaom (plugins-bad) |
+| .rpm (Fedora, openSUSE) | gst-libav where it has H.264, else ours | the same | libaom (plugins-bad) |
 | opi5 .deb | the PPA's libavcodec | same | same |
 
 - **Ours** = `libgstpulsarlibav.so` (about 2.4 MB arm64, 3.1 MB x64), built by
@@ -48,9 +48,9 @@ the AppImage smoke test stop the release on it. The AppImage smoke test wants H.
   including 10-bit and 4:4:4; its output was byte-identical to Ubuntu's gst-libav on the test
   streams. It loads into newer GStreamer versions (tried on 1.28).
 - **.deb / .rpm** carry the same file in `/usr/lib/Pulsar/resources/gst-plugins/`, a private folder
-  GStreamer does not search. **Nothing loads it from there yet:** the renderer has to call
-  `gst::Registry::get().scan_path(<exe dir>/gst-plugins)` after `gst::init` when `avdec_h265` is
-  missing. Until then a stock Fedora / openSUSE has no software HEVC at all.
+  GStreamer does not search. The renderer loads it (`gst_probe.rs` `load_private_plugins`) when
+  the system has no `avdec_h264` or no `avdec_h265`. Screenshots do not use it yet
+  (`video_still/linux.rs`), so on a stock Fedora / openSUSE an HEVC screenshot needs ffmpeg.
 - **libde265** decodes 8-bit 4:2:0 only and is too slow for 1080p60 on some machines, so the .deb
   also recommends `gstreamer1.0-libav`.
 - **Frame threads hang** in gst-libav 1.20 + FFmpeg 6.1 (deadlock while draining, about one file

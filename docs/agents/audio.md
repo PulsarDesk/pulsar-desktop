@@ -88,7 +88,7 @@ A second Opus/RTP stream parallel to video. Implementation lives in
   `parec --raw --format=float32le --rate=48000 --channels=2 --latency-msec=10` into the same
   in-process Opus / L16 encoder (`spawn_pulse_audio_linux`), so Linux hosts advertise
   `audio_raw` too. ffmpeg `-f pulse` stays the fallback (surround, no `parec` /
-  pulseaudio-utils, `PULSAR_LINUX_PAREC=0`, or a `parec` that ends without data or delivers
+  pulseaudio-utils (the packages recommend it), `PULSAR_LINUX_PAREC=0`, or a `parec` that ends without data or delivers
   none in 3 s (then killed) — its reader thread starts the fallback itself, under the `procs`
   lock and only for the same stream generation, `process::spawn_tracked_current`; `parec` dies
   with Pulsar like every tracked child) and now reads 10 ms fragments (`-fragment_size 1920
@@ -228,8 +228,9 @@ the session plays). Both default to the system default.
 
 - **Capture:** `mic_capture.rs`, in-process SDL3 recording (s16le 48 kHz mono, 20 ms
   `DataMsg::Audio` chunks — the host side is unchanged). Replaced the ffmpeg (`-f wasapi`,
-  `-f avfoundation :0`) / parecord recorder process, which is now only the fallback when SDL's
-  audio subsystem cannot start (default device only). macOS: `src-tauri/Info.plist` carries
+  `-f avfoundation :0`) / parecord recorder process. A recorder process is now only the fallback
+  when SDL's audio subsystem cannot start (default device only): `parecord` on Linux, an installed
+  ffmpeg on macOS, none on Windows (the mic is then silent, with a log warning). macOS: `src-tauri/Info.plist` carries
   `NSMicrophoneUsageDescription` (merged into the bundle, embedded into the dev binary). A
   hardened-runtime (signed) build would also need the `com.apple.security.device.audio-input`
   entitlement — not added.

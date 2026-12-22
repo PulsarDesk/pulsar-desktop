@@ -11,7 +11,7 @@ why on the viewer (host verdict, first-frame watchdog) and in the app log
 
 | Platform | Host (capture + encode) | Viewer (decode) | Status |
 | --- | --- | --- | --- |
-| Linux x64 (X11 / Wayland) | GStreamer in-process: NVENC, VAAPI, x264 — one-frame probe-validated | pulsar-render: GStreamer VAAPI, NVDEC, software; runtime fallback on zero output | verified (AMD iGPU + NVIDIA hybrid) |
+| Linux x64 (X11 / Wayland) | GStreamer in-process: NVENC, VAAPI, x264 — one-frame probe-validated | pulsar-render: GStreamer VAAPI, NVDEC, software; runtime fallback on zero output | the former FFmpeg path was verified (AMD iGPU + NVIDIA hybrid); the GStreamer path is not yet |
 | Linux ARM64 (Raspberry Pi, Orange Pi / RK3588) | rkmpp (RK3588), x264; KMS zero-copy path optional | pulsar-render: DRM_PRIME zero-copy (rkmpp, v4l2) or software | exercised on RK3588 / Pi during development |
 | Windows x64 | native DXGI + NVENC (SDK-validated), Media Foundation (AMD, Intel); an installed ffmpeg as the fallback chain | pulsar-render: Media Foundation (DXVA) with sync-MFT rebuild | verified on NVIDIA + Intel; AMD via the same probe path |
 | Windows ARM64 (Snapdragon X) | native DXGI + Media Foundation; an installed ffmpeg as the fallback | Media Foundation inbox decoder | best-effort CI build, no test hardware yet |
