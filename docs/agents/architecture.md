@@ -186,7 +186,9 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   its stream requests (`adapt`, `mute_host`) and drops clipboard / file data still queued when
   control goes. A refused file request gets a listing with one notice line (`fs_browse::no_control`);
   the protocol has no refusal for clipboard, launch and reverse direction. A
-  follow-up session that skips the password (pre-auth) inherits it. "Block control" on a PAIRED
+  follow-up session that skips the password (pre-auth) inherits it, and so does any further session
+  of a device while one of its sessions only watches, unless the host user clicks Allow for it
+  (`control::Start`). "Block control" on a PAIRED
   device is stored with its key (`pairing::set_block`, `PairedDevice::blocked`): all its sessions,
   however let in, until the host user allows it (Connections window, Settings → Paired devices)
   or removes the pairing. A client that unpairs itself stays blocked (`left_blocked`). The other

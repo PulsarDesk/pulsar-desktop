@@ -1,6 +1,7 @@
 //! What a client WITHOUT control (`state::has_control`) gets of its requests: the stream itself
 //! as it asked for it, but nothing that changes this machine or hands out its data.
 //!
+//! - [`Start`]: whether a new session is such a client from the start.
 //! - [`limit_stream`]: a stream request loses the parts that act on the host (monitor mode,
 //!   virtual monitor, window size, muting the speakers).
 //! - [`gate_outbound`]: clipboard and file data already queued when control is taken away.
@@ -11,6 +12,35 @@ use std::time::Duration;
 
 use pulsar_core::service::{DataMsg, StreamReq};
 use tokio::sync::mpsc;
+
+use crate::pairing::AuthVia;
+
+/// What decides whether a new session starts without control.
+pub(super) struct Start {
+	/// The host user blocked the control of this paired device: always without.
+	pub blocked: bool,
+	/// "Allow without control" on the popup.
+	pub allowed_to_watch: bool,
+	/// We asked this device to connect back (reverse direction).
+	pub reverse_back: bool,
+	/// Settings → Security → "Start new connections without control".
+	pub setting: bool,
+	pub via: AuthVia,
+	/// The pre-authorization of the device is for watching only.
+	pub preauth_watches: bool,
+	/// The device has a live session without control.
+	pub live_watches: bool,
+}
+
+impl Start {
+	pub(super) fn view_only(&self) -> bool {
+		// A device that may only watch must not get control by opening one more session. The
+		// host user's Allow on the popup is newer than that, so it counts.
+		let inherited = (self.live_watches && self.via != AuthVia::Operator)
+			|| (self.preauth_watches && self.via == AuthVia::PreAuth);
+		self.blocked || self.allowed_to_watch || (!self.reverse_back && (self.setting || inherited))
+	}
+}
 
 /// How often a session looks whether its control changed.
 const POLL: Duration = Duration::from_millis(500);
@@ -140,6 +170,31 @@ pub(super) fn gate_outbound(
 mod tests {
 	use super::*;
 	use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+	#[test]
+	fn a_watching_device_gets_no_control_from_another_session() {
+		use AuthVia::*;
+		let start = |via| Start {
+			blocked: false,
+			allowed_to_watch: false,
+			reverse_back: false,
+			setting: false,
+			via,
+			preauth_watches: false,
+			live_watches: false,
+		};
+		for via in [Unattended, PreAuth, Paired, Password, Operator] {
+			assert!(!start(via).view_only(), "{via:?}: control by default");
+			assert!(Start { blocked: true, reverse_back: true, ..start(via) }.view_only());
+			assert!(Start { allowed_to_watch: true, ..start(via) }.view_only());
+			assert!(Start { setting: true, ..start(via) }.view_only());
+			assert!(!Start { setting: true, live_watches: true, reverse_back: true, ..start(via) }.view_only());
+			// Another pane of it only watches: only a click on Allow gives this one control.
+			assert_eq!(Start { live_watches: true, ..start(via) }.view_only(), via != Operator);
+			// Its last session only watched: a new login counts, the pre-authorization does not.
+			assert_eq!(Start { preauth_watches: true, ..start(via) }.view_only(), via == PreAuth);
+		}
+	}
 
 	fn req() -> StreamReq {
 		serde_json::from_value(serde_json::json!({

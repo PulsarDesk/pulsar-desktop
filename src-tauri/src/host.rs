@@ -1148,18 +1148,18 @@ pub(crate) async fn bring_online(
 						crate::pairing::touch(&app_h, pk, peer_pq.as_ref());
 					}
 				}
-				// Without control from the start: "Allow without control" on the popup, "Start new
-				// connections without control" (Settings → Security), or a follow-up session of a
-				// device that has none now. Not a session this device asked to connect back.
-				// A paired device whose control the host user blocked: always.
+				// Without control from the start? See `control::Start`.
 				let starts_view_only = || {
-					let setting = app_h.state::<AppState>().config.lock().unwrap().start_view_only;
-					let inherited = auth_via == crate::pairing::AuthVia::PreAuth
-						&& peer_pubkey.is_some_and(|k| {
-							crate::auth::preauth::view_only(&k) || crate::state::watches_only(&active, &k)
-						});
-					let blocked = crate::pairing::is_blocked(&app_h, peer_pubkey.as_ref());
-					blocked || approved_view_only || (!reverse_back && (setting || inherited))
+					control::Start {
+						blocked: crate::pairing::is_blocked(&app_h, peer_pubkey.as_ref()),
+						allowed_to_watch: approved_view_only,
+						reverse_back,
+						setting: app_h.state::<AppState>().config.lock().unwrap().start_view_only,
+						via: auth_via,
+						preauth_watches: peer_pubkey.is_some_and(|k| crate::auth::preauth::view_only(&k)),
+						live_watches: peer_pubkey.is_some_and(|k| crate::state::watches_only(&active, &k)),
+					}
+					.view_only()
 				};
 				if approved {
 					crate::auth::throttle::clear(&src);
@@ -1912,7 +1912,8 @@ pub(crate) async fn bring_online(
 							.unwrap()
 							.get(&sid)
 							.map(|ci| (ci.view_only, ci.mode == crate::state::ConnMode::Remote))
-							.unwrap_or((false, true));
+							// Not listed: no control, as for everything else (`state::has_control`).
+							.unwrap_or((true, true));
 						#[cfg(windows)]
 						match ev {
 							InputEvent::PointerRelative { .. } => rel_pointer = true,
@@ -2966,10 +2967,16 @@ pub(crate) async fn bring_online(
 						let ds5_host = ds5_host.clone();
 						move |m| ds5_host.on_data(m)
 					}),
-					// DualSense pad mic (TAG_DS5 media from the client) → the slot's virtual pad.
+					// DualSense pad mic (TAG_DS5 media from the client) → the slot's virtual pad. It is
+					// part of the controller, so it needs control too.
 					on_ds5_media: Box::new({
 						let ds5_host = ds5_host.clone();
-						move |p| ds5_host.on_media(p)
+						let allowed = allowed.clone();
+						move |p| {
+							if allowed() {
+								ds5_host.on_media(p)
+							}
+						}
 					}),
 					// Pairing (PairRequest / Unpair): trust this session's key, after the pairing
 					// popup unless this session proved a password (see `pairing`).
