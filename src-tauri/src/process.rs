@@ -364,7 +364,7 @@ fn probe_ok(mut cmd: std::process::Command) -> bool {
 /// Raw `ffmpeg -encoders` stdout of `ffmpeg`, memoised per binary (the list cannot change while
 /// Pulsar runs). Empty when no ffmpeg CLI runs here — Pulsar no longer bundles one, so every
 /// ffmpeg probe below then has nothing to probe and only the native encoders remain.
-fn ffmpeg_encoders_text(ffmpeg: &str) -> String {
+pub fn ffmpeg_encoders_text(ffmpeg: &str) -> String {
 	use std::collections::HashMap;
 	use std::sync::OnceLock;
 	static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -385,13 +385,20 @@ fn ffmpeg_encoders_text(ffmpeg: &str) -> String {
 	text
 }
 
+/// Whether the ffmpeg CLI `ffmpeg` runs here (it answered `-encoders`). Memoised with the
+/// listing; every ffmpeg spawn of the host asks this (or [`ffmpeg_available`]) first.
+pub fn ffmpeg_runs(ffmpeg: &str) -> bool {
+	!ffmpeg.is_empty() && !ffmpeg_encoders_text(ffmpeg).is_empty()
+}
+
 /// The encoder listing every stream-time decision reads (`pipeline::detect` /
 /// `HwEncoder::available_codecs` / `pipeline::resolve_codec`): the ffmpeg CLI's own
 /// `-encoders` output (when there is one), plus one line per (family, codec) a NATIVE
 /// in-process encoder serves here — Windows NVENC SDK / Media Foundation, macOS VideoToolbox
 /// ([`native_listing`]). So a host with no ffmpeg still resolves `nvenc` / `amf` / `qsv` /
-/// `mediafoundation` / `videotoolbox` and takes its native path. Whether a listed pair really
-/// works stays [`validated_codecs`]'s call.
+/// `mediafoundation` / `videotoolbox` / `software` and takes its native path. Whether a listed
+/// pair really works stays [`validated_codecs`]'s call; what the ffmpeg CLI itself can be asked
+/// to run is [`ffmpeg_encoders_text`].
 pub fn encoders_text(ffmpeg: &str) -> String {
 	#[allow(unused_mut)]
 	let mut text = ffmpeg_encoders_text(ffmpeg);
@@ -420,9 +427,10 @@ const FAMILY_ORDER: [HwEncoder; 9] = [
 
 /// Families a native in-process encoder can serve on this OS (probed by [`native_codecs`]).
 #[cfg(windows)]
-const NATIVE_FAMILIES: &[HwEncoder] = &[HwEncoder::Nvenc, HwEncoder::Amf, HwEncoder::Qsv, HwEncoder::MediaFoundation];
+const NATIVE_FAMILIES: &[HwEncoder] =
+	&[HwEncoder::Nvenc, HwEncoder::Amf, HwEncoder::Qsv, HwEncoder::MediaFoundation, HwEncoder::Software];
 #[cfg(target_os = "macos")]
-const NATIVE_FAMILIES: &[HwEncoder] = &[HwEncoder::VideoToolbox];
+const NATIVE_FAMILIES: &[HwEncoder] = &[HwEncoder::VideoToolbox, HwEncoder::Software];
 #[cfg(not(any(windows, target_os = "macos")))]
 const NATIVE_FAMILIES: &[HwEncoder] = &[];
 
@@ -472,7 +480,7 @@ pub fn vcodec_of(c: pulsar_capture::Codec) -> VCodec {
 
 /// The native capture + encode paths may run (`PULSAR_FFMPEG_CAPTURE` turns them all off).
 #[cfg(any(windows, target_os = "macos"))]
-fn native_capture_on() -> bool {
+pub fn native_capture_on() -> bool {
 	std::env::var_os("PULSAR_FFMPEG_CAPTURE").is_none()
 }
 
@@ -487,10 +495,11 @@ const VENDOR_INTEL: u32 = 0x8086;
 /// (`pulsar_capture::mf_vendor_codecs`): `amf` = the AMD GPU's MFT, `qsv` = the Intel GPU's,
 /// `mediafoundation` = any non-NVIDIA GPU's (the native path drives the capture GPU's MFT,
 /// whatever its vendor — a Qualcomm / ARM host is only this one). The native path is the same
-/// for all three (`host/handlers.rs` `native_mf_wanted`). AV1 only with `av1` (the
-/// `PULSAR_MF_AV1=1` opt-in the stream start honours too). H.264 → HEVC → AV1 order.
+/// for all three (`host/handlers.rs` `native_mf_wanted`). Which vendors get AV1 is the probe's
+/// policy (`pulsar_capture` `mf_probe.rs`: AMD / Intel, Qualcomm only with `PULSAR_MF_AV1=1`).
+/// H.264 → HEVC → AV1 order.
 #[cfg(any(windows, test))]
-fn mf_family_codecs(encoder: HwEncoder, vendors: &[(u32, Vec<pulsar_capture::Codec>)], av1: bool) -> Vec<VCodec> {
+fn mf_family_codecs(encoder: HwEncoder, vendors: &[(u32, Vec<pulsar_capture::Codec>)]) -> Vec<VCodec> {
 	let wanted = |ven: u32| match encoder {
 		HwEncoder::Amf => ven == VENDOR_AMD,
 		HwEncoder::Qsv => ven == VENDOR_INTEL,
@@ -499,7 +508,6 @@ fn mf_family_codecs(encoder: HwEncoder, vendors: &[(u32, Vec<pulsar_capture::Cod
 	};
 	[VCodec::H264, VCodec::H265, VCodec::Av1]
 		.into_iter()
-		.filter(|&c| av1 || c != VCodec::Av1)
 		.filter(|&c| vendors.iter().any(|(ven, cs)| wanted(*ven) && cs.iter().any(|&x| vcodec_of(x) == c)))
 		.collect()
 }
@@ -511,7 +519,9 @@ fn mf_family_codecs(encoder: HwEncoder, vendors: &[(u32, Vec<pulsar_capture::Cod
 /// - Windows NVENC: the NVENC SDK's own codec list (a child process with a deadline,
 ///   [`nvenc_codecs_isolated`]).
 /// - Windows AMF / QSV / Media Foundation: the per-vendor MFT probe ([`mf_family_codecs`]).
+/// - Windows software: Microsoft's software H.264 MFT (`pulsar_capture::mf_software_h264`).
 /// - macOS VideoToolbox: a real `VTCompressionSession` per codec (`pulsar_capture::vt_codecs`).
+///   Software is the same path there: VideoToolbox falls back to its own software encoder.
 #[cfg(windows)]
 pub fn native_codecs(encoder: HwEncoder) -> Option<Vec<VCodec>> {
 	if !native_capture_on() {
@@ -523,9 +533,9 @@ pub fn native_codecs(encoder: HwEncoder) -> Option<Vec<VCodec>> {
 			if std::env::var("PULSAR_NATIVE_MF").is_ok_and(|v| v == "0") {
 				return None;
 			}
-			let av1 = std::env::var("PULSAR_MF_AV1").is_ok_and(|v| v == "1");
-			Some(mf_family_codecs(encoder, pulsar_capture::mf_vendor_codecs(), av1))
+			Some(mf_family_codecs(encoder, pulsar_capture::mf_vendor_codecs()))
 		}
+		HwEncoder::Software => pulsar_capture::mf_software_h264().then(|| vec![VCodec::H264]),
 		_ => None,
 	}
 }
@@ -533,7 +543,7 @@ pub fn native_codecs(encoder: HwEncoder) -> Option<Vec<VCodec>> {
 /// macOS: see the Windows doc above.
 #[cfg(target_os = "macos")]
 pub fn native_codecs(encoder: HwEncoder) -> Option<Vec<VCodec>> {
-	if !native_capture_on() || encoder != HwEncoder::VideoToolbox {
+	if !native_capture_on() || !matches!(encoder, HwEncoder::VideoToolbox | HwEncoder::Software) {
 		return None;
 	}
 	Some(pulsar_capture::vt_codecs().iter().map(|&c| vcodec_of(c)).collect())
@@ -564,8 +574,7 @@ pub fn encoder_wire_id(e: HwEncoder) -> &'static str {
 /// have at least one codec that passes `validated_codecs` — a native probe (Windows NVENC SDK /
 /// Media Foundation MFTs, macOS VideoToolbox) or, for what no native path serves, the cached
 /// one-frame ffmpeg probe (a generic ffmpeg build LISTS h264_nvenc on a GPU-less SBC). Software
-/// ends the list where it can run: Linux always (as before), Windows / macOS only with an ffmpeg
-/// CLI that has libx264 (there is no native software encoder there). This is the ONE source of
+/// ends the list where it can run ([`software_codecs`]). This is the ONE source of
 /// "which families work here": the startup caps, the host's QueryStreamCaps reply and the
 /// stream-time degrade all read it, so a dead family can never be advertised to a client and
 /// then die at spawn.
@@ -595,10 +604,70 @@ pub fn validated_encoders(ffmpeg: &str, vaapi_device: &str) -> Vec<HwEncoder> {
 			ok
 		})
 		.collect();
-	if cfg!(target_os = "linux") || !HwEncoder::Software.available_codecs(&ffmpeg_encoders_text(ffmpeg)).is_empty() {
+	if !software_codecs(ffmpeg).is_empty() {
 		out.push(HwEncoder::Software);
 	}
 	out
+}
+
+/// The codecs this host encodes on the CPU, empty when it cannot: the native software encoder
+/// ([`native_codecs`]: Microsoft's H.264 MFT, VideoToolbox's own fallback), GStreamer's x264enc
+/// on Linux (or the in-process libav engine of a `libav` build), and whatever software encoders
+/// an installed ffmpeg CLI lists (libx264 / libx265 / SVT-AV1 need no probe).
+pub fn software_codecs(ffmpeg: &str) -> Vec<VCodec> {
+	let mut have = native_codecs(HwEncoder::Software).unwrap_or_default();
+	have.extend(HwEncoder::Software.available_codecs(&ffmpeg_encoders_text(ffmpeg)));
+	#[cfg(target_os = "linux")]
+	{
+		if gst_available() && gst_probe(pipeline::gst::GstEncoder::X264, VCodec::H264).is_some() {
+			have.push(VCodec::H264);
+		}
+		if cfg!(feature = "libav") {
+			have.extend(HwEncoder::Software.all_codecs());
+		}
+	}
+	HwEncoder::Software.all_codecs().iter().copied().filter(|c| have.contains(c)).collect()
+}
+
+/// The family to encode `want` with: `encoder` when it can, else the best other family here that
+/// can (`skip` left out). The client's decoder is set up for `want` before the stream starts and
+/// cannot follow another codec, so its codec outranks its encoder pick. `encoder` again when
+/// nothing here encodes it.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn encoder_for_codec(ffmpeg: &str, encoder: HwEncoder, want: VCodec, vaapi_device: &str, skip: &[HwEncoder]) -> HwEncoder {
+	let can = |e: HwEncoder| validated_codecs(ffmpeg, e, vaapi_device).contains(&want);
+	if can(encoder) {
+		return encoder;
+	}
+	validated_encoders(ffmpeg, vaapi_device).into_iter().find(|&e| !skip.contains(&e) && can(e)).unwrap_or(encoder)
+}
+
+/// `PULSAR_MF_AV1=1`: the Media Foundation AV1 encoder counts like any other. Otherwise the one
+/// of an AMD / Intel GPU, which never ran on that hardware, only carries AV1 picked by name.
+#[cfg(windows)]
+fn mf_av1_opted_in() -> bool {
+	std::env::var("PULSAR_MF_AV1").is_ok_and(|v| v == "1")
+}
+
+/// Whether an AV1 stream on this AMD / Intel family goes to an installed ffmpeg (a working
+/// `av1_amf` / `av1_qsv`) ahead of the Media Foundation encoder.
+#[cfg(windows)]
+pub fn av1_prefers_ffmpeg(ffmpeg: &str, encoder: HwEncoder) -> bool {
+	!mf_av1_opted_in()
+		&& matches!(encoder, HwEncoder::Amf | HwEncoder::Qsv)
+		&& ffmpeg_codecs(ffmpeg, encoder, "", |c| c == VCodec::Av1).contains(&VCodec::Av1)
+}
+
+/// Whether `encoder`'s AV1 may be listed for a client's automatic codec pick, which takes AV1
+/// first: any but the untested Media Foundation one.
+#[cfg(windows)]
+pub fn av1_auto_ok(ffmpeg: &str, encoder: HwEncoder) -> bool {
+	match encoder {
+		HwEncoder::Amf | HwEncoder::Qsv | HwEncoder::MediaFoundation => {
+			mf_av1_opted_in() || av1_prefers_ffmpeg(ffmpeg, encoder)
+		}
+		_ => true,
+	}
 }
 
 /// GStreamer encode support (Linux): which gst encoder families ACTUALLY work here,
@@ -703,8 +772,10 @@ fn gst_probe(enc: pipeline::gst::GstEncoder, codec: VCodec) -> Option<GstStack> 
 
 /// Pick a (family, codec) from the validated gst set: an explicit wire-id request
 /// ("rkmpp"/"vaapi"/"nvenc"/"software") binds the family; "auto"/unknown takes the
-/// first validated (PRIORITY order = hardware first). Codec preference degrades
-/// requested → H.264 → first available, mirroring `resolve_codec`.
+/// first validated (PRIORITY order = hardware first). A family that lacks the requested codec
+/// gives way to one that has it (the client's decoder is set up for that codec and cannot
+/// follow another); only then the codec degrades requested → H.264 → first available,
+/// mirroring `resolve_codec`.
 #[cfg(target_os = "linux")]
 pub fn pick_gst(
 	validated: &[(pipeline::gst::GstEncoder, Vec<VCodec>)],
@@ -721,16 +792,13 @@ pub fn pick_gst(
 			codecs.first().copied()
 		}
 	};
-	if let Some(explicit) = pipeline::gst::from_wire_id(enc_pref) {
-		if let Some((enc, codecs)) = validated
-			.iter()
-			.find(|(e, _)| e.wire_id() == explicit.wire_id())
-		{
-			return pick_codec(codecs).map(|c| (*enc, c));
-		}
-	}
-	validated
-		.first()
+	let explicit = pipeline::gst::from_wire_id(enc_pref)
+		.and_then(|x| validated.iter().find(|(e, _)| e.wire_id() == x.wire_id()));
+	explicit
+		.filter(|(_, codecs)| codecs.contains(&want))
+		.or_else(|| validated.iter().find(|(_, codecs)| codecs.contains(&want)))
+		.or(explicit)
+		.or(validated.first())
 		.and_then(|(enc, codecs)| pick_codec(codecs).map(|c| (*enc, c)))
 }
 
@@ -916,16 +984,36 @@ pub(crate) fn settle_vaapi_node(ffmpeg: &str, stream_cfg: &std::sync::Mutex<crat
 /// `h264_nvenc` failed while the native SDK path works, and it passed on GP108 MX cards with no
 /// NVENC silicon at all), Windows AMF / QSV / Media Foundation ask the GPU's MFT, macOS asks
 /// VideoToolbox. The one-frame ffmpeg probe only runs for a family no native path serves here
-/// (or whose native probe found nothing), and only when an ffmpeg CLI exists.
+/// (or whose native probe found nothing), and only when an ffmpeg CLI exists. An AMD / Intel
+/// family adds what only ffmpeg encodes on that GPU (AV1 the MFT does not offer).
 pub fn validated_codecs(ffmpeg: &str, encoder: HwEncoder, vaapi_device: &str) -> Vec<VCodec> {
 	#[cfg(windows)]
 	if encoder == HwEncoder::Nvenc {
 		let _ = vaapi_device;
 		return nvenc_wire_codecs(ffmpeg, &nvenc_codecs_isolated());
 	}
+	if encoder == HwEncoder::Software {
+		return software_codecs(ffmpeg);
+	}
 	#[cfg(any(windows, target_os = "macos"))]
-	if let Some(codecs) = native_codecs(encoder).filter(|c| !c.is_empty()) {
+	if let Some(mut codecs) = native_codecs(encoder).filter(|c| !c.is_empty()) {
+		if matches!(encoder, HwEncoder::Amf | HwEncoder::Qsv) {
+			let extra = ffmpeg_codecs(ffmpeg, encoder, vaapi_device, |c| !codecs.contains(&c));
+			codecs.extend(extra);
+		}
 		return codecs;
+	}
+	ffmpeg_codecs(ffmpeg, encoder, vaapi_device, |_| true)
+}
+
+/// The codecs (of those `wanted` takes) the ffmpeg CLI lists for `encoder` AND encodes one frame
+/// with here. Empty without an ffmpeg.
+fn ffmpeg_codecs(ffmpeg: &str, encoder: HwEncoder, vaapi_device: &str, wanted: impl Fn(VCodec) -> bool) -> Vec<VCodec> {
+	// The ffmpeg CLI's OWN listing: the native lines of `encoders_text` are not ffmpeg's to probe.
+	let mut listed = encoder.available_codecs(&ffmpeg_encoders_text(ffmpeg));
+	listed.retain(|&c| wanted(c));
+	if listed.is_empty() {
+		return listed;
 	}
 	// Windows QSV needs an Intel GPU. Without one the probe can only fail, and on its way it
 	// opens a D3D11 device on whatever GPU is there: on a host whose NVIDIA driver was not
@@ -936,8 +1024,6 @@ pub fn validated_codecs(ffmpeg: &str, encoder: HwEncoder, vaapi_device: &str) ->
 		tracing::debug!("encoder probe: qsv skipped — no Intel GPU");
 		return Vec::new();
 	}
-	// The ffmpeg CLI's OWN listing: the native lines of `encoders_text` are not ffmpeg's to probe.
-	let listed = encoder.available_codecs(&ffmpeg_encoders_text(ffmpeg));
 	listed
 		.into_iter()
 		// Windows Media Foundation AV1 (the Qualcomm X Elite MFT validates since the probe feeds
@@ -1325,7 +1411,7 @@ pub fn resolve_codec_validated(
 
 /// Validate that `chosen` (already name-resolved by `pipeline::resolve`) can ACTUALLY initialize
 /// an encode on this host (Sunshine-style one-frame probe), degrading to the next available
-/// encoder if it can't — ending at `Software` (libx264), which always works. ffmpeg merely
+/// encoder if it can't — ending at `Software`, which the stream start checks itself. ffmpeg merely
 /// *lists* an encoder if it's compiled in (a generic build lists `h264_nvenc` even with no
 /// NVIDIA GPU), so name detection alone picks unusable encoders on machines like an ARM SBC host
 /// (`h264_nvenc` → "Cannot load libcuda.so.1" → no video). On Windows the nvenc verdict comes
@@ -1341,7 +1427,7 @@ pub fn resolve_encoder_validated(
 	let mut available = pipeline::detect(enc_text);
 	let mut cur = chosen;
 	loop {
-		// libx264 is always usable — accept it without a probe (and as the terminal fallback).
+		// The terminal fallback: accepted here, the stream start reports it when nothing encodes.
 		if cur == HwEncoder::Software {
 			return cur;
 		}
@@ -1704,8 +1790,8 @@ pub struct HostGame {
 /// Grab ONE live frame of the host's screen as a small JPEG `data:` URL — the cover for
 /// the built-in "Desktop" game card, so the client shows what it would stream right now.
 /// Native first (`desk_thumb`: GDI / XGetImage / screencapture), 480px wide; only if that
-/// fails, the ffmpeg CLI's screen-capture input (gdigrab/x11grab/avfoundation) when `ffmpeg`
-/// runs at all (nothing bundled any more: a missing binary fails to spawn at once).
+/// fails, the ffmpeg CLI's screen-capture input (gdigrab/x11grab/avfoundation), when one is
+/// installed ([`ffmpeg_runs`]).
 /// Best-effort: returns `None` on any failure (headless/no display/timeout) so the client just
 /// falls back to an icon. Bounded to a few seconds so a wedged grab never stalls the
 /// games-list reply.
@@ -1722,6 +1808,9 @@ pub fn desktop_thumb_data_url(ffmpeg: &str) -> Option<String> {
 	}
 	if let Some(jpg) = crate::desk_thumb::grab_jpeg() {
 		return Some(crate::avatar::data_url(&jpg));
+	}
+	if !ffmpeg_runs(ffmpeg) {
+		return None;
 	}
 	let tmp = std::env::temp_dir().join("pulsar-desk-thumb.jpg");
 	let mut cmd = std::process::Command::new(ffmpeg);
@@ -2515,18 +2604,17 @@ mod native_caps_tests {
 	#[test]
 	fn mf_families_map_vendors_to_wire_families() {
 		let v = vec![(VENDOR_AMD, vec![Codec::H264, Codec::H265, Codec::Av1]), (VENDOR_INTEL, vec![Codec::H264])];
-		assert_eq!(mf_family_codecs(HwEncoder::Amf, &v, false), vec![VCodec::H264, VCodec::H265]);
-		assert_eq!(mf_family_codecs(HwEncoder::Amf, &v, true), vec![VCodec::H264, VCodec::H265, VCodec::Av1]);
-		assert_eq!(mf_family_codecs(HwEncoder::Qsv, &v, true), vec![VCodec::H264]);
+		assert_eq!(mf_family_codecs(HwEncoder::Amf, &v), vec![VCodec::H264, VCodec::H265, VCodec::Av1]);
+		assert_eq!(mf_family_codecs(HwEncoder::Qsv, &v), vec![VCodec::H264]);
 		// Media Foundation = any non-NVIDIA GPU's MFT (the union).
-		assert_eq!(mf_family_codecs(HwEncoder::MediaFoundation, &v, false), vec![VCodec::H264, VCodec::H265]);
+		assert_eq!(mf_family_codecs(HwEncoder::MediaFoundation, &v), vec![VCodec::H264, VCodec::H265, VCodec::Av1]);
 		// A Qualcomm host is Media Foundation only.
 		let q = vec![(QCOM, vec![Codec::H265, Codec::H264])];
-		assert!(mf_family_codecs(HwEncoder::Amf, &q, false).is_empty());
-		assert!(mf_family_codecs(HwEncoder::Qsv, &q, false).is_empty());
-		assert_eq!(mf_family_codecs(HwEncoder::MediaFoundation, &q, false), vec![VCodec::H264, VCodec::H265]);
-		assert!(mf_family_codecs(HwEncoder::Nvenc, &v, true).is_empty());
-		assert!(mf_family_codecs(HwEncoder::MediaFoundation, &[], true).is_empty());
+		assert!(mf_family_codecs(HwEncoder::Amf, &q).is_empty());
+		assert!(mf_family_codecs(HwEncoder::Qsv, &q).is_empty());
+		assert_eq!(mf_family_codecs(HwEncoder::MediaFoundation, &q), vec![VCodec::H264, VCodec::H265]);
+		assert!(mf_family_codecs(HwEncoder::Nvenc, &v).is_empty());
+		assert!(mf_family_codecs(HwEncoder::MediaFoundation, &[]).is_empty());
 	}
 
 	#[test]
@@ -2545,12 +2633,35 @@ mod native_caps_tests {
 		assert_eq!(HwEncoder::MediaFoundation.available_codecs(&text), vec![VCodec::H264, VCodec::Av1]);
 		// VideoToolbox has no AV1 encoder name: never listed.
 		assert_eq!(HwEncoder::VideoToolbox.available_codecs(&text), vec![VCodec::H265]);
-		// No software line: libx264 comes from a real ffmpeg only.
 		assert!(HwEncoder::Software.available_codecs(&text).is_empty());
+		// The native software encoder is H.264 only.
+		let sw = native_listing(&[(HwEncoder::Software, vec![VCodec::H264])]);
+		assert_eq!(pipeline::detect(&sw), vec![HwEncoder::Software]);
+		assert_eq!(HwEncoder::Software.available_codecs(&sw), vec![VCodec::H264]);
 		// Quality-order resolution sees the native families like ffmpeg's.
 		assert_eq!(pipeline::resolve(HwEncoder::Auto, &pipeline::detect(&text)), HwEncoder::Nvenc);
 		assert_eq!(pipeline::resolve(HwEncoder::MediaFoundation, &pipeline::detect(&text)), HwEncoder::MediaFoundation);
 		assert_eq!(pipeline::resolve_codec(HwEncoder::Amf, VCodec::H265, &text), VCodec::H264);
 		assert!(native_listing(&[]).is_empty());
+	}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod pick_gst_tests {
+	use super::pick_gst;
+	use pulsar_core::pipeline::gst::GstEncoder as G;
+	use pulsar_core::pipeline::VCodec as C;
+
+	#[test]
+	fn the_negotiated_codec_outranks_the_encoder_pick() {
+		let v = [(G::Vaapi, vec![C::H264, C::H265]), (G::Nv, vec![C::H264]), (G::X264, vec![C::H264])];
+		assert_eq!(pick_gst(&v, "auto", "h265"), Some((G::Vaapi, C::H265)));
+		assert_eq!(pick_gst(&v, "nvenc", "h264"), Some((G::Nv, C::H264)));
+		assert_eq!(pick_gst(&v, "software", "h264"), Some((G::X264, C::H264)));
+		// Only another family encodes it.
+		assert_eq!(pick_gst(&v, "software", "h265"), Some((G::Vaapi, C::H265)));
+		// Nobody does: the picked family, in H.264.
+		assert_eq!(pick_gst(&v, "nvenc", "av1"), Some((G::Nv, C::H264)));
+		assert_eq!(pick_gst(&[], "auto", "h264"), None);
 	}
 }

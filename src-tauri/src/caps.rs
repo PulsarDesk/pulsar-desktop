@@ -74,18 +74,17 @@ fn codec_id(c: pulsar_core::pipeline::VCodec) -> &'static str {
 
 /// Wayland wire capabilities from the very same validated GStreamer list used
 /// by stream startup. Do not infer support from FFmpeg or the merged UI list.
-/// Returns (codecs, encoders), in the existing preference order.
+/// Returns (codecs, encoders), in the existing preference order. No encoder at all (no
+/// GStreamer, or no plugin that encodes) leaves the encoder list empty: `software` is only
+/// claimed when x264enc validated.
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_stream_caps(
 	gst: &[(pulsar_core::pipeline::gst::GstEncoder, Vec<pulsar_core::pipeline::VCodec>)],
 ) -> (Vec<String>, Vec<String>) {
 	use pulsar_core::pipeline::{gst::GstEncoder, VCodec};
-	let mut encoders: Vec<String> = gst.iter()
+	let encoders: Vec<String> = gst.iter()
 		.filter(|(_, codecs)| !codecs.is_empty())
 		.map(|(e, _)| e.wire_id().to_string()).collect();
-	if encoders.is_empty() {
-		encoders.push("software".into());
-	}
 	let mut codecs = Vec::new();
 	if gst.iter().any(|(e, c)| *e != GstEncoder::X264 && c.contains(&VCodec::H265)) {
 		codecs.push("h265".into());
@@ -131,11 +130,15 @@ mod wayland_stream_caps_tests {
 
 	#[test]
 	fn wayland_stream_caps_conservative_fallback() {
-		for gst in [vec![], vec![(GstEncoder::Nv, vec![])], vec![(GstEncoder::X264, vec![VCodec::H264])]] {
+		// Nothing encodes: H.264 stays the codec to ask for, but no encoder is claimed.
+		for gst in [vec![], vec![(GstEncoder::Nv, vec![])]] {
 			let (codecs, encoders) = wayland_stream_caps(&gst);
 			assert_eq!(codecs, vec!["h264"]);
-			assert_eq!(encoders, vec!["software"]);
+			assert!(encoders.is_empty());
 		}
+		let (codecs, encoders) = wayland_stream_caps(&[(GstEncoder::X264, vec![VCodec::H264])]);
+		assert_eq!(codecs, vec!["h264"]);
+		assert_eq!(encoders, vec!["software"]);
 	}
 }
 
@@ -174,21 +177,24 @@ pub(crate) fn probe_all(app: &AppHandle) -> LocalCaps {
 	let mut encoders: Vec<EncoderCap> = validated
 		.into_iter()
 		.map(|e| {
-			let codecs = if e == pulsar_core::pipeline::HwEncoder::Software {
-				// Software works wherever it is listed (libx264 needs no probe); offer its full set.
-				vec!["h264".to_string(), "h265".to_string(), "av1".to_string()]
-			} else {
-				// Windows NVENC: the NVENC SDK's own per-codec answer (a Kepler/GM107 card does
-				// H.264 only — advertising HEVC there would put HEVC in the client's SDP while the
-				// host degrades the wire to H.264 → permanent black). See `validated_codecs`.
-				crate::process::validated_codecs(&ffmpeg, e, &vaapi)
-					.into_iter()
-					.map(|c| codec_id(c).to_string())
-					.collect()
-			};
+			// Windows NVENC: the NVENC SDK's own per-codec answer (a Kepler/GM107 card does
+			// H.264 only — advertising HEVC there would put HEVC in the client's SDP while the
+			// host degrades the wire to H.264 → permanent black). Software: what this machine's
+			// software encoders really are (`software_codecs`). See `validated_codecs`.
+			let codecs = crate::process::validated_codecs(&ffmpeg, e, &vaapi)
+				.into_iter()
+				.map(|c| codec_id(c).to_string())
+				.collect();
 			EncoderCap {
 				id: crate::process::encoder_wire_id(e).to_string(),
-				backend: if crate::process::native_serves(e) { "native" } else { "ffmpeg" }.to_string(),
+				backend: if crate::process::native_serves(e) {
+					"native"
+				} else if cfg!(target_os = "linux") && !ffmpeg_ok && e == pulsar_core::pipeline::HwEncoder::Software {
+					"gst"
+				} else {
+					"ffmpeg"
+				}
+				.to_string(),
 				codecs,
 			}
 		})

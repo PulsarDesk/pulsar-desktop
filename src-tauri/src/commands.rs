@@ -4,7 +4,6 @@
 
 use pulsar_core::config::Config;
 // Controller reading + rumble are via crate::controllers (SDL3) now, not gilrs.
-use pulsar_core::pipeline::HwEncoder;
 use pulsar_core::service::{
 	decode_data, decode_game_art, gen_password, request_games, request_launch, send_bye, send_game_art_request, DataMsg,
 	GameInfo,
@@ -146,16 +145,12 @@ pub(crate) async fn list_audio_sources(app: AppHandle) -> Vec<String> {
 	#[cfg(windows)]
 	let ffmpeg = crate::process::ffmpeg_available(&app).then(|| ffmpeg_bin(&app));
 	tokio::task::spawn_blocking(move || {
-		// The stored name is consumed by the ffmpeg dshow capture (the WASAPI loopback path
-		// ignores it): with an ffmpeg CLI list its DirectShow names (they can differ from the
-		// endpoint names — WaveIn-era drivers truncate to 31 chars), else the WASAPI capture
-		// endpoints.
+		// Only the ffmpeg dshow capture records a named device (the native capture is the system
+		// mix), so the list is its DirectShow names — and empty without an ffmpeg CLI: a device
+		// offered there would stream the system mix instead (`start_audio_and_mute`).
 		#[cfg(windows)]
 		{
-			match ffmpeg.map(|f| audio_sources_dshow(&f)).filter(|v| !v.is_empty()) {
-				Some(names) => names,
-				None => pulsar_capture::audio_capture_devices(),
-			}
+			ffmpeg.map(|f| audio_sources_dshow(&f)).unwrap_or_default()
 		}
 		#[cfg(target_os = "linux")]
 		{
@@ -170,7 +165,7 @@ pub(crate) async fn list_audio_sources(app: AppHandle) -> Vec<String> {
 	.unwrap_or_default()
 }
 
-/// Windows: enumerate DirectShow audio capture devices via the bundled ffmpeg.
+/// Windows: enumerate DirectShow audio capture devices via an installed ffmpeg.
 /// `ffmpeg -list_devices true -f dshow -i dummy` prints the devices to STDERR; the
 /// audio devices follow a `DirectShow audio devices` header, each on its own line as
 /// a quoted name. We collect those quoted names.
