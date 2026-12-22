@@ -1,9 +1,10 @@
 // Fetch the Windows driver payloads Pulsar bundles + auto-installs:
 //   • Interception   (keyboard capture under ASTER) — interception.dll + installer
 //   • ViGEmBus       (virtual Xbox gamepad on the host)        — installer
-//   • usbip-win2     (virtual wired DualSense on the host: a USB/IP client + vhci
-//     driver that attaches pulsar-core's loopback USB/IP server) — installer for the
-//     TARGET arch only (x64 or arm64; kernel drivers must match the native arch)
+//   • usbip-win2     (virtual wired DualSense on the host: a virtual USB host controller
+//     that attaches pulsar-core's loopback USB/IP server) — the signed inf/sys/cat of its
+//     two drivers, taken out of the official installer (unpack-usbip.py, needs Python 3),
+//     for the TARGET arch only (x64 or arm64; kernel drivers must match the native arch)
 //   • Virtual-Audio-Driver (sinkless render endpoint we redirect to so the host
 //     can stream its audio while staying SILENT, Sunshine-style) — signed
 //     inf/sys/cat, plus nefconw to create the device node + install the driver
@@ -16,8 +17,8 @@
 // Licensing: Interception is LGPL-3.0 for non-commercial use with explicit
 // redistribution rights for the driver + installer (fine for GPLv3 Pulsar).
 // ViGEmBus is BSD-3-Clause. Virtual-Audio-Driver is MIT + MS-PL (signed by the
-// SignPath Foundation); nefcon (NefCon) is BSD-3-Clause. usbip-win2 is GPL-3.0
-// (same license as Pulsar; signed Inno Setup installers). All redistributable.
+// SignPath Foundation); nefcon (NefCon) is BSD-3-Clause. usbip-win2 is BSD-2-Clause
+// (its notice ships as resources/usbip/LICENSE-usbip-win2.txt). All redistributable.
 //
 // Usage: bun scripts/fetch-drivers.mjs [--arch x64|arm64]
 //   --arch picks the per-arch payloads (usbip-win2); default = this machine's arch.
@@ -53,22 +54,11 @@ const VAD_ZIP =
 const NEFCON_ZIP =
 	'https://github.com/nefarius/nefcon/releases/download/v1.17.40/nefcon_v1.17.40.zip';
 
-// usbip-win2 (github.com/vadimgrn/usbip-win2): signed Inno Setup installers, one per
-// arch. Pinned by version + the sha256 GitHub publishes for each release asset. The NSIS
-// hook (installer-hooks.nsh) and pulsar-setup compare USBIP_VERSION against the installed
-// one, so bump the three together (fetch-drivers.mjs, installer-hooks.nsh USBIP_VERSION,
-// crates/pulsar-setup/src/drivers.rs USBIP_VERSION).
-const USBIP_VERSION = '0.9.8.1';
-const USBIP = {
-	x64: {
-		url: `https://github.com/vadimgrn/usbip-win2/releases/download/v.${USBIP_VERSION}/USBip-${USBIP_VERSION}-x64.exe`,
-		sha256: '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a'
-	},
-	arm64: {
-		url: `https://github.com/vadimgrn/usbip-win2/releases/download/v.${USBIP_VERSION}/USBip-${USBIP_VERSION}-arm64.exe`,
-		sha256: 'cab7ff97f79275eeb5c5b8bb2eb3111ff6b6c4eead07d9bec9be5bd1e3a35800'
-	}
-};
+// usbip-win2 (github.com/vadimgrn/usbip-win2): installer URL + sha256 per arch and the
+// sha256 of each driver file inside. The app has the same list
+// (src-tauri/src/usbip_driver/files.rs; a test compares the two).
+const USBIP = JSON.parse(await readFile(join(here, 'usbip-win2.json'), 'utf8'));
+const USBIP_LICENSE = 'LICENSE-usbip-win2.txt';
 
 function targetArch() {
 	const i = process.argv.indexOf('--arch');
@@ -191,30 +181,52 @@ async function fetchNefcon() {
 	}
 }
 
-// Pull the usbip-win2 installer for the target arch into
-// resources/usbip/USBip-<arch>.exe (tauri.windows.conf.json bundles resources/usbip/*).
-// Exactly one file lives there: the other arch's installer is removed so a local
-// arch switch never ships both. A file whose hash does not match is re-downloaded.
+// Python 3 for unpack-usbip.py (LZMA is in its standard library). `python` first: it is what
+// the GitHub runners have; on a PC without Python the name can be a Microsoft Store stub that
+// exits with an error, so each candidate is tried.
+async function python(args) {
+	for (const cmd of [process.env.PYTHON, 'python', 'python3', 'py'].filter(Boolean)) {
+		const works = await new Promise((resolve) => {
+			const p = spawn(cmd, ['-I', '-c', 'import lzma'], { stdio: 'ignore', env: cleanEnv() });
+			p.on('error', () => resolve(false));
+			p.on('exit', (code) => resolve(code === 0));
+		});
+		if (works) return run(cmd, ['-I', ...args]);
+	}
+	throw new Error('unpacking usbip-win2 needs Python 3 (set PYTHON to its path)');
+}
+
+// Put the usbip-win2 driver files for the target arch into resources/usbip/ (listed one by
+// one in tauri.windows.conf.json). Files of the other arch, or an installer an older version
+// of this script left there, are removed. Every file is checked against its pinned hash.
 async function fetchUsbip(arch) {
-	const { url, sha256: want } = USBIP[arch];
-	const dest = join(usbipDir, `USBip-${arch}.exe`);
+	const { installer, sha256: want, files } = USBIP[arch];
 	await mkdir(usbipDir, { recursive: true });
 	for (const f of await readdir(usbipDir)) {
-		if (f !== `USBip-${arch}.exe`) await rm(join(usbipDir, f), { force: true });
+		if (f !== USBIP_LICENSE && !(f in files)) await rm(join(usbipDir, f), { force: true });
 	}
-	if ((await exists(dest)) && (await sha256(dest)) === want) {
-		process.stdout.write(`usbip-win2 ${USBIP_VERSION} ${arch}: present, sha256 ok
-`);
+	const complete = async () => {
+		for (const [f, hash] of Object.entries(files)) {
+			const p = join(usbipDir, f);
+			if (!(await exists(p)) || (await sha256(p)) !== hash) return false;
+		}
+		return true;
+	};
+	if (await complete()) {
+		process.stdout.write(`usbip-win2 ${USBIP.version} ${arch}: present, sha256 ok\n`);
 		return;
 	}
-	await download(url, dest);
-	const got = await sha256(dest);
-	if (got !== want) {
-		await rm(dest, { force: true });
-		throw new Error(`usbip-win2 ${arch} sha256 mismatch: got ${got}, want ${want}`);
+	const work = join(tmpdir(), `pulsar-usbip-${Date.now()}`);
+	try {
+		const exe = join(work, 'installer.bin');
+		await download(installer, exe);
+		const got = await sha256(exe);
+		if (got !== want) throw new Error(`usbip-win2 ${arch} sha256 mismatch: got ${got}, want ${want}`);
+		await python([join(here, 'unpack-usbip.py'), arch, exe, usbipDir]);
+	} finally {
+		await rm(work, { recursive: true, force: true });
 	}
-	process.stdout.write(`  sha256 ok (${got})
-`);
+	if (!(await complete())) throw new Error(`usbip-win2 ${arch}: files missing after unpacking`);
 }
 
 async function main() {

@@ -148,6 +148,7 @@ mod winalpha;
 mod pairing;
 mod pkg_update;
 mod update_guard;
+mod usbip_driver;
 mod util;
 mod viewer;
 
@@ -262,6 +263,11 @@ pub fn firewall_cli(add: bool) -> i32 {
 		let _ = add;
 		0
 	}
+}
+
+/// `pulsar --usbip-setup` / `--usbip-remove` / `--usbip-status` (see usbip_driver/mod.rs).
+pub fn usbip_cli(args: &[String]) -> Option<i32> {
+	usbip_driver::cli(args)
 }
 
 /// `pulsar --probe-nvenc` (see `process::nvenc_codecs_isolated`): prints `nvenc <codecs>`.
@@ -566,6 +572,8 @@ pub fn run() {
 			// one decision instead of a prompt per program; ours before the app goes online.
 			#[cfg(windows)]
 			crate::firewall::setup(app.handle());
+			#[cfg(windows)]
+			crate::usbip_driver::startup();
 			// macOS: the same for an ENABLED Application Firewall (one admin prompt per version).
 			#[cfg(target_os = "macos")]
 			crate::firewall_mac::setup(app.handle());
@@ -875,6 +883,8 @@ pub fn run() {
 			set_controller_emulation,
 			set_controller_rumble,
 			set_ds5_settings,
+			usbip_driver::usbip_driver_status,
+			usbip_driver::usbip_driver_repair,
 			set_ds5_headset_volume,
 			set_disabled_controllers,
 			test_controller_rumble,

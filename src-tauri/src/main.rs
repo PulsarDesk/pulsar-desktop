@@ -101,11 +101,18 @@ fn main() {
 	}
 	// `pulsar --firewall-setup` / `--firewall-remove`: the installer runs these elevated (one
 	// UAC prompt) to allow / remove Pulsar's programs in Windows Firewall, then exits.
-	if args.iter().any(|a| a == "--firewall-setup") {
-		std::process::exit(pulsar_tauri::firewall_cli(true));
-	}
-	if args.iter().any(|a| a == "--firewall-remove") {
-		std::process::exit(pulsar_tauri::firewall_cli(false));
+	// Together with a `--usbip-*` flag both run, for one UAC prompt; the exit code is that one's.
+	let firewall = if args.iter().any(|a| a == "--firewall-setup") {
+		Some(pulsar_tauri::firewall_cli(true))
+	} else if args.iter().any(|a| a == "--firewall-remove") {
+		Some(pulsar_tauri::firewall_cli(false))
+	} else {
+		None
+	};
+	// `pulsar --usbip-setup [--repair]` / `--usbip-remove` (`--check`: only say if there is
+	// something to do) / `--usbip-status`: the virtual DualSense driver, see usbip_driver.
+	if let Some(code) = pulsar_tauri::usbip_cli(&args).or(firewall) {
+		std::process::exit(code);
 	}
 	// `pulsar --probe-nvenc`: ask the NVENC SDK which codecs this GPU encodes, print, exit.
 	// Run as a child by the encoder probe so a GPU that hangs the SDK can't hang the app.

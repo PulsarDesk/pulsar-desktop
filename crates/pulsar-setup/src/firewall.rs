@@ -32,36 +32,33 @@ pub fn rules_present(dir: &Path) -> bool {
 	}
 }
 
-/// Run `dir\pulsar.exe <flag>` elevated (UAC) and wait. `Err` = declined / failed.
-pub fn run_elevated(dir: &Path, flag: &str) -> Result<(), String> {
+/// Run `dir\pulsar.exe <flags>` elevated (one UAC prompt) and wait. Its exit code; 1223 when the
+/// prompt was declined, -1 when it could not be started. Several flags = one prompt for all.
+pub fn run_elevated(dir: &Path, flags: &[&str]) -> i32 {
 	#[cfg(windows)]
 	{
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		let exe = dir.join("pulsar.exe");
 		if !exe.is_file() {
-			return Err("pulsar.exe is missing".into());
+			return -1;
 		}
 		let script = format!(
-			"try {{ $p = Start-Process -Wait -PassThru -WindowStyle Hidden -Verb RunAs -FilePath '{}' -ArgumentList '{}' }} catch {{ exit 1223 }}; exit $p.ExitCode",
+			"try {{ $p = Start-Process -Wait -PassThru -WindowStyle Hidden -Verb RunAs -FilePath '{}' -ArgumentList {} }} catch {{ exit 1223 }}; exit $p.ExitCode",
 			exe.display().to_string().replace('\'', "''"),
-			flag
+			flags.iter().map(|f| format!("'{f}'")).collect::<Vec<_>>().join(",")
 		);
-		let status = std::process::Command::new("powershell")
+		std::process::Command::new("powershell")
 			.args(["-NoProfile", "-NonInteractive", "-Command", &script])
 			.creation_flags(CREATE_NO_WINDOW)
 			.status()
-			.map_err(|e| e.to_string())?;
-		match status.code() {
-			Some(0) => Ok(()),
-			Some(1223) => Err("admin rights were declined".into()),
-			Some(c) => Err(format!("exit code {c}")),
-			None => Err("unknown error".into()),
-		}
+			.ok()
+			.and_then(|s| s.code())
+			.unwrap_or(-1)
 	}
 	#[cfg(not(windows))]
 	{
-		let _ = (dir, flag);
-		Ok(())
+		let _ = (dir, flags);
+		0
 	}
 }

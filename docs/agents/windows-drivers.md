@@ -20,21 +20,22 @@ Both are **bundled and auto-installed** (GPLv3 build is license-clear):
 - **Virtual DualSense** (pulsar-core `input::ds5`): **usbip-win2** — see below.
 
 **Bundling:** `interception.dll` ships next to the exe; the NSIS installer runs
-the Interception + ViGEmBus + usbip-win2 silent installers (elevated) with a "restart
-required" notice. Payloads fetched by `scripts/fetch-drivers.mjs` into
+the Interception + ViGEmBus silent installers and `pulsar.exe --usbip-setup` (elevated) with a
+"restart required" notice. Payloads fetched by `scripts/fetch-drivers.mjs` into
 `src-tauri/resources/` (`bun scripts/fetch-drivers.mjs [--arch x64|arm64]`; default = this
 machine's arch). Every payload must also be listed under `bundle.resources` in
 `tauri.windows.conf.json`, or Tauri never copies it into `$INSTDIR` and the hook's
 `IfFileExists` silently skips it. (Until 2026-11-11 `ViGEmBus_Setup.exe` was fetched but not listed, so no NSIS
 install ever ran it. `install-interception.exe` is still neither extracted nor listed: the
 Interception step is a no-op, see the umbrella `windows-input-plan.md`.) For a plain `cargo check`/`build`, zero-byte stubs at the
-listed paths are enough (`resources/usbip/` needs at least one file, e.g. an empty
-`USBip-x64.exe`, because the glob must match).
+listed paths are enough (for `resources/usbip/usbip2_*` too; a build with stubs says "driver
+files changed" and installs nothing).
 
 **Uninstall policy:** Pulsar's uninstallers (NSIS and `pulsar-setup --uninstall`) remove
-none of the drivers (Interception, ViGEmBus, Virtual-Audio-Driver, usbip-win2). They are
-shared system components with their own uninstallers, and removing a kernel driver another
-app uses would break it.
+none of the drivers (Interception, ViGEmBus, Virtual-Audio-Driver): shared system components,
+and removing a kernel driver another app uses would break it. Exception: usbip-win2, which has
+no uninstaller when Pulsar installed it. Both uninstallers offer to remove it (default: no),
+and only when Pulsar installed it and nothing else uses it (below).
 
 ## usbip-win2 (virtual wired DualSense on the host)
 
@@ -45,40 +46,71 @@ DualSense (`input/ds5/{usbip,device,virtual_pad}.rs`); usbip-win2's vhci driver 
 so Windows sees a genuine USB `VID_054C&PID_0CE6` device. Design: pulsar-core
 `docs/dualsense.md`.
 
-**Where the host uses it:** `pulsar_core::input::ds5::attach::locate` looks for
-`%ProgramFiles%\USBip\usbip.exe`, then `usbip.exe` on `PATH`, and runs
-`usbip attach -r 127.0.0.1 -b <busid>` / `detach` (elevated process). Desktop
-`src-tauri/src/ds5/host.rs::available()` advertises `FEAT_DS5` only when that lookup
-succeeds, so a host without usbip-win2 just does not offer the virtual DualSense.
+**Where the host uses it:** `pulsar_core::input::ds5::attach` talks to the driver directly
+(IOCTLs, `vhci_win.rs`; no `usbip.exe`, no C runtime needed). It does so only with the driver
+version it knows, **0.9.8.1**. With another version of an installed official usbip-win2 it runs
+that one's `%ProgramFiles%\USBip\usbip.exe`, as before. `ds5/host.rs::available()` advertises
+`FEAT_DS5` only when one of the two works.
 
-**Version:** **0.9.8.1** (github.com/vadimgrn/usbip-win2), signed Inno Setup installers
-`USBip-0.9.8.1-x64.exe` / `USBip-0.9.8.1-arm64.exe`. `fetch-drivers.mjs` pins URL + the
-sha256 GitHub publishes, fetches ONLY the target arch into `resources/usbip/USBip-<arch>.exe`
-(deletes the other arch's file) and fails on a hash mismatch. `tauri.windows.conf.json`
-bundles `resources/usbip/*`. CI passes `${{ matrix.fetch_args }}` (`--arch arm64` for the
-cross-built ARM64 job). Bump the version in three places together: `fetch-drivers.mjs`
-(`USBIP_VERSION` + both sha256), `installer-hooks.nsh` (`USBIP_VERSION`),
-`crates/pulsar-setup/src/drivers.rs` (`USBIP_VERSION`).
+**What ships:** the two signed driver packages of usbip-win2 0.9.8.1, byte for byte, in
+`resources/usbip/` (0.25 MB; its own installer is 26 MB on x64, 19 MB on arm64), plus its licence:
 
-**Install (only when missing or older):** both installers read `DisplayVersion` from the Inno
-uninstall key `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{199505b0-b93d-4521-a8c7-897818e0205a}_is1`
-(64-bit view). Missing key + no `%ProgramFiles%\USBip\usbip.exe` → install; key older than
-the bundled version → install; otherwise skip. A `usbip.exe` without the key (manual or
-source install) is left alone. Command: `USBip-<arch>.exe /VERYSILENT /SUPPRESSMSGBOXES
-/NORESTART /SP- /NOICONS /COMPONENTS=main,client /TASKS=vcredist`. The flags skip the
-GUI (`wusbip.exe`), SDK and PDB components, so the `desktopicon` task (tied to `gui`) never
-runs, and `/NOICONS` (the script sets `AllowNoIcons=yes`) skips the Start-menu group; `main`
-and `client` are `fixed`, `vcredist` is kept because `usbip.exe` needs the VC++ runtime (no reboot was needed on the test PC; the generic restart notice covers it).
-- **NSIS** (`installer-hooks.nsh`, perMachine, already elevated): picks the file by the
-  NATIVE arch (`${IsNativeARM64}` / `${IsNativeAMD64}`). A kernel driver must match the
-  native arch, so an x64 Pulsar on an ARM64 PC finds no matching file and skips. Runs on
-  updates too, but the version check makes that a no-op until the bundled version changes.
-- **pulsar-setup** (per-user, no UAC for the app itself, `src/drivers.rs`): after the files,
-  shortcuts and registry entry, the interactive install runs the bundled installer through
-  its OWN UAC prompt (`Start-Process -Verb RunAs`), progress line "Sanal DualSense sürücüsü
-  (usbip-win2)…". A declined prompt or failure never fails the Pulsar install. The headless
-  `/S` path never runs it (no surprise UAC prompt). CI copies `resources/usbip/USBip-*.exe`
-  into the setup payload.
+- `usbip2_ude.{inf,sys,cat}`: the virtual USB host controller, device `ROOT\USBIP_WIN2\UDE`.
+- `usbip2_filter.{inf,sys,cat}`: a filter on every USB 3 hub (`USB\ROOT_HUB30`). Needed:
+  without it the pad's sound device (haptics, speaker, mic) does not work.
+
+`fetch-drivers.mjs` downloads the official installer of the target arch, checks its sha256 and
+runs `scripts/unpack-usbip.py` (Python 3, standard library). That never runs the installer: it
+unpacks the one block with the drivers and checks each file's sha256. All pins are in
+`scripts/usbip-win2.json`; `src-tauri/src/usbip_driver/files.rs` has the file hashes again and a
+test compares the two. The app checks the hashes at run time.
+
+**Installing** (`src-tauri/src/usbip_driver/`: `plan.rs` decides, pure; `win.rs` does):
+`pulsar.exe --usbip-setup [--repair]`, `--usbip-remove`, `--usbip-status`. With `--check` the
+first two only answer (no elevation): exit code 100 = there is something to do. The other codes
+are `Outcome::code`. Rules:
+
+- An official usbip-win2 (its uninstall key `{199505b0-b93d-4521-a8c7-897818e0205a}_is1` or
+  `usbip.exe` in `%ProgramFiles%\USBip`) or a controller another program made: never changed.
+- Our own driver there: nothing, also when it does not answer. A newer bundled version replaces
+  it when nothing is attached; "Repair driver" reinstalls it when it does not work.
+- Nothing there: install, unless Windows runs from a USB disk (or the disk type can't be read:
+  VHD boot, some RAID drivers), Windows is older than 1903, or the files are for another arch.
+  With the filter on its hubs, a Windows on a USB disk may not start any more (upstream #201).
+- Steps: copy the files into a new folder only administrators can write (a per-user install
+  folder is writable for the user); check the hashes and Microsoft's signature on both catalogs
+  (the arm64 `.sys` files have no signature of their own, the catalog covers them); `pnputil
+  /add-driver` for both; install the filter (Windows restarts the USB hubs: mouse and keyboard
+  can stop for a second or two); create the controller device; put the driver on it; wait until
+  it answers. A failure takes the new device away again.
+- What was installed is written to `HKLM\SOFTWARE\Pulsar\UsbipDriver`: version, device id, the
+  `oemNN.inf` names with their hashes (only packages that were not there before), and a log of
+  the last run (`--usbip-status` prints it; the setupapi lines are in it).
+- Removing: our device, then our packages (`pnputil /delete-driver … /uninstall`, never
+  `/force`), each only if its INF still has the recorded hash. Kept while a pad is attached, or
+  when an official usbip-win2, another controller or another Pulsar install (its firewall rule
+  tells) needs it.
+- The official installer run next to ours leaves two controllers, which its `usbip.exe`
+  refuses. An elevated Pulsar removes its own one at the next start.
+- Everything has a time limit (6 minutes in all). No reboot is ever started: 3010 = "works after
+  the next restart", said in plain words.
+
+**Callers:** NSIS (`installer-hooks.nsh`, already elevated) runs the setup on installs and
+updates and deletes the old bundled `USBip-*.exe`; its uninstaller asks (never in an update or a
+silent / passive uninstall). pulsar-setup (`src/drivers.rs`) runs `--check` first and then the
+driver and the firewall rules behind ONE UAC prompt; `/S` never prompts, so it skips the driver.
+A declined prompt or a failure never fails the Pulsar install. Settings › Controllers ›
+DualSense shows a row with "Repair driver" when the driver does not work. pulsar-setup has
+English and Turkish texts only; the NSIS sentences are English like the rest of that hook.
+
+**A new usbip-win2 version:** new pins (the block is the last `zlb\x1a` in the installer, the
+files follow each other in the order of `sizes`; `callTransform` is true for x64), `files.rs`,
+the structure layouts in pulsar-core `vhci_win.rs` against the tag's `include/usbip/vhci.h`, and a
+test on real hardware. Its own `usbip.exe` needs nothing from us.
+
+**C runtime:** the official installer also brought the Visual C++ runtime, which pulsar-render,
+pulsar-sysagent and pulsar-update imported. They now link it statically (`static_vcruntime` in
+their `build.rs`, as tauri-build does for pulsar.exe), so none of our programs needs it.
 
 **Windows Firewall (both installers):** Windows asks "allow access?" once per program that
 listens (pulsar, pulsar-render, and an ffmpeg if one is bundled — releases no longer ship
@@ -87,7 +119,7 @@ per program, named `Pulsar (<file>)` and scoped to its path: `pulsar.exe --firew
 `--firewall-remove` (`src-tauri/src/firewall.rs`, needs elevation). NSIS runs them in its
 post-install / pre-uninstall hooks (already elevated). pulsar-setup checks the rule
 (`netsh … show rule`, no elevation needed) and when it is missing runs the app through ONE UAC
-prompt (`src/firewall.rs`); the headless `/S` path skips it. An elevated app also re-checks at
+prompt (`src/firewall.rs`, shared with the driver); the headless `/S` path skips it. An elevated app also re-checks at
 startup. Rules are per path, so the per-user installs of several Windows users on one PC each
 keep their own rule; removal deletes only this install's.
 Linux (ufw/firewalld, LAN discovery only) and macOS (Application Firewall, one admin prompt):
@@ -97,9 +129,9 @@ Linux (ufw/firewalld, LAN discovery only) and macOS (Application Firewall, one a
 owns TCP 3240 on dev machines. Our server binds an ephemeral loopback port and passes it with
 `--tcp-port` (pulsar-core `attach.rs`), so the two do not conflict; both can stay installed.
 
-**Altyapı/lisans:** usbip-win2 is **GPL-3.0** (same license as Pulsar), signed by its
-author; redistributing its unmodified installer is compatible with GPLv3 Pulsar (the source
-is the upstream GitHub release).
+**Licence:** usbip-win2 is **BSD-2-Clause**; its notice ships as
+`resources/usbip/LICENSE-usbip-win2.txt`. The driver packages are signed by Microsoft
+("Windows Hardware Compatibility Publisher"), so they must stay unchanged.
 
 **In-app updates (Windows):** the updater runs the NSIS installer **quietly**
 (`plugins.updater.windows.installMode: "quiet"`), so no installer wizard appears. Right

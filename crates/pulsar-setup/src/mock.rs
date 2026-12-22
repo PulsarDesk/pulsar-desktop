@@ -23,6 +23,10 @@ pub struct Mock {
 	pub running: bool,
 	/// `--mock-no-payload`: the dev build without an embedded payload.
 	pub no_payload: bool,
+	/// `--mock-driver=<exit code>`: how the virtual DualSense driver setup ended.
+	pub driver_note: Option<crate::drivers::Note>,
+	/// `--mock-driver-removable`: the uninstall offers to remove the driver.
+	pub driver_removable: bool,
 	/// `--mock-at=<screen>`: open straight on a screen (design review / screenshots).
 	pub at: Option<At>,
 }
