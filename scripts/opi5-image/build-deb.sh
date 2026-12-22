@@ -2,9 +2,10 @@
 # Build the Pulsar .deb that goes into the Orange Pi 5B image.
 #
 # It must be built on arm64 Ubuntu 22.04 with the Rockchip multimedia PPA, the same userland
-# the image ships: pulsar-render then links that PPA's FFmpeg 6 (libavcodec60), which carries
-# the rkmpp hardware decoders. The generic linux-arm64 release links Ubuntu's own libavcodec58
-# (no rkmpp) and carries a separate rkmpp renderer variant instead (scripts/rkmpp/); this
+# the image ships: pulsar-render is built with its libavcodec backend (`--no-default-features
+# --features libav`) and links that PPA's FFmpeg 6 (libavcodec60), which carries the rkmpp
+# hardware decoders. The generic linux-arm64 release decodes through GStreamer (no rkmpp) and
+# carries a separate rkmpp renderer variant instead (scripts/rkmpp/); this
 # build links the PPA's ffmpeg directly and ships no variant. A board that installs the .deb needs
 # that PPA's libavcodec60 too (the image has it; elsewhere: add the PPA, `apt install
 # libavcodec60`).
@@ -41,7 +42,7 @@ if [ "${INSTALL_DEPS:-0}" = 1 ]; then
 	# Same build deps as the release workflow's Linux job, minus the cross-distro AppImage bits.
 	$sudo apt-get install -y --no-install-recommends \
 		libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
-		patchelf libudev-dev libmpv-dev libxkbcommon-dev \
+		patchelf python3 dpkg-dev libudev-dev libxkbcommon-dev \
 		ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
 		libavdevice-dev libavfilter-dev clang libclang-dev \
 		libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
@@ -88,17 +89,26 @@ if [ -n "${PULSAR_UPDATER_ENDPOINT:-}" ]; then
 		console.log("updater endpoint ->", c.plugins.updater.endpoints[0]);
 	'
 fi
-cargo build --release -p pulsar-render
+cargo build --release -p pulsar-render --no-default-features --features libav
+# Not the GStreamer renderer by mistake: it would decode in software on the board.
+# (Captured first, like the decoder list above: no SIGPIPE under pipefail.)
+needed="$(readelf -d target/release/pulsar-render)"
+grep -q 'NEEDED.*libavcodec' <<<"$needed" ||
+	{ echo "build-deb: pulsar-render does not link libavcodec" >&2; exit 1; }
+# The .deb must depend on the libraries this renderer links (libavcodec60 & co. of the PPA).
+# --shlibs-only: without the GStreamer plugin packages the generic x64 .deb requires.
+deps="$(mktemp --suffix=.json)"
+python3 scripts/deb/runtime-dependencies.py --shlibs-only --output "$deps" target/release/pulsar-render
 # The bundle ships the renderer next to the app (tauri.linux.conf.json). No ffmpeg: the app
 # uses the system one (the board image installs the PPA's; the .deb recommends it) only as a
 # fallback.
 mkdir -p src-tauri/resources
 cp target/release/pulsar-render src-tauri/resources/pulsar-render
 if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-	bun run tauri build --bundles deb
+	bun run tauri build --bundles deb --config "$deps"
 else
 	# No signing key (a local build, the manual image workflow): skip the updater signature,
 	# which tauri otherwise demands once the config carries a public key.
-	bun run tauri build --bundles deb --config '{"bundle":{"createUpdaterArtifacts":false}}'
+	bun run tauri build --bundles deb --config "$deps" --config '{"bundle":{"createUpdaterArtifacts":false}}'
 fi
 ls -l target/release/bundle/deb/*.deb
