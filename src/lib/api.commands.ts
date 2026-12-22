@@ -39,7 +39,7 @@ export type NetDetail = {
 		tx_mbps: number | null;
 	} | null;
 };
-import type { FsEntry, LocalCaps } from './api.types';
+import type { FsEntry, LocalCaps, TransferList, TransferSide } from './api.types';
 import type { FoundGame, GameInfo, LanDevice, PenSample, PlayInfo, RemoteSources, ScannedApp, TouchSample, WindowInfo } from './api.types';
 import { invoke } from './api.invoke';
 import { withLanNames } from './lanName';
@@ -647,18 +647,28 @@ export const api = {
 	/** Host → client: reply to a connected SESSION's chat (routed by session id so
 	 * two panes from one client device get the reply on the right pane). */
 	hostSendChat: (sid: number, text: string) => invoke<void>('host_send_chat', { sid, text }),
-	/** Client → host: send a file (raw bytes, chunked + saved on the host). */
-	sendFile: (id: number, name: string, data: number[]) =>
-		invoke<void>('send_file', { id, name, data }),
-	/** Client → host: send a local file by its HOME-relative path (file panel's
-	 * "send" — Rust streams it from disk, the webview never reads the bytes). */
-	sendFilePath: (id: number, path: string) => invoke<void>('send_file_path', { id, path }),
+	/** Client: send files and folders by their full paths (dropped on a window). `dest`: the
+	 * host's folder as its listing names it, '' = its folder for received files. Resolves to the
+	 * transfer's id; how it goes comes as `transfer` events. */
+	transferSend: (id: number, paths: string[], dest: string) => invoke<string>('transfer_send', { id, paths, dest }),
+	/** Client: pick files (or folders) in the system's dialog and send them. False = cancelled. */
+	transferPick: (id: number, folder: boolean, dest: string) => invoke<boolean>('transfer_pick', { id, folder, dest }),
+	/** Client: send a file or folder of the panel's local side, by its HOME-relative path. */
+	sendFilePath: (id: number, path: string, dest = '') => invoke<string>('send_file_path', { id, path, dest }),
+	/** The copies with the device of a session, oldest first. */
+	transferList: (side: TransferSide, session: number) => invoke<TransferList>('transfer_list', { side, session }),
+	transferAction: (side: TransferSide, session: number, id: string, action: 'pause' | 'resume' | 'cancel' | 'show' | 'remove') =>
+		invoke<void>('transfer_action', { side, session, id, action }),
+	/** The folder received files go to (its full path). */
+	receivedFolder: () => invoke<string>('received_folder'),
+	/** Pick another folder for received files, or go back to the usual one; resolves to the one in use. */
+	pickReceivedFolder: (reset = false) => invoke<string>('pick_received_folder', { reset }),
 	/** Client → host: list a host directory ("" = the host user's HOME). The reply
 	 * arrives asynchronously as the `fs-entries` event (see onFsEntries). */
 	fsList: (id: number, path: string) => invoke<void>('fs_list', { id, path }),
-	/** Client → host: download the host file at this HOME-relative path — streamed
-	 * back over the session and saved in the received-files folder (`file-recv` event). */
-	fsGet: (id: number, path: string) => invoke<void>('fs_get', { id, path }),
+	/** Client: get a file or folder of the host by its HOME-relative path, into the local folder
+	 * `into` ('' = the folder for received files). Resolves to the transfer's id. */
+	fsGet: (id: number, path: string, folder = false, into = '') => invoke<string>('fs_get', { id, path, folder, into }),
 	/** List a LOCAL directory for the file panel's left pane (same shape + the
 	 * same HOME jail as the remote listing; "" = this user's HOME). */
 	localLs: (path: string) => invoke<FsEntry[]>('local_ls', { path }),

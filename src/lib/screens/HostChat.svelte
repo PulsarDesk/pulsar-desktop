@@ -7,7 +7,7 @@
 	import { copyText, onClipboardIn, onFileRecv } from '#lib/api.js';
 	import { t } from '#lib/i18n.svelte.js';
 
-	type Toast = { id: number; kind: 'clip' | 'file' | 'fileFail'; peer: string; text: string; copied?: boolean };
+	type Toast = { id: number; kind: 'clip' | 'file' | 'fileFail'; peer: string; text: string; folder?: string; copied?: boolean };
 	let toasts = $state<Toast[]>([]);
 	let toastSeq = 0;
 	function pushToast(toast: Omit<Toast, 'id'>) {
@@ -18,11 +18,6 @@
 	function dismiss(id: number) {
 		toasts = toasts.filter((x) => x.id !== id);
 	}
-
-	// file-recv also fires on the CLIENT when its own file-manager download lands
-	// (peer = play id, e.g. "3") — the Files panel already flashes for those, so only
-	// device-id-keyed events (real host-side receives) belong in these toasts.
-	const isDeviceId = (p: string) => /^\d{9}$/.test(p.replace(/\s/g, '')) || /[.:]/.test(p);
 
 	$effect(() => {
 		// Dead-flag guard (same as Connections/Connecting): a listen() resolving AFTER
@@ -38,8 +33,7 @@
 			pushToast({ kind: 'clip', peer: e.peer, text: e.text });
 		}).then(track);
 		onFileRecv((e) => {
-			if (!isDeviceId(e.peer)) return;
-			pushToast({ kind: e.ok ? 'file' : 'fileFail', peer: e.peer, text: e.name });
+			pushToast({ kind: e.ok ? 'file' : 'fileFail', peer: e.peer, text: e.name, folder: e.folder });
 		}).then(track);
 		return () => {
 			dead = true;
@@ -67,7 +61,7 @@
 						<div class="tprev mono selectable">{toa.text.slice(0, 80)}</div>
 					{:else if toa.kind === 'file'}
 						<div class="ttitle">{t('host.fileRecv', { peer: toa.peer, name: toa.text })}</div>
-						<div class="tprev">{t('host.fileSaved')}</div>
+						<div class="tprev">{t('host.fileSaved', { folder: toa.folder ?? '' })}</div>
 					{:else}
 						<div class="ttitle">{t('host.fileFailed', { peer: toa.peer, name: toa.text })}</div>
 					{/if}

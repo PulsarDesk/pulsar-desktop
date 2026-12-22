@@ -9,6 +9,7 @@
 	import Modal from '#lib/Modal.svelte';
 	import GameForm from '#lib/screens/Games/GameForm.svelte';
 	import FolderScan from '#lib/screens/Games/FolderScan.svelte';
+	import DropCover from '#lib/DropCover.svelte';
 	import { api, onFileDrop } from '#lib/api.js';
 	import { gameStore, removeGame, isBuiltin, ensureSteamDefault, addGame, DESKTOP_ID, type Game } from '#lib/games.svelte.js';
 	import type { GameDraft } from '#lib/screens/Games/GameForm.svelte';
@@ -39,6 +40,7 @@
 
 	// ---- drag & drop: an .exe / shortcut dropped anywhere on this screen adds it ----
 	let dragging = $state(false);
+	let root = $state<HTMLElement>();
 	async function dropped(paths: string[]) {
 		const drafts = (await Promise.all(paths.map((p) => api.inspectGameFile(p).catch(() => null)))).filter(
 			(d): d is GameDraft => !!d
@@ -93,6 +95,8 @@
 		let off: (() => void) | undefined;
 		let gone = false;
 		void onFileDrop((kind, paths) => {
+			// Behind a session tab this screen is only hidden: those files are for the session.
+			if (!root?.getClientRects().length) return;
 			dragging = kind === 'over';
 			if (kind === 'drop') void dropped(paths);
 		}).then((u) => (gone ? u() : (off = u)));
@@ -103,7 +107,7 @@
 	});
 </script>
 
-<section class="hero" class:has-art={!!selArt || (!!sel && isSteam(sel))} class:steam={!selArt && !!sel && isSteam(sel)}>
+<section bind:this={root} class="hero" class:has-art={!!selArt || (!!sel && isSteam(sel))} class:steam={!selArt && !!sel && isSteam(sel)}>
 	{#if selArt}<img class="backdrop" src={selArt} alt="" decoding="async" />{:else if sel && isSteam(sel)}<img class="steam-mark hero-mark" src="/steam.svg" alt="" />{/if}
 	<div class="shade"></div>
 	<div class="hero-body">
@@ -187,9 +191,7 @@
 <GameForm bind:open={openForm} bind:fill={fillForm} bind:isOpen={formOpen} {dragging} />
 
 {#if dragging && !formOpen}
-	<div class="dropcover" aria-hidden="true">
-		<div class="dropcard"><Icon name="download" size={30} />{t('games.dropAdd')}</div>
-	</div>
+	<DropCover text={t('games.dropAdd')} />
 {/if}
 
 <style>
@@ -485,31 +487,6 @@
 		margin: 0;
 		transform: translateY(-50%);
 		opacity: 0.9;
-	}
-	/* Files dragged over the screen: the whole screen is the drop target. */
-	.dropcover {
-		position: fixed;
-		inset: 0;
-		z-index: 50;
-		display: grid;
-		place-items: center;
-		background: rgb(0 0 0 / 0.35);
-		pointer-events: none;
-		animation: fade 120ms var(--ease);
-	}
-	.dropcard {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 12px;
-		padding: 34px 48px;
-		border: 2px dashed var(--accent);
-		border-radius: var(--r-lg);
-		background: var(--surface);
-		color: var(--text);
-		font-size: 17px;
-		font-weight: 600;
-		box-shadow: 0 20px 50px rgb(0 0 0 / 0.3);
 	}
 	.empty {
 		text-align: center;

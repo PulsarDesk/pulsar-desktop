@@ -2,7 +2,7 @@
 // prompts, and the client-side play telemetry stream. Re-exported by `api.ts`.
 
 import { isTauri, mockInputActivity } from './api.invoke';
-import type { AuthPrompt, DataText, FileBegin, FileRecv, FsEntries, HostDisplay, LocalCaps, SessionEvent } from './api.types';
+import type { AuthPrompt, DataText, FileRecv, FsEntries, HostDisplay, LocalCaps, SessionEvent, TransferEvent } from './api.types';
 import type { CallState, PulsarToast } from './types';
 
 async function listenTo<T>(event: string, cb: (e: T) => void): Promise<() => void> {
@@ -148,17 +148,14 @@ export const onHostChat = (cb: (e: DataText) => void) => listenTo<DataText>('hos
 export const onClipboardIn = (cb: (e: DataText) => void) => listenTo<DataText>('clipboard', cb);
 /** Client: the host pushed clipboard text. */
 export const onDataClip = (cb: (e: DataText) => void) => listenTo<DataText>('data-clip', cb);
-/** Host: an inbound file transfer finished. Also fires on the CLIENT when a
- * file-manager download lands (`peer` = play id as string then). */
+/** Host: files from a client arrived, or did not. */
 export const onFileRecv = (cb: (e: FileRecv) => void) => listenTo<FileRecv>('file-recv', cb);
 /** Toast window: the full list of Pulsar notices whenever it changes. */
 export const onToasts = (cb: (list: PulsarToast[]) => void) => listenTo<PulsarToast[]>('toasts', cb);
 /** A session's voice call changed (either side; `call.rs`). */
 export const onCallState = (cb: (s: CallState) => void) => listenTo<CallState>('call-state', cb);
-/** Client: the host started streaming a file-manager download (FileBegin received).
- * Used to cancel the short wall-clock timeout so the concurrency slot isn't released
- * while the transfer is legitimately in flight. `peer` = play id as string. */
-export const onFileBegin = (cb: (e: FileBegin) => void) => listenTo<FileBegin>('file-begin', cb);
+/** A copy moved on: about twice a second while it runs, and at every change of its state. */
+export const onTransfer = (cb: (e: TransferEvent) => void) => listenTo<TransferEvent>('transfer', cb);
 /** Client: a host directory listing arrived for the file panel (the reply to
  * `api.fsList`; `id` = play id, `path` = the echoed HOME-relative path). */
 export const onFsEntries = (cb: (e: FsEntries) => void) => listenTo<FsEntries>('fs-entries', cb);

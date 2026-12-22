@@ -128,7 +128,9 @@ export interface SessionStats {
  * reserved for remote delete/rename). Clicking opens `path`'s folder with it selected. */
 export type PulsarToast = {
 	id: number;
-	/** `kbd-perm`: macOS input capture needs the Accessibility permission (click = settings).
+	/** `file-out`: a copy to `peer` is through; `file-stop`: one stopped (`note` = why). A click
+	 * opens the Files window (host: Connections).
+	 * `kbd-perm`: macOS input capture needs the Accessibility permission (click = settings).
 	 * `pad-off`: a client controller got no virtual pad on this host (`name` = the cause).
 	 * `input-off`: a client's mouse / keyboard cannot reach this host (`name` = the cause;
 	 * click = fix it where possible: macOS Accessibility, Linux uinput udev rule).
@@ -145,6 +147,8 @@ export type PulsarToast = {
 		| 'file-in'
 		| 'file-del'
 		| 'file-mod'
+		| 'file-out'
+		| 'file-stop'
 		| 'kbd-perm'
 		| 'pad-off'
 		| 'pq-off'
@@ -165,6 +169,8 @@ export type PulsarToast = {
 	path: string | null;
 	/** Call cards: wall-clock ms the phase began (the talk timer). */
 	since?: number;
+	/** File notices: why a copy stopped (`xfer.r.<note>`), or `left_out` when some files were. */
+	note?: string;
 };
 
 /** A session's voice call (`call-state` event / `call_states`). */

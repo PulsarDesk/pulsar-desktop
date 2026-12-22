@@ -53,7 +53,9 @@
 				: 'phone'
 			: k === 'file-in'
 			? 'download'
-			: k === 'file-del'
+			: k === 'file-out'
+			? 'upload'
+			: k === 'file-del' || k === 'file-stop'
 				? 'x'
 				: k === 'kbd-perm'
 					? 'keyboard'
@@ -118,7 +120,7 @@
 				if (e.key === 'Enter' || e.key === ' ') api.toastOpen(n.id).catch(() => {});
 			}}
 		>
-			<span class="ic" class:del={n.kind === 'file-del' || n.kind === 'pq-off' || n.kind === 'guess-2fa' || n.kind === 'pad-off' || n.kind === 'input-off' || n.kind === 'call-missed' || n.kind === 'call-declined' || n.kind === 'call-noanswer'}><Icon name={icon(n.kind)} size={16} /></span>
+			<span class="ic" class:del={n.kind === 'file-del' || n.kind === 'file-stop' || n.kind === 'pq-off' || n.kind === 'guess-2fa' || n.kind === 'pad-off' || n.kind === 'input-off' || n.kind === 'call-missed' || n.kind === 'call-declined' || n.kind === 'call-noanswer'}><Icon name={icon(n.kind)} size={16} /></span>
 			<div class="txt">
 				{#if n.kind === 'chat-in'}
 					<div class="ttl">{n.peer || t('toast.chat-in')}</div>
@@ -126,6 +128,10 @@
 				{:else if n.kind.startsWith('call-') || n.kind === 'connected'}
 					<div class="ttl">{t(`toast.${n.kind}`)}</div>
 					<div class="nm">{n.peer || t('home.remoteDevice')}</div>
+				{:else if n.kind === 'file-out' || n.kind === 'file-stop' || n.note === 'left_out'}
+					<div class="ttl">{t(`toast.${n.kind}`)}{n.peer ? ` · ${n.peer}` : ''}</div>
+					<div class="nm">{n.name}</div>
+					{#if n.note}<div class="sub">{n.note === 'left_out' ? t('toast.leftOut') : t(`xfer.r.${n.note}`)}</div>{/if}
 				{:else}
 					<div class="ttl">{t(`toast.${n.kind}`)}</div>
 					<div class="nm" class:wrap={n.kind === 'pad-off' || n.kind === 'pq-off' || n.kind === 'guess-2fa' || n.kind === 'input-off' || n.kind === 'input-on'}>{n.kind === 'kbd-perm' ? t('toast.kbd-perm-body') : n.kind === 'guess-2fa' ? t('toast.guess-2fa-body', { n: n.name }) : n.name}</div>
