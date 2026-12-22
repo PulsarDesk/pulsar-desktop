@@ -3148,6 +3148,14 @@ pub(super) fn make_on_stream(
 				super::linux_av1::report(&stats_out, &app_h, &peer, sid, crate::i18n::wire("host.av1Failed").to_string());
 				return;
 			}
+			if let Some(msg) = other_codec_error(&req, (!validated.is_empty()).then_some(gcodec)) {
+				cap_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				if let Some(old) = cap_slot.lock().unwrap().take() {
+					tokio::spawn(old.stop());
+				}
+				super::linux_av1::report(&stats_out, &app_h, &peer, sid, msg);
+				return;
+			}
 			// NVIDIA: the NVENC SDK encoder on the portal's raw frames (reference-frame
 			// invalidation on a client-reported loss); pulsar-core falls back to the gst encoder
 			// on the same portal session when it cannot be built.
@@ -3939,6 +3947,14 @@ pub(super) fn make_on_stream(
 					&& crate::process::ffmpeg_available(&app_h)
 					&& crate::process::resolve_codec_validated(&ffmpeg, encoder, c, &cfg.vaapi_device) == c
 			};
+			// No encoder here has the negotiated codec any more, and an installed ffmpeg has none in
+			// hardware either: the client moves on by this error.
+			if let Some((_, got)) = picked.filter(|_| !libav_engine) {
+				if let Some(msg) = other_codec_error(&req, Some(got)).filter(|_| !want.is_some_and(&ff_hw)) {
+					super::linux_av1::report(&stats_out, &app_h, &peer, sid, msg);
+					return;
+				}
+			}
 			if want_gst {
 				tracing::info!(
 					families = hw.len(),
@@ -3992,11 +4008,11 @@ pub(super) fn make_on_stream(
 						// monitor and primary-at-(0,0) stay on the fast zero-copy KMS path.
 						let kms_region_safe =
 							region.map_or(true, |(x, y, _, _)| x == 0 && y == 0);
-						// A window grab never takes KMS (that is the whole scanout), nor does a
-						// scaled stream (the scanout reaches the encoder at its own size).
+						// A window grab never takes KMS (that is the whole scanout). The scanout
+						// reaches the encoder at its own size: a smaller requested size is not
+						// applied here, since the copying capture costs far more than the pixels.
 						let kms = kms_mode
 							&& win_xid.is_none()
-							&& size.is_none()
 							&& genc == pipeline::gst::GstEncoder::Mpp
 							&& crate::process::kms_encode_ok(genc, gcodec)
 							&& kms_region_safe;
@@ -5459,6 +5475,18 @@ fn no_encoder_message(tried: &[&str], codec: pipeline::VCodec, h264_works: bool)
 		" Update the graphics driver on the host, or install ffmpeg there."
 	});
 	m
+}
+
+/// The error for a Linux stream whose best encoder (`got`; `None` = there is none) has another
+/// codec than the negotiated one: the client's decoder cannot follow, the picture would stay
+/// black. `None` = nothing is wrong.
+#[cfg(target_os = "linux")]
+fn other_codec_error(req: &pulsar_core::service::StreamReq, got: Option<pipeline::VCodec>) -> Option<String> {
+	let want = pipeline::VCodec::from_wire(&req.codec).filter(|w| Some(*w) != got)?;
+	let h264_works = got == Some(pipeline::VCodec::H264)
+		&& (req.decode_codecs.is_empty()
+			|| req.decode_codecs.iter().any(|c| codec_from_str(c) == pipeline::VCodec::H264));
+	Some(no_encoder_message(&[], want, h264_works))
 }
 
 /// The encoder family a native capture encoder is shown as.

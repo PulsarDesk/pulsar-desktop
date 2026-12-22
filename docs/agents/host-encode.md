@@ -203,8 +203,8 @@ caps answer, the settings list and the stream start use the same order.
     A recovery flip / dead child / host-ordered restart restarts it. A real live control for
     KMS would need the privileged child to only capture and hand DMABufs to an in-process
     encoder (`unixfdsink`/`unixfdsrc`, gst ≥ 1.24) — the Pi's gst 1.20 has no such element.
-    KMS also stays primary-CRTC only (a non-primary monitor takes `ximagesrc`), and a stream
-    smaller than the monitor takes `ximagesrc` too (the scanout is not scaled).
+    KMS also stays primary-CRTC only (a non-primary monitor takes `ximagesrc`), and it
+    streams the monitor's own size whatever the client asked for (the scanout is not scaled).
   - **Host-ordered restarts** (every OS): the display-mode watcher, the window watcher and the
     keyframe-by-restart in `on_nack` re-issue the stored request through
     `host::send_host_restart`, which raises `host_restart`; `make_on_stream` then skips every
@@ -256,7 +256,7 @@ caps answer, the settings list and the stream start use the same order.
   last resort. Each family tries its elements in order (`GstEncoder::elements`: the Intel
   low-power ones first, NVENC by GStreamer version) and streams with the first one that encodes
   (`process::gst_fragment`). `va` and `vaapi` share a wire id and one is listed: `va`, unless it
-  only works on the system's GStreamer while `vaapi` runs in-process (`gst_twin_wins`).
+  lacks H.264 / HEVC in-process and `vaapi` has it (`gst_twin_wins`).
   `process::linux_encoders` adds what the NVENC SDK encodes to the NVIDIA family; the caps
   answer and the stream start both read that list. An NVIDIA pick goes through the NVENC SDK
   frame path ("Wayland" under "Linux NVENC SDK" below).
@@ -372,7 +372,7 @@ CLI cannot be asked for one) and no RFI. Now `make_on_stream` starts the native 
   monitor are advertised only when the GPUs with one encode nothing.
 - **Size limits** (`encode/limits.rs`, untested): NVENC tells its largest width, height and block
   count, and a larger picture is scaled down in its own shape. Media Foundation has no such query:
-  a refused size is tried again inside 4096x2304, 3840x2160 and 1920x1080. The label says
+  a refused size is tried again (not for AV1 on Qualcomm) inside 4096x2304, 3840x2160 and 1920x1080. The label says
   "2304p (encoder limit)". NVENC's rate limit is only logged. A client on "auto" takes HEVC (8192)
   before H.264 anyway; only an H.264 pick is scaled. Linux does not check the size: an H.264
   picture past 4096 fails in NVENC and falls through the order.
