@@ -403,6 +403,26 @@ fn cache_get(key: &str) -> Option<MonSource> {
 	})
 }
 
+/// The cached verdicts for the app's hardware report, oldest first: (GPU pair + mode, winner).
+/// Reads the cache file only; nothing is measured.
+pub fn measured_paths() -> Vec<(String, String)> {
+	cache_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_measured(&t)).unwrap_or_default()
+}
+
+/// `1002:1638@1f0…>10de:249c@20… 1920x1200@120<TAB>wgc<TAB>…` → (`1002:1638>10de:249c
+/// 1920x1200@120`, `wgc`): the driver versions are left out, the report names them already.
+fn parse_measured(text: &str) -> Vec<(String, String)> {
+	text.lines()
+		.filter_map(|l| {
+			let mut f = l.split('\t');
+			let (key, winner) = (f.next()?, MonSource::parse(f.next()?)?);
+			let (gpus, mode) = key.split_once(' ')?;
+			let gpus: Vec<&str> = gpus.split('>').map(|g| g.split('@').next().unwrap_or(g)).collect();
+			Some((format!("{} {mode}", gpus.join(">")), winner.name().to_string()))
+		})
+		.collect()
+}
+
 /// Persist a verdict off the capture thread (file I/O never runs on the pacing path).
 pub(crate) fn store_async(key: String, winner: MonSource, results: Vec<(MonSource, Score)>) {
 	let detail = results
@@ -453,6 +473,12 @@ mod tests {
 		let dxgi = Score { p50_us: 3000, p90_us: 3300 };
 		let wgc = Score { p50_us: 3300, p90_us: 3500 };
 		assert_eq!(decide(&[(MonSource::Wgc, wgc), (MonSource::Dxgi, dxgi)]), MonSource::Dxgi);
+	}
+
+	#[test]
+	fn the_report_reads_the_cached_verdicts() {
+		let text = "1002:1638@1f0011>10de:249c@20000f17ce 1920x1200@120\twgc\twgc tick p50 2.40\nbroken line\n";
+		assert_eq!(parse_measured(text), vec![("1002:1638>10de:249c 1920x1200@120".to_string(), "wgc".to_string())]);
 	}
 
 	#[test]

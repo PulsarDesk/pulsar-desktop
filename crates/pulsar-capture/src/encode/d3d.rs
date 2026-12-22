@@ -336,6 +336,37 @@ pub(super) unsafe fn device_vendor_id(device: &ID3D11Device) -> Option<u32> {
 	Some(desc.VendorId)
 }
 
+/// One hardware GPU as DXGI names it (see `gpu_adapters`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapter {
+	pub name: String,
+	pub vendor_id: u32,
+	pub device_id: u32,
+}
+
+/// The hardware GPUs in adapter order, for the app's hardware report. Enumeration only, like
+/// [`hardware_gpu_vendors`]: no device is created.
+pub(crate) fn hardware_gpu_adapters() -> Vec<GpuAdapter> {
+	let mut out = Vec::new();
+	// SAFETY: plain DXGI enumeration on a factory owned by this function.
+	unsafe {
+		let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
+		let mut i = 0u32;
+		while let Ok(adapter) = factory.EnumAdapters1(i) {
+			i += 1;
+			let Ok(desc) = adapter.GetDesc1() else { continue };
+			// WARP / Microsoft Basic Render, as in `mf_probe::hardware_vendors`.
+			if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.VendorId == 0x1414 {
+				continue;
+			}
+			let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+			let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_string();
+			out.push(GpuAdapter { name, vendor_id: desc.VendorId, device_id: desc.DeviceId });
+		}
+	}
+	out
+}
+
 /// PCI vendor ids of the hardware GPUs in this machine (0x10DE NVIDIA, 0x1002 AMD, 0x8086
 /// Intel), in adapter order; the software (WARP) adapter is left out. Enumeration only — no
 /// device is created, so it answers at once even while a driver is not responding.
