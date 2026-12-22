@@ -101,12 +101,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # libmpv-dev: pulsar-tauri links libmpv on Linux (single-surface renderer);
-      # libxkbcommon-dev: layout-aware key forwarding; libav*-dev: pulsar-render's
-      # ffmpeg-sys-next; libegl1-mesa-dev + libx11-dev: pulsar-render's khronos-egl +
+      # No libav*-dev / libmpv-dev on purpose: nothing in the default build links FFmpeg or
+      # libmpv (issue #24), and without the headers nothing can start to by accident.
+      # libxkbcommon-dev: layout-aware key forwarding; libgstreamer*-dev: pulsar-core and
+      # pulsar-render; libegl1-mesa-dev + libx11-dev: pulsar-render's khronos-egl +
       # x11; the libasound2-dev … libdbus-1-dev cluster: pulsar-tauri's sdl3-sys is
       # build-from-source, so CMake compiles SDL3 here and needs its build deps.
-      - name: Install Linux deps (Tauri 2 / webkit2gtk-4.1 + gilrs + mpv + renderer + SDL3)
+      - name: Install Linux deps (Tauri 2 / webkit2gtk-4.1 + gilrs + renderer + SDL3)
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
@@ -116,9 +117,7 @@ jobs:
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
-            patchelf libudev-dev libmpv-dev libxkbcommon-dev \
-            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
-            libavdevice-dev libavfilter-dev \
+            patchelf libudev-dev libxkbcommon-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libegl1-mesa-dev libx11-dev \
             libasound2-dev libpulse-dev \
@@ -169,8 +168,8 @@ jobs:
           mkdir -p src-tauri/resources
           cp "$BIN" "src-tauri/resources/pulsar-render${EXT}"
 
-      # linux-arm64 only: the Rockchip renderer variant. The generic arm64 bundles link Ubuntu's
-      # libavcodec58 (no rkmpp), so an RK3588 board decoded in software unless it ran the opi5
+      # linux-arm64 only: the Rockchip renderer variant. The generic arm64 bundles decode through
+      # GStreamer (no rkmpp), so an RK3588 board decoded in software unless it ran the opi5
       # .deb. scripts/rkmpp/build-rkmpp-render.sh builds Rockchip MPP + a minimal
       # ffmpeg-rockchip (pinned SHAs) into a private prefix, builds pulsar-render against it
       # (own target dir) and stages resources/pulsar-render-rkmpp + resources/pulsar-rkmpp/*.
@@ -258,7 +257,7 @@ jobs:
           '
 
       # AppImage: the binary links libgstreamer 1.20 (pulsar-core's in-process Wayland
-      # capture) and linuxdeploy bundles it, but NO plugins — and a distro's newer plugins
+      # capture and pulsar-render) and linuxdeploy bundles it, but NO plugins — and a distro's newer plugins
       # can't load into the old core, so on every non-Debian Wayland host the pipeline had
       # no elements and the viewer stayed black. Bundle the plugins the pipelines use
       # (pulsar-core pipeline/gst.rs) from this 22.04 runner and gst-launch/gst-inspect
@@ -277,13 +276,17 @@ jobs:
           SRC="/usr/lib/$MA/gstreamer-1.0"
           DST="$RUNNER_TEMP/gst-plugins"
           mkdir -p "$DST"
-          for p in coreelements videoconvert videotestsrc pipewire x264 videoparsersbad rtp udp vaapi; do
+          # ximagesrc + videoscale (+ videorate for PULSAR_DAMAGE=1): X11 hosts, which encode in
+          # GStreamer now that the app links no libav.
+          for p in coreelements videoconvert videoscale videorate videotestsrc ximagesrc pipewire \
+            x264 videoparsersbad rtp udp vaapi; do
             cp "$SRC/libgst$p.so" "$DST/"
           done
           cp "$SRC/libgstnvcodec.so" "$DST/" || echo "no nvcodec plugin on $MA"
           echo "GSTREAMER_PLUGINS_DIR=$DST" >> "$GITHUB_ENV"
-          # libjack is on linuxdeploy's excludelist, yet libavdevice/libmpv link it — a host
-          # without JACK couldn't even start the app. Pulsar never talks to JACK, so ship it.
+          # libjack is on linuxdeploy's excludelist, yet a bundled library that links it would
+          # keep the app from starting on a host without JACK (libavdevice / libmpv did, while
+          # the app linked them). Pulsar never talks to JACK, so ship it.
           # (libva stays bundled; main.rs::appimage_host_libs swaps in the host's at start.)
           JACK="$(readlink -f "/usr/lib/$MA/libjack.so.0")"
           cat > "$RUNNER_TEMP/appimage.conf.json" <<EOF
@@ -390,7 +393,7 @@ jobs:
         run: echo "::warning title=pulsar-render-rkmpp::Bundling with the Rockchip renderer variant failed; the linux-arm64 bundles were rebuilt without it. See the 'Build app bundles' step log."
 
       # The AppImage must start and stream on distros other than the 22.04 it was built on:
-      # run its `--selftest` (bundled gst encode, pulsar-render libs; an ffmpeg CLI is optional) in clean
+      # run its `--selftest` (bundled gst encode, pulsar-render with a working H.264 decoder) in clean
       # containers — once without libva/libjack (bundled copies) and once with them.
       # A FAIL here stops the release before anything is published.
       - name: Smoke-test the AppImage on other distros
@@ -484,7 +487,7 @@ jobs:
 
   # 2b. The Orange Pi 5 build: a .deb on Ubuntu 22.04 arm64 linked against the Rockchip
   #     multimedia PPA's ffmpeg (rkmpp hardware decoding) — the generic linux-arm64 bundles
-  #     link Ubuntu's own ffmpeg and decode in software on the board. Its updater points at
+  #     decode through GStreamer, in software on the board unless their rkmpp variant runs. Its updater points at
   #     its own channel (latest-opi5.json), so a board never "updates" to the generic build.
   #     Best effort: a failure here doesn't hold the release back.
   opi5:
