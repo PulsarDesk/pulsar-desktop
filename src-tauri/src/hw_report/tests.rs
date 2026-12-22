@@ -41,6 +41,15 @@ const POISON: &[&str] = &[
 	"Serial Number: PF3XYZ99",
 	"s/n PF3XYZ99",
 	"device {4d36e968-e325-11ce-bfc1-08002be10318}",
+	"flag -I/home/zeynep/secret/include and -L/home/zeynep/secret/lib",
+	"cannot open file:///home/zeynep/secret/a",
+	r"cannot open \\?\C:\Users\zeynep.k\secret\a.bin",
+	r"cannot open \\?\UNC\ZEYNEP-PC\secret\a.bin",
+	r"cannot open C:\Users\ZEYNEP~1.K\AppData\a.bin",
+	"user=zeynep;host=ZEYNEP-PC;display=zeynep-pc:0",
+	"zeynep's machine, _zeynep_, (Zeynep)",
+	"peer 192.168.50.20. Retry",
+	"session peer-123456789 and id:123456789.",
 ];
 
 const SECRETS: &[&str] = &[
@@ -184,6 +193,36 @@ fn common_names_stay_in_fields_and_go_from_messages() {
 	// Driver versions look like IPv4 addresses.
 	assert_eq!(s.field("32.0.15.6094"), "32.0.15.6094");
 	assert_eq!(s.field("31.0.101.2"), "31.0.101.2");
+}
+
+/// A name that is also a word of our own tags must not match in them again and again.
+#[test]
+fn tags_are_not_scrubbed_again() {
+	let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+	let s = Scrubber::new(&[], &v(&["user", "path"]), &v(&["host"]));
+	assert_eq!(s.message("user at host, /opt/x and http://a.b"), "<user> at <host>, <path> and <url>");
+	assert_eq!(s.message("[user] <User>"), "[<user>] <<user>>");
+	assert_eq!(Scrubber::new(&[], &v(&["Home"]), &[]).field("Windows 11 Home 24H2"), "Windows 11 Home 24H2");
+}
+
+/// The Turkish dotted and dotless i in every case, composed or not.
+#[test]
+fn names_with_a_turkish_i_are_removed() {
+	let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+	for name in ["İnci", "inci", "INCI", "i\u{307}nci", "Işıl", "ışıl", "IŞIL"] {
+		let s = Scrubber::new(&[], &v(&[name]), &[]);
+		assert_eq!(s.field(&format!("for {name}.")), "for <user>.", "{name}");
+	}
+	let s = Scrubber::new(&[], &v(&["İnci"]), &[]);
+	assert_eq!(s.message("İNCİ inci Inci"), "<user> <user> <user>");
+}
+
+/// The folder can carry an older name than the account.
+#[test]
+fn the_home_folder_name_is_removed_too() {
+	let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+	let s = Scrubber::new(&v(&[r"C:\Users\zeynep", "/home/oldname/"]), &v(&["other"]), &[]);
+	assert_eq!(s.message("for zeynep and Oldname"), "for <user> and <user>");
 }
 
 /// Empty names must not turn into a rule that matches everywhere.

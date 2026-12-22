@@ -14,11 +14,14 @@ const HOME: char = '\u{1}';
 /// about the user, and are removed from a [`Scrubber::message`] like any other name.
 const COMMON: &[&str] = &[
 	"admin", "air", "amd", "android", "apple", "arc", "arch", "archlinux", "bazzite", "cachyos", "core", "debian", "deck",
-	"desktop", "elite", "fedora", "gaming", "geforce", "gpu", "intel", "iris", "laptop", "linux", "mac", "manjaro", "max", "mini",
+	"desktop", "elite", "fedora", "gaming", "geforce", "gpu", "home", "intel", "iris", "laptop", "linux", "mac", "manjaro", "max", "mini",
 	"mint", "nixos", "nvidia", "opensuse", "orange", "orangepi", "pc", "pi", "plus", "pro", "pulsar", "qualcomm", "radeon",
 	"raspberry", "raspberrypi", "rockchip", "ryzen", "server", "snapdragon", "steamdeck", "super", "system", "titan", "ubuntu",
 	"ultra", "user", "windows", "workstation",
 ];
+
+/// What the rules put in: a name that is one of these words ("user", "mac") must not match there.
+const TAGS: &[&str] = &["user", "host", "path", "url", "account", "id", "mac", "ip", "removed"];
 
 pub(super) struct Scrubber {
 	/// Home directories, longest first.
@@ -58,11 +61,12 @@ fn rules() -> &'static Rules {
 			// The start of a path and all that could belong to it (spaces included, see
 			// `scrub_paths`): drive letter, `\\server\share`, `/unix`, or the home marker.
 			path: re(concat!(
-				r#"(?i)(?:^|[^\w.<>/\\~-])((?:\\\\\?\\)?[a-z]:[\\/][^"<>|:*?]*"#,
+				// The home directory is one wherever it stands (`-I/home/…`).
+				r#"(?i)(\x01[^"<>|:;*?]*)"#,
+				r#"|(?:^|[^\w.<>/\\~-])([a-z]:[\\/][^"<>|:*?]*"#,
 				r#"|\\\\[^"<>|:*?]+"#,
 				r#"|/[\w.@\x01][^"<>|:;*?]*"#,
-				r#"|~[/\\][^"<>|:;*?]*"#,
-				r#"|\x01[^"<>|:;*?]*)"#
+				r#"|~[/\\][^"<>|:;*?]*)"#
 			)),
 			account: re(r"[\w.+-]+@[A-Za-z][\w.-]*"),
 			uuid: re(r"(?i)\{?\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b\}?"),
@@ -72,8 +76,9 @@ fn rules() -> &'static Rules {
 				r"|(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?)(?:%\w+)?(?:\]:\d+)?($|[^\w:])"
 			)),
 			ipv4: re(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b(?::\d+)?"),
-			// A Pulsar ID, `123456789` or `123 456 789`; `-542398533` is an ffmpeg error code.
-			id: re(r"(^|[^\w.-])\d{3}[ -]?\d{3}[ -]?\d{3}($|[^\w.])"),
+			// A Pulsar ID, `123456789`, `123 456 789` or `peer-123456789`; `-542398533` is an ffmpeg
+			// error code.
+			id: re(r"(^|[^\w.-]|[^\W\d]-|_)\d{3}[ -]?\d{3}[ -]?\d{3}($|[^\w.]|\.(?:$|\D))"),
 			domain: re(
 				r"(?i)\b[a-z0-9][\w-]*(?:\.[\w-]+)*\.(?:com|net|org|io|dev|app|me|tr|ru|kz|cn|de|eu|uk|local|lan|home|internal|localdomain)\b(?::\d+)?",
 			),
@@ -92,6 +97,7 @@ impl Scrubber {
 			homes.iter().map(|h| h.trim().trim_end_matches(['/', '\\'])).filter(|h| h.chars().count() > 1).collect();
 		homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
 		homes.dedup();
+		let home_dirs: Vec<String> = homes.iter().filter_map(|h| h.rsplit(['/', '\\']).next()).map(str::to_string).collect();
 		let homes = homes
 			.into_iter()
 			.filter_map(|h| {
@@ -102,7 +108,7 @@ impl Scrubber {
 			.collect();
 		let mut names: Vec<(String, &'static str)> = Vec::new();
 		let mut add = |full: &str, tag: &'static str, min: usize| {
-			let n = full.trim().to_lowercase();
+			let n = lower(full.trim());
 			if n.chars().count() >= min && !names.iter().any(|x| x.0 == n) {
 				names.push((n, tag));
 			}
@@ -113,6 +119,10 @@ impl Scrubber {
 			for part in u.split([' ', '\\', '@', '.', '_']) {
 				add(part, "<user>", 3);
 			}
+		}
+		for h in &home_dirs {
+			// A home directory keeps its first name when the account is renamed.
+			add(h, "<user>", 3);
 		}
 		for h in hosts {
 			let h = h.trim();
@@ -129,7 +139,7 @@ impl Scrubber {
 		let names = names
 			.into_iter()
 			.filter_map(|(n, tag)| {
-				let rule = format!(r"(?i)(^|[^\p{{L}}\p{{N}}]){}($|[^\p{{L}}\p{{N}}])", regex::escape(&n));
+				let rule = format!(r"(?i)(^|[^\p{{L}}\p{{N}}]){}($|[^\p{{L}}\p{{N}}])", name_pattern(&n));
 				Some(Name { rule: Regex::new(&rule).ok()?, tag, common: COMMON.contains(&n.as_str()) })
 			})
 			.collect();
@@ -163,6 +173,8 @@ impl Scrubber {
 		// One line, no control characters (terminal codes, our own marker).
 		let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
 		let mut t = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+		// Windows' long form of a path.
+		t = t.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "");
 		t = r.url.replace_all(&t, "<url>").into_owned();
 		for h in &self.homes {
 			t = repeat(t, |t| h.replace_all(t, |c: &Captures| format!("{HOME}{}", &c[1])).into_owned());
@@ -179,10 +191,31 @@ impl Scrubber {
 			t = repeat(t, |t| r.id.replace_all(t, "$1<id>$2").into_owned());
 		}
 		for n in self.names.iter().filter(|n| message || !n.common) {
-			t = repeat(t, |t| n.rule.replace_all(t, |c: &Captures| format!("{}{}{}", &c[1], n.tag, &c[2])).into_owned());
+			t = repeat(t, |t| {
+				let put = |c: &Captures| {
+					let (before, after) = (&c[1], &c[2]);
+					let word = &c[0][before.len()..c[0].len() - after.len()];
+					if before == "<" && after == ">" && TAGS.contains(&word) {
+						return c[0].to_string();
+					}
+					format!("{before}{}{after}", n.tag)
+				};
+				n.rule.replace_all(t, put).into_owned()
+			});
 		}
 		t
 	}
+}
+
+/// Lower case with the four Turkish i's as one letter: "İnci" has no simple case folding, so
+/// `(?i)` alone would let a name with it through.
+fn lower(s: &str) -> String {
+	s.to_lowercase().replace("i\u{307}", "i").replace('ı', "i")
+}
+
+/// The pattern of a name from [`lower`].
+fn name_pattern(n: &str) -> String {
+	regex::escape(n).replace('i', r"(?:i\x{307}|[iıİ])")
 }
 
 /// Apply `f` until nothing changes: a match also takes the character around it, which may be the
@@ -206,7 +239,7 @@ fn scrub_paths(t: &str) -> String {
 	let mut out = String::with_capacity(t.len());
 	let mut at = 0;
 	while let Some(c) = r.path.captures(&t[at..]) {
-		let m = c.get(1).expect("group 1 is not optional");
+		let m = c.get(1).or(c.get(2)).expect("one of the two groups matched");
 		out.push_str(&t[at..at + m.start()]);
 		let run = m.as_str();
 		// A separator after a space starts another path.
