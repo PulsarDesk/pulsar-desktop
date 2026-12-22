@@ -30,6 +30,7 @@
 	"host.ffmpegFailed": "(ffmpeg başlamadı)",
 	"host.encodeFailed": "Ekran kodlayıcısı başlatılamadı — hiçbir kodlayıcı çalışmadı; denenenler",
 	"host.captureFailed": "Ekran yakalama başlatılamadı",
+	"host.av1Failed": "Bu cihazda AV1 başlatılamadı. H.265, H.264 veya Otomatik seçin.",
 	"host.captureStopped": "Ekran yakalama durdu",
 	"host.windowPortalPick": "Pencereyi bu bilgisayarda seç (Wayland)",
 	"host.captureNoFrames": "Ekran yakalanamıyor: host ekran kartından görüntü alamıyor. Host'taki Pulsar'ı yeniden başlatmayı deneyin.",
