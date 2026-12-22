@@ -1094,11 +1094,22 @@ fn locate_virtual_sink() -> Result<Option<pulsar_core::audio::SinkDevice>, Strin
 }
 
 /// Sessions (by sid) currently requesting the host be SILENT (their `mute_host`
-/// intent). GLOBAL ownership so a same-peer reconnect's delayed teardown can't
-/// strand the redirect. Paired with `REDIRECT_GUARD`.
+/// intent), with the channel layout each one asked for. GLOBAL ownership so a same-peer
+/// reconnect's delayed teardown can't strand the redirect. Paired with `REDIRECT_GUARD`.
 #[cfg(windows)]
-static REDIRECT_OWNERS: std::sync::LazyLock<Mutex<std::collections::HashSet<u64>>> =
-	std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+static REDIRECT_OWNERS: std::sync::LazyLock<
+	Mutex<std::collections::HashMap<u64, pulsar_core::audio::ChannelLayout>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// The layout the virtual sink needs for these owners: the widest one asked for, and no wider.
+/// Games mix for the sink's channels, and Windows folds a 7.1 sink down to a stereo capture
+/// about 13 dB quieter, so a sink left wide makes every stereo stream quiet.
+#[cfg(any(windows, test))]
+fn sink_layout_for(
+	owners: &std::collections::HashMap<u64, pulsar_core::audio::ChannelLayout>,
+) -> Option<pulsar_core::audio::ChannelLayout> {
+	owners.values().copied().max_by_key(|l| l.channels())
+}
 
 /// The single live sink-redirect guard. `Some` while the owner set is non-empty
 /// (the host is redirected to the virtual sink); dropping it restores the saved
@@ -1128,10 +1139,10 @@ static REDIRECT_SINK_ID: std::sync::LazyLock<Mutex<Option<String>>> =
 	std::sync::LazyLock::new(|| Mutex::new(None));
 
 /// The channel layout currently installed on the virtual sink via
-/// `set_render_device_format`. Tracked so that when a second peer (or a re-negotiated
-/// stream) requests a WIDER layout while the redirect is already armed we re-apply
-/// the format rather than silently leaving the sink at the first peer's narrower
-/// channel count. Reset to `None` when the redirect is torn down (owner set empties).
+/// `set_render_device_format`. Tracked so that when the widest layout asked for changes
+/// while the redirect is already armed (a second peer, a re-negotiated stream, a peer that
+/// left) we re-apply the format, wider or narrower. Reset to `None` when the redirect is
+/// torn down (owner set empties).
 #[cfg(windows)]
 static REDIRECT_SINK_LAYOUT: std::sync::LazyLock<
 	Mutex<Option<pulsar_core::audio::ChannelLayout>>,
@@ -1165,33 +1176,25 @@ fn set_redirect_request(sid: u64, want: bool, layout: pulsar_core::audio::Channe
 	let mut owners = REDIRECT_OWNERS.lock().unwrap();
 	let was = !owners.is_empty();
 	if want {
-		owners.insert(sid);
+		owners.insert(sid, layout);
 	} else {
 		owners.remove(&sid);
 	}
 	let now = !owners.is_empty();
 	if was == now {
 		// Owner set didn't cross the empty↔non-empty boundary, so the redirect arm/disarm
-		// state is unchanged. However, when the redirect is ALREADY ARMED (was && now) and
-		// the incoming request wants host-silent with a WIDER layout than the one currently
-		// installed on the virtual sink, we must re-apply the format — otherwise the sink
-		// stays at the first peer's narrower channel count and subsequent peers (or
-		// re-negotiated streams) are silently capped to it.
-		if was && want {
-			let installed = REDIRECT_SINK_LAYOUT.lock().unwrap().clone();
-			let needs_widen = installed.map_or(true, |cur| layout.channels() > cur.channels());
-			if needs_widen {
-				let sink_id = REDIRECT_SINK_ID.lock().unwrap().clone();
-				if let Some(ref id) = sink_id {
-					tracing::info!(sid, ?layout, ?installed, "host-silent: widening virtual sink format for already-armed redirect");
-					// Keep the owners lock held across the COM call so the boundary decision
-					// and the sink-layout write are atomic against concurrent arm/disarm.
-					if let Err(e) = pulsar_core::audio::set_render_device_format(id, layout) {
-						tracing::warn!(?layout, "set virtual sink device format (widen) failed: {e} — keeping existing sink format");
-					} else {
-						*REDIRECT_SINK_LAYOUT.lock().unwrap() = Some(layout);
-					}
-					return false;
+		// state is unchanged. The widest layout asked for may have changed though: too narrow a
+		// sink caps the surround streams, too wide a one makes the stereo streams quiet.
+		let sink_id = REDIRECT_SINK_ID.lock().unwrap().clone();
+		if let (Some(wanted), Some(id)) = (sink_layout_for(&owners), sink_id) {
+			// Keep the owners lock held across the COM call so the boundary decision
+			// and the sink-layout write are atomic against concurrent arm/disarm.
+			let mut installed = REDIRECT_SINK_LAYOUT.lock().unwrap();
+			if *installed != Some(wanted) {
+				tracing::info!(sid, ?wanted, installed = ?*installed, "host-silent: changing virtual sink format for already-armed redirect");
+				match pulsar_core::audio::set_render_device_format(&id, wanted) {
+					Ok(()) => *installed = Some(wanted),
+					Err(e) => tracing::warn!(?wanted, "set virtual sink device format (already armed) failed: {e} — keeping existing sink format"),
 				}
 			}
 		}
@@ -1219,7 +1222,7 @@ fn set_redirect_request(sid: u64, want: bool, layout: pulsar_core::audio::Channe
 						// Pin the loopback to this exact device-id (re-asserted as the OS
 						// default on every reinit — review HIGH-2).
 						*REDIRECT_SINK_ID.lock().unwrap() = Some(dev.id.clone());
-						// Record the channel layout we just installed so widening re-arms
+						// Record the channel layout we just installed so later requests
 						// can check whether a re-application is needed (C18 fix).
 						*REDIRECT_SINK_LAYOUT.lock().unwrap() = Some(layout);
 						false
@@ -5548,6 +5551,29 @@ impl FailedStart {
 
 	fn due(&self, now: std::time::Instant) -> bool {
 		now.saturating_duration_since(self.at) >= self.wait
+	}
+}
+
+#[cfg(test)]
+mod sink_layout_tests {
+	use super::sink_layout_for;
+	use pulsar_core::audio::ChannelLayout::{Stereo, Surround51, Surround71};
+	use std::collections::HashMap;
+
+	#[test]
+	fn the_sink_follows_the_widest_owner_both_ways() {
+		let mut owners = HashMap::new();
+		assert_eq!(sink_layout_for(&owners), None);
+		owners.insert(1, Surround71);
+		assert_eq!(sink_layout_for(&owners), Some(Surround71));
+		// The same session goes back to stereo.
+		owners.insert(1, Stereo);
+		assert_eq!(sink_layout_for(&owners), Some(Stereo));
+		// A second one asks for 5.1, then leaves.
+		owners.insert(2, Surround51);
+		assert_eq!(sink_layout_for(&owners), Some(Surround51));
+		owners.remove(&2);
+		assert_eq!(sink_layout_for(&owners), Some(Stereo));
 	}
 }
 
