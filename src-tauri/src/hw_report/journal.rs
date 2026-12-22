@@ -38,6 +38,8 @@ impl fmt::Display for HostStream {
 pub(crate) struct ClientStream {
 	/// The renderer's decoder and whether it is hardware (`hw` / `sw` / `na`).
 	decoder: Option<(String, String)>,
+	/// The renderer gave up: no decoder here shows this codec.
+	failed: Option<&'static str>,
 	/// Codec and encoder the remote host reported.
 	host: Option<(&'static str, &'static str)>,
 }
@@ -54,6 +56,9 @@ impl fmt::Display for ClientStream {
 				write!(f, "decoder {name} ({kind})")?;
 			}
 			None => write!(f, "decoder unknown")?,
+		}
+		if let Some(codec) = self.failed {
+			write!(f, ", gave up: nothing here decodes this {codec} stream")?;
 		}
 		if let Some((codec, encoder)) = self.host {
 			write!(f, ", {codec} from a host with {encoder}")?;
@@ -176,10 +181,26 @@ pub(crate) fn note_client_start() {
 	with(|j| j.last_client = Some(ClientStream::default()));
 }
 
-/// The renderer named the decoder it runs.
+/// The renderer named the decoder it runs. A renderer that gave up on one codec can go on in
+/// another without a restart, so that is over.
 pub(crate) fn note_client_decoder(name: &str, hw: &str) {
 	let decoder = Some((name.to_string(), hw.to_string()));
-	with(|j| j.last_client.get_or_insert_with(ClientStream::default).decoder = decoder);
+	with(|j| {
+		let c = j.last_client.get_or_insert_with(ClientStream::default);
+		(c.decoder, c.failed) = (decoder, None);
+	});
+}
+
+/// The renderer found no decoder for the stream (`vidsink-nodec <codec>`). The one it named
+/// before did not work, so the report must not show it as running.
+pub(crate) fn note_client_no_decoder(codec: &str) {
+	let codec = match codec {
+		"h264" => "H.264",
+		"h265" => "HEVC",
+		"av1" => "AV1",
+		_ => "unknown",
+	};
+	with(|j| j.last_client.get_or_insert_with(ClientStream::default).failed = Some(codec));
 }
 
 /// The remote host reported its stream. Only known codec and encoder names are kept: the label
@@ -321,6 +342,19 @@ mod tests {
 		assert_eq!(
 			snapshot().last_client.unwrap().to_string(),
 			"decoder hevc_rkmpp (hardware), HEVC from a host with VA-API"
+		);
+		// It named a decoder, then gave up on the stream.
+		note_client_no_decoder("h265");
+		assert_eq!(
+			snapshot().last_client.unwrap().to_string(),
+			"decoder hevc_rkmpp (hardware), gave up: nothing here decodes this HEVC stream, HEVC from a host with VA-API"
+		);
+		// The same renderer goes on in another codec.
+		note_client_host("H.264 · VA-API · 1080p");
+		note_client_decoder("h264_rkmpp", "hw");
+		assert_eq!(
+			snapshot().last_client.unwrap().to_string(),
+			"decoder h264_rkmpp (hardware), H.264 from a host with VA-API"
 		);
 		note_client_start();
 		assert_eq!(snapshot().last_client.unwrap().to_string(), "decoder unknown");

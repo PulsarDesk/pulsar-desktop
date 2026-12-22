@@ -301,6 +301,7 @@ pub(crate) fn start_render_reader(
 			} else if let Some(rest) = line.strip_prefix("vidsink-nodec ") {
 				// Nothing on this computer decodes the stream: go on in another codec, or end
 				// with a translated message when there is none.
+				crate::hw_report::journal::note_client_no_decoder(rest.trim());
 				crate::play::decoder::failed(&app, cur_id, rest.trim());
 			} else if let Some(rest) = line.strip_prefix("vidsink-decsw ") {
 				crate::play::decoder::on_cpu(&app, cur_id, rest.trim());

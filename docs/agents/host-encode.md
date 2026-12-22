@@ -993,6 +993,8 @@ a plain-text summary for the GitHub form `.github/ISSUE_TEMPLATE/hardware-report
 - **Privacy:** every value goes through `hw_report/scrub.rs` (`field` for values the app read,
   `message` for driver / tool text). `hw_report/system.rs` must not read display names, serials,
   host or user names. New field → add it to `no_field_of_the_report_leaks_personal_data`.
+- A renderer that gives up (`vidsink-nodec`) is in the client line: the decoder it named before
+  did not work (`journal::note_client_no_decoder`).
 - The last session lines are in memory only; a remote host's label is reduced to known codec and
   encoder names (`journal::parse_label`).
 
