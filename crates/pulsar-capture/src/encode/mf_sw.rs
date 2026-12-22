@@ -667,9 +667,17 @@ mod tests {
 				st.kbps = Some(1000);
 			}
 			drop(st);
+			nv12.clear();
 			nv12.resize(w * h * 3 / 2, 128);
 			for (i, p) in nv12[..w * h].iter_mut().enumerate() {
 				*p = 16 + ((i % w + i / w + n as usize * 4) % 200) as u8;
+			}
+			if n == 20 {
+				// The keyframe that `PULSAR_TEST_KEEP` keeps: BT.709 red, green, blue, white, black.
+				let bars = [[63, 102, 240], [173, 42, 26], [32, 240, 118], [235, 128, 128], [16, 128, 128]];
+				let (luma, chroma) = nv12.split_at_mut(w * h);
+				luma.iter_mut().enumerate().for_each(|(i, p)| *p = bars[i % w * 5 / w][0]);
+				chroma.iter_mut().enumerate().for_each(|(i, p)| *p = bars[i % w * 5 / w][1 + i % 2]);
 			}
 			let job = Job { nv12, key: n == 0 || n == 20, time: n * 333_333, rtp_ts: n as u32 * 3000, handed: Instant::now() };
 			worker.push(job);

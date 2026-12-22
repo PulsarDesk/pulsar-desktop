@@ -86,3 +86,12 @@ ffmpeg -filter_complex "$SRC,setparams=color_primaries=bt709:color_trc=bt709" -f
 ffmpeg -filter_complex "$SRC,setparams=color_primaries=smpte170m:color_trc=smpte170m" -frames:v 2 $X -colorspace smpte170m -color_range tv -f h264 colour-bt601.h264
 ffmpeg -filter_complex "$SRC,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=unknown:range=unknown" -frames:v 2 $X -f h264 colour-untagged.h264
 ```
+
+## Encoder keyframes without a colour description — `amd-mf.{h264,h265}`, `ms-software.h264`
+
+One keyframe each of red / green / blue / white / black bars, BT.709 limited range, exactly as
+the encoder made it: AMD's Media Foundation encoder (Radeon Graphics, 320×128) and Microsoft's
+software one (640×360). AMD names no matrix, Microsoft no colour at all; pulsar-capture's
+`vui.rs` completes them, and its tests read these files. Made on such a Windows machine with
+`PULSAR_TEST_KEEP=<folder>` and these pulsar-capture tests:
+`mf_encoder_bars_are_bt709_limited`, `software_encoder_streams -- --ignored`.
