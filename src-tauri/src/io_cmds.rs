@@ -119,7 +119,10 @@ pub(crate) fn set_client_mic(app: &tauri::AppHandle, state: &AppState, id: u64, 
 		}
 		// The capture thread picks the device (session menu → Microphone device), falls back to
 		// the system default and retries on its own (`mic_capture`).
-		let mic = crate::mic_capture::start(tx, ffmpeg_bin(app), Some(id))
+		// ffmpeg is only the last-resort recorder when SDL audio cannot start (and only if the user
+		// has one).
+		let ffmpeg = crate::process::ffmpeg_available(app).then(|| ffmpeg_bin(app));
+		let mic = crate::mic_capture::start(tx, ffmpeg, Some(id))
 			.map_err(|_| crate::i18n::t("err.micRecorder").to_string())?;
 		*slot = Some(mic);
 	} else {

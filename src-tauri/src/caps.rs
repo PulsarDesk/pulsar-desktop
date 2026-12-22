@@ -2,9 +2,10 @@
 //! persistence — the splash stays up while it runs).
 //!
 //! One background task probes BOTH directions with the real machinery:
-//! - **Encode** (host role): the cached one-frame ffmpeg probes
-//!   (`process::validated_encoders`/`validated_codecs`) plus the GStreamer families
-//!   (`process::validated_gst_encoders` — Rockchip MPP etc.).
+//! - **Encode** (host role): `process::validated_encoders`/`validated_codecs` — native probes
+//!   first (Windows NVENC SDK + Media Foundation MFTs, macOS VideoToolbox), the cached one-frame
+//!   ffmpeg probes only for what no native path serves (and only with an ffmpeg CLI) — plus the
+//!   GStreamer families (`process::validated_gst_encoders` — Rockchip MPP etc.).
 //! - **Decode** (client role): `pulsar-render --probe`, which runs the tiered
 //!   decoder chain (zero-copy SoC → hwaccel → software) against canned keyframes.
 //!
@@ -19,7 +20,8 @@ use tauri::{AppHandle, Emitter, Manager};
 pub(crate) struct EncoderCap {
 	/// Wire/UI id (`nvenc`/`vaapi`/`rkmpp`/…/`software`).
 	pub id: String,
-	/// Which backend serves it (`ffmpeg` or `gst`).
+	/// Which backend serves it: `native` (in-process: NVENC SDK / Media Foundation /
+	/// VideoToolbox), `ffmpeg` (the CLI fallback) or `gst`.
 	pub backend: String,
 	/// Validated codecs (`h264`/`h265`/`av1`).
 	pub codecs: Vec<String>,
@@ -29,8 +31,12 @@ pub(crate) struct EncoderCap {
 pub(crate) struct DecoderCap {
 	pub codec: String,
 	pub ok: bool,
+	/// The decoder. Windows, with `ok` false: `store-extension-missing` = a GPU here decodes the
+	/// codec, only the Microsoft Store extension is missing (`play::decoder::hint_store`).
 	pub name: String,
 	pub hw: bool,
+	/// How it decodes: a hardware tier or `software`. Windows: `hwaccel-other-gpu` = only a GPU
+	/// that does not show the desktop has the codec; the renderer then runs on that one.
 	pub tier: String,
 	/// Encoder families whose real bitstream this decoder can't decode even though the
 	/// codec validates against a conformant sample (e.g. `["nvenc"]` for rkmpp HEVC on
@@ -59,31 +65,39 @@ pub(crate) struct LocalCaps {
 	pub platform: String,
 	pub encoders: Vec<EncoderCap>,
 	pub decoders: Vec<DecoderCap>,
-	// Keep the exact Wayland-probed codecs, independently of the merged UI list.
-	// Internal only: no change to the frontend capability schema.
+	// The validated GStreamer families as probed, independently of the merged UI list: what the
+	// stream start picks from. Internal only: no change to the frontend capability schema.
 	#[cfg(target_os = "linux")]
 	#[serde(skip)]
-	pub wayland_stream: (Vec<String>, Vec<String>),
+	pub gst_encoders: Vec<crate::process::GstFamily>,
 }
 
 fn codec_id(c: pulsar_core::pipeline::VCodec) -> &'static str {
 	c.wire_id()
 }
 
-/// Wayland wire capabilities from the very same validated GStreamer list used
-/// by stream startup. Do not infer support from FFmpeg or the merged UI list.
-/// Returns (codecs, encoders), in the existing preference order.
+/// Whether this Linux host has a hardware AV1 encoder that validated (`process::linux_encoders`).
+/// Offered only as a codec picked by name (`host::FEAT_AV1_BY_REQUEST`): it never ran on real
+/// hardware, and every client's automatic pick takes AV1 first. An installed ffmpeg's AV1 never
+/// counts here: its RTP muxer strips the OBU size fields the clients need.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_av1(list: &[crate::process::GstFamily]) -> bool {
+	list.iter().any(|(_, codecs)| codecs.contains(&pulsar_core::pipeline::VCodec::Av1))
+}
+
+/// Wayland wire capabilities from the very same validated encoder list used
+/// by stream startup (`process::linux_encoders`). Do not infer support from FFmpeg or the merged UI list.
+/// Returns (codecs, encoders), in the existing preference order. No encoder at all (no
+/// GStreamer, or no plugin that encodes) leaves the encoder list empty: `software` is only
+/// claimed when x264enc validated. AV1 is not among the codecs: see [`linux_av1`].
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_stream_caps(
 	gst: &[(pulsar_core::pipeline::gst::GstEncoder, Vec<pulsar_core::pipeline::VCodec>)],
 ) -> (Vec<String>, Vec<String>) {
 	use pulsar_core::pipeline::{gst::GstEncoder, VCodec};
-	let mut encoders: Vec<String> = gst.iter()
+	let encoders: Vec<String> = gst.iter()
 		.filter(|(_, codecs)| !codecs.is_empty())
 		.map(|(e, _)| e.wire_id().to_string()).collect();
-	if encoders.is_empty() {
-		encoders.push("software".into());
-	}
 	let mut codecs = Vec::new();
 	if gst.iter().any(|(e, c)| *e != GstEncoder::X264 && c.contains(&VCodec::H265)) {
 		codecs.push("h265".into());
@@ -118,6 +132,14 @@ mod wayland_stream_caps_tests {
 	}
 
 	#[test]
+	fn av1_is_found_but_never_listed() {
+		let list = [(GstEncoder::Va, vec![VCodec::H264, VCodec::H265, VCodec::Av1])];
+		assert!(super::linux_av1(&list));
+		assert_eq!(wayland_stream_caps(&list).0, vec!["h265", "h264"]);
+		assert!(!super::linux_av1(&[(GstEncoder::Va, vec![VCodec::H264])]));
+	}
+
+	#[test]
 	fn wayland_stream_caps_vaapi_and_software() {
 		let (codecs, encoders) = wayland_stream_caps(&[
 			(GstEncoder::Va, vec![VCodec::H264, VCodec::H265]),
@@ -129,11 +151,15 @@ mod wayland_stream_caps_tests {
 
 	#[test]
 	fn wayland_stream_caps_conservative_fallback() {
-		for gst in [vec![], vec![(GstEncoder::Nv, vec![])], vec![(GstEncoder::X264, vec![VCodec::H264])]] {
+		// Nothing encodes: H.264 stays the codec to ask for, but no encoder is claimed.
+		for gst in [vec![], vec![(GstEncoder::Nv, vec![])]] {
 			let (codecs, encoders) = wayland_stream_caps(&gst);
 			assert_eq!(codecs, vec!["h264"]);
-			assert_eq!(encoders, vec!["software"]);
+			assert!(encoders.is_empty());
 		}
+		let (codecs, encoders) = wayland_stream_caps(&[(GstEncoder::X264, vec![VCodec::H264])]);
+		assert_eq!(codecs, vec!["h264"]);
+		assert_eq!(encoders, vec!["software"]);
 	}
 }
 
@@ -148,8 +174,10 @@ pub(crate) fn probe_all(app: &AppHandle) -> LocalCaps {
 	}
 	.to_string();
 
-	// --- Encode: ffmpeg families (probe-validated), then gst families merged in. ---
+	// --- Encode: native + ffmpeg families (probe-validated), then gst families merged in. ---
 	let ffmpeg = crate::process::ffmpeg_bin(app);
+	// Only logged here: without an ffmpeg CLI its listing is empty, so no ffmpeg probe runs.
+	let ffmpeg_ok = crate::process::ffmpeg_available(app);
 	// Linux: the VA-API node settled first (a screen GPU that cannot encode is skipped).
 	#[cfg(target_os = "linux")]
 	let vaapi = crate::process::settle_vaapi_node(&ffmpeg, &app.state::<crate::state::AppState>().stream_cfg);
@@ -164,43 +192,30 @@ pub(crate) fn probe_all(app: &AppHandle) -> LocalCaps {
 	// Each phase timed in the log: a probe that never finishes shows WHERE (2026-11-12: a
 	// host's startup probe never logged "local caps probed" and the host never answered).
 	let t_enc = std::time::Instant::now();
-	tracing::info!(ffmpeg = %ffmpeg, "caps probe: encoders");
+	tracing::info!(ffmpeg = %ffmpeg, ffmpeg_ok, "caps probe: encoders");
 	let validated = crate::process::validated_encoders(&ffmpeg, &vaapi);
 	tracing::info!(ms = t_enc.elapsed().as_millis() as u64, ?validated, "caps probe: encoders validated");
 	let mut encoders: Vec<EncoderCap> = validated
 		.into_iter()
 		.map(|e| {
-			#[allow(unused_mut)]
-			let mut codecs = if e == pulsar_core::pipeline::HwEncoder::Software {
-				// Software always works (libx264 needs no probe); offer its full set.
-				vec!["h264".to_string(), "h265".to_string(), "av1".to_string()]
-			} else {
-				crate::process::validated_codecs(&ffmpeg, e, &vaapi)
-					.into_iter()
-					.map(|c| codec_id(c).to_string())
-					.collect()
-			};
-			// Windows NVENC: the ffmpeg one-frame probe is the wrong oracle — it targets the
-			// display GPU (fails on hybrid laptops where NVENC works via the native SDK) and
-			// its name listing passes on GPUs with no NVENC silicon at all (GP108 MX-series).
-			// Ask the SDK itself which codecs this GPU's NVENC encodes (empty = no NVENC, so
-			// the family is dropped below and Auto picks a working one). Per-codec on purpose:
-			// a Kepler/GM107 card does H.264 only, and advertising HEVC there would put HEVC in
-			// the client's SDP while the host degrades the wire to H.264 → permanent black.
-			#[cfg(windows)]
-			if e == pulsar_core::pipeline::HwEncoder::Nvenc {
-				codecs = crate::process::nvenc_codecs_isolated()
-					.iter()
-					.map(|c| match c {
-						pulsar_capture::Codec::H264 => "h264".to_string(),
-						pulsar_capture::Codec::H265 => "h265".to_string(),
-						pulsar_capture::Codec::Av1 => "av1".to_string(),
-					})
-					.collect();
-			}
+			// Windows NVENC: the NVENC SDK's own per-codec answer (a Kepler/GM107 card does
+			// H.264 only — advertising HEVC there would put HEVC in the client's SDP while the
+			// host degrades the wire to H.264 → permanent black). Software: what this machine's
+			// software encoders really are (`software_codecs`). See `validated_codecs`.
+			let codecs = crate::process::validated_codecs(&ffmpeg, e, &vaapi)
+				.into_iter()
+				.map(|c| codec_id(c).to_string())
+				.collect();
 			EncoderCap {
 				id: crate::process::encoder_wire_id(e).to_string(),
-				backend: "ffmpeg".to_string(),
+				backend: if crate::process::native_serves(e) {
+					"native"
+				} else if cfg!(target_os = "linux") && !ffmpeg_ok && e == pulsar_core::pipeline::HwEncoder::Software {
+					"gst"
+				} else {
+					"ffmpeg"
+				}
+				.to_string(),
 				codecs,
 			}
 		})
@@ -219,15 +234,13 @@ pub(crate) fn probe_all(app: &AppHandle) -> LocalCaps {
 		let codecs = nvenc_listed(&ffmpeg, &crate::process::nvenc_codecs_to_advertise());
 		if !codecs.is_empty() {
 			tracing::info!(?codecs, "caps probe: NVENC is not answering — listed from its last answer");
-			encoders.insert(0, EncoderCap { id: "nvenc".into(), backend: "ffmpeg".into(), codecs });
+			encoders.insert(0, EncoderCap { id: "nvenc".into(), backend: nvenc_backend(), codecs });
 		}
 	}
 	#[cfg(target_os = "linux")]
 	let gst_encoders = crate::process::validated_gst_encoders();
 	#[cfg(target_os = "linux")]
-	let wayland_stream = wayland_stream_caps(&gst_encoders);
-	#[cfg(target_os = "linux")]
-	for (genc, codecs) in gst_encoders {
+	for (genc, codecs) in gst_encoders.clone() {
 		let id = genc.wire_id().to_string();
 		let codecs: Vec<String> = codecs
 			.into_iter()
@@ -268,7 +281,7 @@ pub(crate) fn probe_all(app: &AppHandle) -> LocalCaps {
 		encoders,
 		decoders,
 		#[cfg(target_os = "linux")]
-		wayland_stream,
+		gst_encoders,
 	}
 }
 
@@ -494,22 +507,20 @@ pub(crate) fn spawn_startup_probe(app: AppHandle) {
 	}
 }
 
-/// NVENC codecs as caps ids, kept to those the bundled ffmpeg has compiled in (the rule of
-/// `process::validated_codecs`: the ffmpeg fallback path must be able to use them too).
+/// NVENC codecs as caps ids, by the rule of `process::validated_codecs` (the native path
+/// streams them; with the native paths off the ffmpeg CLI must have them too).
 #[cfg(windows)]
 fn nvenc_listed(ffmpeg: &str, codecs: &[pulsar_capture::Codec]) -> Vec<String> {
-	use pulsar_core::pipeline::{HwEncoder, VCodec};
-	let listed = HwEncoder::Nvenc.available_codecs(&crate::process::encoders_text(ffmpeg));
-	codecs
-		.iter()
-		.map(|c| match c {
-			pulsar_capture::Codec::H264 => VCodec::H264,
-			pulsar_capture::Codec::H265 => VCodec::H265,
-			pulsar_capture::Codec::Av1 => VCodec::Av1,
-		})
-		.filter(|c| listed.contains(c))
+	crate::process::nvenc_wire_codecs(ffmpeg, codecs)
+		.into_iter()
 		.map(|c| codec_id(c).to_string())
 		.collect()
+}
+
+/// The `backend` label of the NVENC entry: the native SDK path unless `PULSAR_FFMPEG_CAPTURE`.
+#[cfg(windows)]
+fn nvenc_backend() -> String {
+	if std::env::var_os("PULSAR_FFMPEG_CAPTURE").is_none() { "native" } else { "ffmpeg" }.to_string()
 }
 
 /// Put NVENC (back) into the stored caps with the codecs it encodes right now, and push the
@@ -526,11 +537,11 @@ pub(crate) fn refresh_nvenc(app: &AppHandle) {
 	let snapshot = {
 		let mut g = state.local_caps.lock().unwrap();
 		let Some(caps) = g.as_mut() else { return };
-		match caps.encoders.iter_mut().find(|e| e.id == "nvenc" && e.backend == "ffmpeg") {
+		match caps.encoders.iter_mut().find(|e| e.id == "nvenc" && e.backend != "gst") {
 			Some(e) if e.codecs == codecs => return,
 			Some(e) => e.codecs = codecs,
 			// First in the list, where `process::validated_encoders` puts it.
-			None => caps.encoders.insert(0, EncoderCap { id: "nvenc".into(), backend: "ffmpeg".into(), codecs }),
+			None => caps.encoders.insert(0, EncoderCap { id: "nvenc".into(), backend: nvenc_backend(), codecs }),
 		}
 		caps.clone()
 	};

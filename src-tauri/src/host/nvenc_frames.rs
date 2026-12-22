@@ -1,12 +1,14 @@
-//! The NVENC SDK encoder (`pulsar_capture::NvencCuda`) as the Wayland capture's raw-frame
-//! encoder (`pulsar_core::capture::FrameEncoder`): the portal's frames, converted to NV12 by
-//! GStreamer, are encoded here and sent as RTP to the session's video port — so a Wayland host
-//! on an NVIDIA GPU heals a client-reported loss with reference-frame invalidation, like the
-//! Windows host and the X11 (libav) host. When the encoder cannot be built, pulsar-core runs the
-//! gst encoder pipeline on the same portal session instead. Untested on Linux hardware.
+//! The NVENC SDK encoder (`pulsar_capture::NvencCuda`) as the raw-frame encoder
+//! (`pulsar_core::capture::FrameEncoder`) of a Wayland or X11 capture: the portal's or
+//! `ximagesrc`'s frames, converted to NV12 by GStreamer, are encoded here and sent as RTP to the
+//! session's video port — so a Linux host on an NVIDIA GPU heals a client-reported loss with
+//! reference-frame invalidation, like the Windows host. When the encoder cannot be built, the gst
+//! encoder pipeline runs instead (Wayland: on the same portal session). Untested on Linux
+//! hardware.
 
 #![cfg(target_os = "linux")]
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,22 +16,54 @@ use std::time::Instant;
 use pulsar_capture::{Codec, Nv12Frame, NvencCuda, NvencCudaParams};
 use pulsar_core::capture::{FrameEncoder, FrameEncoderFactory, RawFrame};
 use pulsar_core::pipeline::gst::GstEncoder;
+use pulsar_core::service::{QualityPref, StreamReq};
 
-use super::libav::EncoderHeals;
+use super::nvenc_sdk::EncoderHeals;
 
-/// Use the SDK encoder for this Wayland stream? The gst pick is NVIDIA's own plugin, or software
-/// x264 while the client left the encoder to us / asked for NVENC (an NVIDIA host whose gst
-/// NVENC plugin cannot open the driver — the AppImage's 1.20 one on a 5xx driver — then still
-/// gets hardware encoding). `sdk_ready` = the NVENC SDK probe found NVENC on CUDA; `codecs` =
-/// what it encodes; `env` = `PULSAR_NVENC_SDK`.
-pub(super) fn wanted(sdk_ready: bool, codecs: &[Codec], genc: GstEncoder, enc_pref: &str, codec: Codec, env: Option<&str>) -> bool {
-	let enabled = !matches!(env.map(str::trim), Some("0") | Some("false") | Some("off"));
-	let family = match genc {
-		GstEncoder::Nv => true,
-		GstEncoder::X264 => matches!(enc_pref, "" | "auto" | "nvenc"),
-		_ => false,
+/// Use the SDK encoder for this stream? The pick is the NVIDIA family (`process::linux_encoders`
+/// lists what the SDK encodes under it, also where the gst NVENC plugin cannot open the driver —
+/// the AppImage's 1.20 one on a 5xx driver). `sdk_ready` = the NVENC SDK probe found NVENC on
+/// CUDA; `codecs` = what it encodes; `env` = `PULSAR_NVENC_SDK`.
+pub(super) fn wanted(sdk_ready: bool, codecs: &[Codec], genc: GstEncoder, codec: Codec, env: Option<&str>) -> bool {
+	super::nvenc_sdk::sdk_enabled(env) && sdk_ready && genc == GstEncoder::Nv && codecs.contains(&codec)
+}
+
+/// The SDK encoder of the stream `req` (its size comes with the first frame), when it is
+/// [`wanted`]: the factory, and what the encoder it builds really does.
+pub(super) fn for_stream(
+	req: &StreamReq,
+	genc: GstEncoder,
+	codec: pulsar_core::pipeline::VCodec,
+	fps: u32,
+	bitrate_kbps: u32,
+	dest: SocketAddr,
+) -> Option<(FrameEncoderFactory, Arc<BuiltHeals>)> {
+	let codec = super::nvenc_sdk::sdk_codec(codec);
+	// The codec list is only read once the background probe answered (it is cached then) —
+	// never a driver call here.
+	let ready = super::linux_nvenc_sdk();
+	let codecs = if ready { pulsar_capture::nvenc_codecs() } else { &[] };
+	if !wanted(ready, codecs, genc, codec, std::env::var("PULSAR_NVENC_SDK").ok().as_deref()) {
+		return None;
+	}
+	let heals = Arc::<BuiltHeals>::default();
+	let params = NvencCudaParams {
+		width: 0,
+		height: 0,
+		fps,
+		bitrate_kbps,
+		dest: dest.to_string(),
+		codec,
+		low_latency: match req.quality {
+			QualityPref::Quality => false,
+			QualityPref::Latency => true,
+			QualityPref::Balanced => req.game_mode,
+		},
+		intra_refresh: req.loss_recovery == pulsar_core::service::LossRecovery::IntraRefresh,
+		rfi: req.rfi,
+		device: std::env::var("PULSAR_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
 	};
-	enabled && sdk_ready && family && codecs.contains(&codec)
+	Some((factory(params, heals.clone()), heals))
 }
 
 /// The capture's short-GOP timer (a keyframe every 0.5 s, `WaylandCapture::set_short_gop`) for
@@ -71,7 +105,7 @@ impl BuiltHeals {
 /// `base` carries everything but the size; the live bitrate survives a rebuild; the RTP clock
 /// runs from the factory's creation so it stays monotonic across rebuilds.
 /// `heals` receives what each built encoder really does.
-pub(super) fn factory(base: NvencCudaParams, heals: Arc<BuiltHeals>) -> FrameEncoderFactory {
+fn factory(base: NvencCudaParams, heals: Arc<BuiltHeals>) -> FrameEncoderFactory {
 	let kbps = Arc::new(AtomicU32::new(base.bitrate_kbps));
 	let t0 = Instant::now();
 	Box::new(move |w, h| {
@@ -96,7 +130,7 @@ struct SdkFrames {
 impl FrameEncoder for SdkFrames {
 	fn encode(&mut self, f: &RawFrame<'_>) -> Result<(), String> {
 		let frame = Nv12Frame { y: f.y, y_pitch: f.y_stride, uv: f.uv, uv_pitch: f.uv_stride };
-		self.enc.encode(&frame, super::libav::rtp_ts_90k(self.t0.elapsed())).map(|_| ())
+		self.enc.encode(&frame, super::nvenc_sdk::rtp_ts_90k(self.t0.elapsed())).map(|_| ())
 	}
 
 	fn set_bitrate(&mut self, kbps: u32) -> bool {
@@ -106,7 +140,7 @@ impl FrameEncoder for SdkFrames {
 				true
 			}
 			Err(e) => {
-				tracing::warn!(kbps, "NVENC SDK (Wayland) bitrate change refused: {e}");
+				tracing::warn!(kbps, "NVENC SDK bitrate change refused: {e}");
 				false
 			}
 		}
@@ -119,11 +153,11 @@ impl FrameEncoder for SdkFrames {
 	fn request_rfi(&mut self, first: u16, last: u16) -> bool {
 		match self.enc.invalidate_lost(first, last) {
 			Ok(n) => {
-				tracing::debug!(first, last, frames = n, "RFI (Wayland): references invalidated");
+				tracing::debug!(first, last, frames = n, "RFI: references invalidated");
 				true
 			}
 			Err(why) => {
-				tracing::debug!(first, last, "RFI (Wayland) declined: {why}");
+				tracing::debug!(first, last, "RFI declined: {why}");
 				false
 			}
 		}
@@ -172,17 +206,15 @@ mod tests {
 	}
 
 	#[test]
-	fn sdk_only_for_nvidia_or_an_open_software_pick() {
+	fn sdk_only_for_the_nvidia_pick() {
 		let all = [Codec::H264, Codec::H265];
-		assert!(wanted(true, &all, GstEncoder::Nv, "nvenc", Codec::H265, None));
-		assert!(wanted(true, &all, GstEncoder::X264, "", Codec::H264, None));
-		assert!(wanted(true, &all, GstEncoder::X264, "auto", Codec::H264, None));
-		// The user asked for software, or another hardware family: keep it.
-		assert!(!wanted(true, &all, GstEncoder::X264, "software", Codec::H264, None));
-		assert!(!wanted(true, &all, GstEncoder::Vaapi, "", Codec::H264, None));
+		assert!(wanted(true, &all, GstEncoder::Nv, Codec::H265, None));
+		// Software or another hardware family was picked: keep it.
+		assert!(!wanted(true, &all, GstEncoder::X264, Codec::H264, None));
+		assert!(!wanted(true, &all, GstEncoder::Va, Codec::H264, None));
 		// No probe answer / the codec is not encodable / disabled.
-		assert!(!wanted(false, &all, GstEncoder::Nv, "nvenc", Codec::H264, None));
-		assert!(!wanted(true, &all, GstEncoder::Nv, "nvenc", Codec::Av1, None));
-		assert!(!wanted(true, &all, GstEncoder::Nv, "nvenc", Codec::H264, Some("0")));
+		assert!(!wanted(false, &all, GstEncoder::Nv, Codec::H264, None));
+		assert!(!wanted(true, &all, GstEncoder::Nv, Codec::Av1, None));
+		assert!(!wanted(true, &all, GstEncoder::Nv, Codec::H264, Some("0")));
 	}
 }

@@ -1,6 +1,6 @@
 //! Process-spawning helpers for the native video path: pick a free UDP port, write the
-//! tiny SDP describing the host's RTP stream, and spawn the platform renderer (ffplay on
-//! Windows; the native vidsink/render or mpv on Linux/macOS). Each spawned child is wired to
+//! tiny SDP describing the host's RTP stream, and spawn the platform renderer (`pulsar-render` everywhere;
+//! the Linux vidsink or a system mpv as fallbacks on Linux/macOS). Each spawned child is wired to
 //! die with this process. Audio is not here: it plays in-process (`crate::native_audio`).
 
 use std::path::PathBuf;
@@ -46,7 +46,7 @@ fn die_with_parent(cmd: &mut std::process::Command) {
 }
 
 /// Grab a free UDP port for the native player to receive RTP on (bind then drop;
-/// ffplay rebinds it immediately after). The tiny TOCTOU window is fine on LAN.
+/// the renderer rebinds it immediately after). The tiny TOCTOU window is fine on LAN.
 pub fn free_udp_port() -> Option<u16> {
 	let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
 	let port = sock.local_addr().ok()?.port();
@@ -95,7 +95,7 @@ pub fn video_unix_name(port: u16) -> Option<String> {
 /// Where the session loop forwards video RTP on Linux: the renderer's Unix socket
 /// ([`video_unix_name`]). `try_send` returns false when the datagram should take the loopback
 /// UDP path instead: no Unix socket on this platform/mode, or nobody bound to it (an
-/// mpv/ffplay fallback consumer, or a renderer between decode passes).
+/// mpv fallback consumer, or a renderer between decode passes).
 pub struct VideoSink {
 	#[cfg(target_os = "linux")]
 	unix: Option<(std::os::unix::net::UnixDatagram, std::os::unix::net::SocketAddr)>,
@@ -153,62 +153,6 @@ impl VideoSink {
 		}
 		let _ = pkt;
 		false
-	}
-}
-
-/// Spawn ffplay to render the SDP stream: hardware decode, low-latency, a normal
-/// WINDOWED window (the user fullscreens it themself), no audio (audio plays in-process,
-/// native_audio.rs). The returned `Child` is kept so the caller can kill it on session
-/// end. No console window pops up. Returns None if ffplay can't be spawned.
-pub fn spawn_ffplay(ffplay: &str, sdp: &PathBuf) -> Option<Child> {
-	let mut cmd = std::process::Command::new(ffplay);
-	cmd.args([
-		"-hide_banner",
-		"-loglevel",
-		"error",
-		"-protocol_whitelist",
-		"file,rtp,udp",
-		// Low-latency: no input buffering, drop late frames, tiny probe.
-		"-fflags",
-		"nobuffer",
-		"-flags",
-		"low_delay",
-		"-framedrop",
-		"-avioflags",
-		"direct",
-		"-probesize",
-		"32",
-		"-analyzeduration",
-		"0",
-		"-sync",
-		"ext",
-		// Hardware decode (d3d11va/dxva2/cuda) — auto-picks what the GPU supports.
-		"-hwaccel",
-		"auto",
-		"-an", // audio plays in-process (native_audio.rs), not in ffplay
-		// Windowed by default (no -fs/-noborder/-alwaysontop): a session must not take
-		// over the screen on connect; the user fullscreens it themself.
-		"-x",
-		"1280",
-		"-y",
-		"720",
-		"-autoexit",
-		"-window_title",
-		"Pulsar",
-		"-i",
-	]);
-	cmd.arg(sdp);
-	crate::no_window(&mut cmd);
-	// Optimus/PRIME: auto-offload the ffplay decode/VO to the NVIDIA GPU.
-	crate::process::apply_nvidia_prime_env(&mut cmd);
-	match cmd.spawn() {
-		Ok(child) => {
-			// Kill the fullscreen player too if Pulsar dies abnormally (see job.rs).
-			#[cfg(windows)]
-			crate::job::assign(&child);
-			Some(child)
-		}
-		Err(_) => None,
 	}
 }
 
@@ -362,7 +306,7 @@ pub fn spawn_render_win(
 /// Spawn **mpv** to render the SDP/RTP stream on Linux/macOS with hardware decode and
 /// zero-copy GL output. This is the path that actually works on Rockchip RK3588:
 /// `--hwdec=auto` selects the `h264_rkmpp`/`hevc_rkmpp` hardware decoder (whose frames
-/// are DRM_PRIME — ffplay/SDL can't show those, but mpv imports them via EGL with no CPU
+/// are DRM_PRIME — a plain SDL player can't show those, but mpv imports them via EGL with no CPU
 /// copy, the same shape Moonlight uses). On non-Rockchip Linux `--hwdec=auto` falls back
 /// to VAAPI/NVDEC.
 ///

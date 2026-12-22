@@ -88,25 +88,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest,     name: macos-arm64, args: '--target aarch64-apple-darwin', rust_targets: 'aarch64-apple-darwin', ffmpeg: '' }
-          - { os: macos-latest,     name: macos-x64,   args: '--target x86_64-apple-darwin',  rust_targets: 'x86_64-apple-darwin',  ffmpeg: '--os macos --arch x64' }
-          - { os: windows-latest,   name: windows-x64, args: '', rust_targets: '', ffmpeg: '' }
+          - { os: macos-latest,     name: macos-arm64, args: '--target aarch64-apple-darwin', rust_targets: 'aarch64-apple-darwin', fetch_args: '' }
+          - { os: macos-latest,     name: macos-x64,   args: '--target x86_64-apple-darwin',  rust_targets: 'x86_64-apple-darwin',  fetch_args: '' }
+          - { os: windows-latest,   name: windows-x64, args: '', rust_targets: '', fetch_args: '' }
           # Windows on ARM (Snapdragon X): cross-built on the x64 runner. Best-effort until
           # there is ARM64 hardware to test on — a failure here never blocks the release.
-          - { os: windows-latest,   name: windows-arm64, args: '--target aarch64-pc-windows-msvc', rust_targets: 'aarch64-pc-windows-msvc', ffmpeg: '--os windows --arch arm64', experimental: true }
-          - { os: ubuntu-22.04,     name: linux-x64,   args: '', rust_targets: '', ffmpeg: '' }
-          - { os: ubuntu-22.04-arm, name: linux-arm64, args: '', rust_targets: '', ffmpeg: '' }   # OrangePi / Raspberry Pi
+          - { os: windows-latest,   name: windows-arm64, args: '--target aarch64-pc-windows-msvc', rust_targets: 'aarch64-pc-windows-msvc', fetch_args: '--arch arm64', experimental: true }
+          - { os: ubuntu-22.04,     name: linux-x64,   args: '', rust_targets: '', fetch_args: '' }
+          - { os: ubuntu-22.04-arm, name: linux-arm64, args: '', rust_targets: '', fetch_args: '' }   # OrangePi / Raspberry Pi
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
     steps:
       - uses: actions/checkout@v4
 
-      # libmpv-dev: pulsar-tauri links libmpv on Linux (single-surface renderer);
-      # libxkbcommon-dev: layout-aware key forwarding; libav*-dev: pulsar-render's
-      # ffmpeg-sys-next; libegl1-mesa-dev + libx11-dev: pulsar-render's khronos-egl +
+      # No libav*-dev / libmpv-dev on purpose: nothing in the default build links FFmpeg or
+      # libmpv (issue #24), and without the headers nothing can start to by accident.
+      # libxkbcommon-dev: layout-aware key forwarding; libgstreamer*-dev: pulsar-core and
+      # pulsar-render; libegl1-mesa-dev + libx11-dev: pulsar-render's khronos-egl +
       # x11; the libasound2-dev … libdbus-1-dev cluster: pulsar-tauri's sdl3-sys is
       # build-from-source, so CMake compiles SDL3 here and needs its build deps.
-      - name: Install Linux deps (Tauri 2 / webkit2gtk-4.1 + gilrs + mpv + renderer + SDL3)
+      - name: Install Linux deps (Tauri 2 / webkit2gtk-4.1 + gilrs + renderer + SDL3)
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
@@ -116,9 +117,7 @@ jobs:
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
-            patchelf libudev-dev libmpv-dev libxkbcommon-dev \
-            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
-            libavdevice-dev libavfilter-dev \
+            patchelf libudev-dev libxkbcommon-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libegl1-mesa-dev libx11-dev \
             libasound2-dev libpulse-dev \
@@ -142,24 +141,14 @@ jobs:
       - name: Stamp version
         run: bun scripts/bump-version.mjs ${{ needs.prepare.outputs.version }}
 
-      - name: Fetch bundled ffmpeg
-        run: bun scripts/fetch-ffmpeg.mjs ${{ matrix.ffmpeg }}
-
-      # ffplay is the FALLBACK renderer: Windows when pulsar-render is missing, macOS
-      # when mpv is not installed (software decode, so a fresh Mac still gets video).
-      # tauri.{windows,macos}.conf.json bundle resources/ffplay(.exe).
-      - name: Fetch bundled ffplay (fallback renderer)
-        if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')
-        run: bun scripts/fetch-player.mjs ${{ matrix.ffmpeg }}
-
       # Windows driver payloads (Interception / ViGEmBus / Virtual-Audio-Driver /
       # nefcon / usbip-win2) land in src-tauri/resources/ and are listed under
       # bundle.resources in tauri.windows.conf.json — without them the tauri bundler
-      # FAILS. usbip-win2 is per arch (kernel driver): matrix.ffmpeg carries
+      # FAILS. usbip-win2 is per arch (kernel driver): matrix.fetch_args carries
       # `--arch arm64` for the cross-built ARM64 job; empty = the runner's x64.
       - name: Fetch bundled Windows drivers (ViGEm/Interception/Virtual-Audio-Driver/nefcon/usbip-win2)
         if: startsWith(matrix.os, 'windows')
-        run: bun scripts/fetch-drivers.mjs ${{ matrix.ffmpeg }}
+        run: bun scripts/fetch-drivers.mjs ${{ matrix.fetch_args }}
 
       # pulsar-render is the DEFAULT video renderer on Windows and Linux, and the
       # native OVERLAY renderer on macOS. It's a separate workspace crate — tauri-action
@@ -179,8 +168,8 @@ jobs:
           mkdir -p src-tauri/resources
           cp "$BIN" "src-tauri/resources/pulsar-render${EXT}"
 
-      # linux-arm64 only: the Rockchip renderer variant. The generic arm64 bundles link Ubuntu's
-      # libavcodec58 (no rkmpp), so an RK3588 board decoded in software unless it ran the opi5
+      # linux-arm64 only: the Rockchip renderer variant. The generic arm64 bundles decode through
+      # GStreamer (no rkmpp), so an RK3588 board decoded in software unless it ran the opi5
       # .deb. scripts/rkmpp/build-rkmpp-render.sh builds Rockchip MPP + a minimal
       # ffmpeg-rockchip (pinned SHAs) into a private prefix, builds pulsar-render against it
       # (own target dir) and stages resources/pulsar-render-rkmpp + resources/pulsar-rkmpp/*.
@@ -267,57 +256,43 @@ jobs:
             console.log("endpoint ->", c.plugins.updater.endpoints[0]);
           '
 
+      # Software H.264 + HEVC decoding in one 2.5 MB file, libgstpulsarlibav.so, for every Linux
+      # bundle: FFmpeg's two decoders behind GStreamer's own plugin (the script says why).
+      - name: Build the small libav decoder plugin
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          INSTALL_DEPS=1 GST_LIBAV_WORK="$RUNNER_TEMP/gst-libav" \
+            bash scripts/gst/build-gst-libav.sh "$RUNNER_TEMP/libav"
+
       # AppImage: the binary links libgstreamer 1.20 (pulsar-core's in-process Wayland
-      # capture) and linuxdeploy bundles it, but NO plugins — and a distro's newer plugins
+      # capture and pulsar-render) and linuxdeploy bundles it, but NO plugins — and a distro's newer plugins
       # can't load into the old core, so on every non-Debian Wayland host the pipeline had
-      # no elements and the viewer stayed black. Bundle the plugins the pipelines use
-      # (pulsar-core pipeline/gst.rs) from this 22.04 runner and gst-launch/gst-inspect
-      # (process.rs probes the Wayland encoders with the same stack). pipewiresrc runs on
-      # the SYSTEM libpipewire (linuxdeploy's excludelist keeps it out; ABI-stable soname).
-      # linuxdeploy-plugin-gstreamer copies EVERY file of GSTREAMER_PLUGINS_DIR, hence the
-      # curated dir. nvcodec is optional (dlopens the NVIDIA driver; absent on some arches).
-      # vaapi (vaapih264enc, AMD/Intel) needs the HOST's libva — main.rs::appimage_host_libs.
+      # no elements and the viewer stayed black. scripts/gst/stage-appimage.sh picks the plugins
+      # the pipelines and the renderer use from this 22.04 runner, plus gst-launch/gst-inspect
+      # (process.rs probes the Wayland encoders with the same stack), libjack and the notices.
       - name: Stage GStreamer + libjack for the AppImage
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get install -y gstreamer1.0-tools gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
             gstreamer1.0-pipewire gstreamer1.0-vaapi
-          MA="$(uname -m)-linux-gnu"
-          SRC="/usr/lib/$MA/gstreamer-1.0"
-          DST="$RUNNER_TEMP/gst-plugins"
-          mkdir -p "$DST"
-          for p in coreelements videoconvert videotestsrc pipewire x264 videoparsersbad rtp udp vaapi; do
-            cp "$SRC/libgst$p.so" "$DST/"
-          done
-          cp "$SRC/libgstnvcodec.so" "$DST/" || echo "no nvcodec plugin on $MA"
-          echo "GSTREAMER_PLUGINS_DIR=$DST" >> "$GITHUB_ENV"
-          # libjack is on linuxdeploy's excludelist, yet libavdevice/libmpv link it — a host
-          # without JACK couldn't even start the app. Pulsar never talks to JACK, so ship it.
-          # (libva stays bundled; main.rs::appimage_host_libs swaps in the host's at start.)
-          JACK="$(readlink -f "/usr/lib/$MA/libjack.so.0")"
-          cat > "$RUNNER_TEMP/appimage.conf.json" <<EOF
-          {"bundle":{"linux":{"appimage":{"bundleMediaFramework":true,"files":{
-            "/usr/bin/gst-launch-1.0":"/usr/bin/gst-launch-1.0",
-            "/usr/bin/gst-inspect-1.0":"/usr/bin/gst-inspect-1.0",
-            "/usr/lib/libjack.so.0":"$JACK"
-          }}}}}
-          EOF
-          cat "$RUNNER_TEMP/appimage.conf.json"
+          bash scripts/gst/stage-appimage.sh "$RUNNER_TEMP/libav" "$RUNNER_TEMP/gst-plugins" \
+            "$RUNNER_TEMP/appimage.conf.json"
+          echo "GSTREAMER_PLUGINS_DIR=$RUNNER_TEMP/gst-plugins" >> "$GITHUB_ENV"
 
-      # Linux x64 DEB dependencies must match the ELF SONAMEs actually linked by
-      # this build (including the separate renderer). Generate them before Tauri
-      # bundles/signs the installers. Preserve the existing AppImage overlay and
-      # leave the ARM/Rockchip packaging path unchanged.
-      - name: Generate Linux x64 DEB runtime dependencies
-        if: matrix.name == 'linux-x64'
+      # .deb / .rpm dependencies must match the ELF SONAMEs actually linked by this build
+      # (including the separate renderer and the plugin above). Generate them before Tauri
+      # bundles/signs the installers, on top of the AppImage overlay. The Rockchip variant is
+      # left out: it brings its own libraries (resources/pulsar-rkmpp).
+      - name: Generate the .deb / .rpm runtime dependencies
+        if: startsWith(matrix.os, 'ubuntu')
         shell: bash
         run: |
-          sudo apt-get install -y dpkg-dev binutils
+          sudo apt-get install -y dpkg-dev binutils jq
           bun run tauri build --no-bundle
-          python3 scripts/deb/runtime-dependencies.py --output "$RUNNER_TEMP/deb-deps.json" \
-            target/release/pulsar src-tauri/resources/pulsar-render src-tauri/resources/ffmpeg
-          jq -s '.[0] * .[1]' "$RUNNER_TEMP/appimage.conf.json" "$RUNNER_TEMP/deb-deps.json" > "$RUNNER_TEMP/linux-bundle.conf.json"
+          python3 scripts/deb/runtime-dependencies.py --output "$RUNNER_TEMP/deps.json" \
+            --libav "$RUNNER_TEMP/libav" target/release/pulsar src-tauri/resources/pulsar-render
+          jq -s '.[0] * .[1]' "$RUNNER_TEMP/appimage.conf.json" "$RUNNER_TEMP/deps.json" > "$RUNNER_TEMP/linux-bundle.conf.json"
           mv "$RUNNER_TEMP/linux-bundle.conf.json" "$RUNNER_TEMP/appimage.conf.json"
 
       # macOS host virtual gamepad (pulsar-core input/mac_hid.rs) needs the RESTRICTED
@@ -400,7 +375,7 @@ jobs:
         run: echo "::warning title=pulsar-render-rkmpp::Bundling with the Rockchip renderer variant failed; the linux-arm64 bundles were rebuilt without it. See the 'Build app bundles' step log."
 
       # The AppImage must start and stream on distros other than the 22.04 it was built on:
-      # run its `--selftest` (bundled gst encode, pulsar-render libs, ffmpeg) in clean
+      # run its `--selftest` (bundled gst encode, pulsar-render with a working H.264 decoder) in clean
       # containers — once without libva/libjack (bundled copies) and once with them.
       # A FAIL here stops the release before anything is published.
       - name: Smoke-test the AppImage on other distros
@@ -459,7 +434,7 @@ jobs:
           if [ -n "${{ matrix.rust_targets }}" ]; then TDIR="target/${{ matrix.rust_targets }}/release"; fi
           # Tauri renames the main binary to the productName.
           cp "$TDIR/Pulsar.exe" setup-payload/pulsar.exe 2>/dev/null || cp "$TDIR/pulsar.exe" setup-payload/pulsar.exe
-          cp src-tauri/resources/ffmpeg.exe src-tauri/resources/pulsar-render.exe src-tauri/resources/ffplay.exe setup-payload/resources/
+          cp src-tauri/resources/pulsar-render.exe setup-payload/resources/
           cp src-tauri/resources/interception/interception.dll setup-payload/resources/interception/
           cp src-tauri/resources/virtual-audio-driver/* setup-payload/resources/virtual-audio-driver/
           cp src-tauri/resources/nefcon/x64/nefconw.exe setup-payload/resources/nefcon/x64/
@@ -494,7 +469,7 @@ jobs:
 
   # 2b. The Orange Pi 5 build: a .deb on Ubuntu 22.04 arm64 linked against the Rockchip
   #     multimedia PPA's ffmpeg (rkmpp hardware decoding) — the generic linux-arm64 bundles
-  #     link Ubuntu's own ffmpeg and decode in software on the board. Its updater points at
+  #     decode through GStreamer, in software on the board unless their rkmpp variant runs. Its updater points at
   #     its own channel (latest-opi5.json), so a board never "updates" to the generic build.
   #     Best effort: a failure here doesn't hold the release back.
   opi5:

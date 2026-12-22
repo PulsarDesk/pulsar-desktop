@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! mfbench synth   [secs=10] [fps=60] [WxH=1920x1080] [h264|h265|av1] [kbps=8000] [--rfi] [--out f] [--dest port]
-//! mfbench capture [secs=10] [fps=60] [h264|h265] [kbps=8000] [--out f]
+//! mfbench capture [secs=10] [fps=60] [h264|h265] [kbps=8000] [--out f] [--software]
 //! mfbench listen  <port> [secs=10] [fps=60] [h264|h265] [--out f]
 //! ```
 //! * `synth` — synthetic moving content through `MfEncoder` (the encoder alone); scripted at
@@ -10,7 +10,7 @@
 //!   a reported loss of the frame 3 back.
 //! * `capture` — this machine's monitor 0 through the whole native path
 //!   (`start_capture_encode` with `NativeEncoder::MediaFoundation`, DXGI capture): same script
-//!   through the `CaptureHandle`.
+//!   through the `CaptureHandle`. `--software` = `NativeEncoder::MfSoftware` (H.264).
 //! * `listen` — only the receiver, for timing another sender (the ffmpeg CLI fallback).
 //!
 //! The receiver times every access unit's last packet (marker bit) and prints the inter-frame
@@ -87,7 +87,11 @@ fn main() {
 				rfi: flag("--rfi"),
 				draw_mouse: true,
 				window_hwnd: None,
-				encoder: pulsar_capture::NativeEncoder::MediaFoundation,
+				encoder: if flag("--software") {
+					pulsar_capture::NativeEncoder::MfSoftware
+				} else {
+					pulsar_capture::NativeEncoder::MediaFoundation
+				},
 				// Media Foundation streams SDR 4:2:0.
 				yuv444: false,
 				hdr: false,

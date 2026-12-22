@@ -333,7 +333,7 @@ fn caps() -> crate::caps::LocalCaps {
 		encoders: vec![enc("vaapi", "gst", &["h264"]), enc("software", "ffmpeg", &["h264", "av1"])],
 		decoders: vec![dec("h264", true, "h264", "software"), dec("av1", false, "", "")],
 		#[cfg(target_os = "linux")]
-		wayland_stream: Default::default(),
+		gst_encoders: Vec::new(),
 	}
 }
 
@@ -344,8 +344,25 @@ fn unprobed_encoders_are_marked() {
 	let lines = encoder_lines(&encoder_probes(journaled, Some(&caps())), &scrubber());
 	assert_eq!(
 		lines,
-		["vaapi, va plugin (GStreamer system): H.264 ok", "software (ffmpeg): H.264/AV1 offered without a probe"]
+		["vaapi, va plugin (GStreamer system): H.264 ok", "software (installed ffmpeg): H.264/AV1 offered without a probe"]
 	);
+}
+
+/// x264 through GStreamer was probed; what an installed ffmpeg adds to the family was not.
+#[test]
+fn a_probed_family_still_shows_its_other_codecs() {
+	let journaled = vec![probe("software", "GStreamer system", "h264", Outcome::Ok)];
+	let lines = encoder_lines(&encoder_probes(journaled, Some(&caps())), &scrubber());
+	assert!(lines.contains(&"software (GStreamer system): H.264 ok".to_string()), "{lines:?}");
+	assert!(lines.contains(&"software (installed ffmpeg): AV1 offered without a probe".to_string()), "{lines:?}");
+}
+
+#[test]
+fn a_missing_store_extension_is_named() {
+	let mut c = caps();
+	c.decoders[1].name = "store-extension-missing".into();
+	let line = decoder_line(&decoder_probes(Some(&c), false)[1], &scrubber());
+	assert_eq!(line, "AV1: failed: the Microsoft Store video extension is not installed");
 }
 
 /// After a failed decoder probe the caps hold a guess; the report must not call it a result.

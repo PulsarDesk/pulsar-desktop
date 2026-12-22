@@ -24,4 +24,4 @@ pub(crate) mod hdr;
 // `dxgi::CaptureDevice`. The display keep-alive + TIME_CRITICAL priority are engaged
 // ONCE for the whole capture thread by `lib.rs`'s thread body (its own guards), so the
 // pacing loop no longer re-engages thread-global SetThreadExecutionState/priority here.
-pub use device::{CaptureDevice, RunExit};
+pub use device::{CaptureDevice, RunExit, RETRY_FIRST, RETRY_REBUILD, RETRY_SWITCH};

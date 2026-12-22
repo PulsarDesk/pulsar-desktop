@@ -19,6 +19,20 @@ publish = false
 name = "pulsar-render"
 path = "src/main.rs"
 
+# Linux video decode backend (issue #24: a .deb linked against one FFmpeg soname did not
+# install on distros with another):
+# - default (`gst`): GStreamer — appsrc → parser → the best validated decoder (VA, VA-API,
+#   NVDEC, dav1d, gst-libav software) → appsink. GStreamer 1.x is ABI-stable, so one build
+#   runs on every distro. `video_gst.rs` + `gst_probe.rs`.
+# - `libav`: libavcodec linked directly (`decode.rs` + the libav half of `video.rs`) — the
+#   Rockchip variant (`pulsar-render-rkmpp`, ffmpeg-rockchip) and the Orange Pi image build
+#   with `--no-default-features --features libav`. When both are on, libav wins.
+# Windows / macOS ignore both (Media Foundation / VideoToolbox).
+[features]
+default = ["gst"]
+gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:gstreamer-allocators"]
+libav = ["dep:ffmpeg-sys-next"]
+
 [dependencies]
 # `monochrome_emoji_fonts` = the NotoEmoji + emoji-icon-font fallbacks egui ≤0.36 bundled by
 # default (0.37 made `default_fonts` opt-in and the emoji fonts a separate feature).
@@ -65,7 +79,15 @@ libc = "0.2"
 # rkmpp boards' patched FFmpeg 4.4 (Orange Pi 5 / Ubuntu 22.04) AND desktop FFmpeg ≥7
 # (where 4.4's bindgen broke on the removed avfft.h). The decode code sticks to the stable
 # send/receive API, which exists in both.
-ffmpeg-sys-next = { version = "8", default-features = false, features = ["avcodec", "avformat"] }
+ffmpeg-sys-next = { version = "8", default-features = false, features = ["avcodec", "avformat"], optional = true }
+# The default decode backend (feature `gst`): the same 0.25 binding pulsar-core's in-process
+# host pipelines use (one gst crate version in the tree). `-app` = appsrc / appsink,
+# `-allocators` = the dmabuf fd of a zero-copy decoder output.
+gstreamer = { version = "0.25", optional = true }
+gstreamer-app = { version = "0.25", optional = true }
+# v1_18: the HDR transfer functions (SMPTE ST 2084 / HLG) in colorimetry (GStreamer >= 1.18).
+gstreamer-video = { version = "0.25", optional = true, features = ["v1_18"] }
+gstreamer-allocators = { version = "0.25", optional = true }
 
 # Windows: native zero-copy renderer, Moonlight-style. Media Foundation HW decoder (DXVA →
 # ID3D11Texture2D, no ffmpeg/libclang needed) → ID3D11VideoProcessor NV12→RGB → DXGI swapchain

@@ -104,9 +104,18 @@ pub(crate) mod hdr_conv;
 // The display GPU's own hardware encoder via Media Foundation (measured against NVENC).
 #[cfg(windows)]
 pub(crate) mod mf;
+// Microsoft's software H.264 encoder: the last resort without a hardware encoder.
+#[cfg(windows)]
+pub(crate) mod mf_sw;
+// BGRA → NV12 for the Media Foundation encoders (VideoProcessor, or the CPU).
+#[cfg(windows)]
+mod nv12_conv;
+// Encoder size limits and the watch over an encoder that stopped working (pure).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod limits;
 // Long-term-reference loss recovery bookkeeping (Media Foundation encoders; pure, unit-tested).
 #[cfg_attr(not(windows), allow(dead_code))]
-mod ltr;
+pub(crate) mod ltr;
 // Which hardware Media Foundation encoders this machine has, and what they take.
 #[cfg(windows)]
 pub(crate) mod mf_probe;
@@ -285,6 +294,7 @@ pub(crate) fn cap_dbg(msg: &str) {
 // Tunables the host derives 1:1 from `on_stream` (see `lib.rs` adapter).
 // ===========================================================================
 #[cfg(windows)]
+#[derive(Clone)]
 pub struct EncParams {
 	/// Encode (output) size — may be downscaled from native (auto caps at 1080p).
 	pub width: u32,

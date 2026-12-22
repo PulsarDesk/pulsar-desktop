@@ -405,7 +405,11 @@ pub fn run() {
 				}
 				// Session ended: hide the video window (reveal the webview) + idle, WITHOUT
 				// exiting — keeps our EGL context alive so WebKit's shared Mali GL isn't corrupted.
-				Some("hide") => IDLE.store(true, Ordering::SeqCst),
+				Some("hide") => {
+					IDLE.store(true, Ordering::SeqCst);
+					// (The "no decoder" message would bring the window back at the next `show`.)
+					video::clear_no_decoder();
+				}
 				// Live display-scale change of the app window → the overlay follows.
 				Some("uiscale") => {
 					if let Some(s) = it.next().and_then(parse_ui_scale) {
@@ -2150,8 +2154,10 @@ unsafe fn real_run(wid: u64, mode: Mode) {
 
 		// Reveal the video window the moment the first frame lands. Embedded starts hidden
 		// (the webview "waiting for the host" loader shows) until here, so a not-yet-sharing
-		// host never leaves a black window.
-		if have_video && !win_visible {
+		// host never leaves a black window. A stream nothing here can decode shows it too, with the
+		// reason in place of the picture: no first frame will ever come.
+		let no_decoder = *video::NO_DECODER.lock().unwrap();
+		if (have_video || no_decoder.is_some()) && !win_visible {
 			xlib::XMapWindow(xd, win);
 			xlib::XSync(xd, xlib::False);
 			win_visible = true;
@@ -2270,7 +2276,9 @@ unsafe fn real_run(wid: u64, mode: Mode) {
 			let mut full = g.egui_ctx.run_pass(raw_input, |ctx| {
 				cmds = overlay::draw(ctx, &state, &mut ov_ui);
 				// "Switching screen…" or "stream stopped" indicator over the held last frame.
-				if video::SWITCHING.load(Ordering::Relaxed) {
+				if let Some(codec) = no_decoder {
+					overlay::draw_no_decoder(ctx, codec);
+				} else if video::SWITCHING.load(Ordering::Relaxed) {
 					overlay::draw_switching(ctx);
 				} else if video::STALLED.load(Ordering::Relaxed) {
 					overlay::draw_stalled(ctx);
@@ -2324,6 +2332,7 @@ unsafe fn real_run(wid: u64, mode: Mode) {
 				|| cursor_draw.is_some()
 				|| host_draw.is_some()
 				|| local_ptr.is_some()
+				|| no_decoder.is_some()
 				|| switching
 				|| stalled
 				|| recovering
@@ -2344,7 +2353,9 @@ unsafe fn real_run(wid: u64, mode: Mode) {
 					..Default::default()
 				};
 				let mut full = g.egui_ctx.run_pass(raw_input, |ctx| {
-					if switching {
+					if let Some(codec) = no_decoder {
+						overlay::draw_no_decoder(ctx, codec);
+					} else if switching {
 						overlay::draw_switching(ctx);
 					} else if stalled {
 						// Stream-stopped indicator: surfaces the stall state that the webview's

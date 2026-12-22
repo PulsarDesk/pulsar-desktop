@@ -149,3 +149,70 @@ pub(crate) fn clear_update_installing() {
 		let _ = std::fs::remove_file(path);
 	}
 }
+
+/// Whether `name` is a leftover of an earlier install in the app folder: a renamed-away old
+/// exe (`pulsar.old-<n>.exe`, `pulsar.exe.old`, …: an update or a dev install moves the
+/// locked running exe aside to write the new one) or a program older releases bundled.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_leftover(name: &str) -> bool {
+	let n = name.to_ascii_lowercase();
+	let old_exe = n.starts_with("pulsar")
+		&& (n.contains(".old-") || n.ends_with(".old") || n.ends_with(".old.exe"));
+	old_exe || n == "ffplay.exe"
+}
+
+/// Startup, best effort, in the background: delete install leftovers (see [`is_leftover`])
+/// next to the running exe and in its `resources\`. Errors are ignored (a non-elevated
+/// Pulsar cannot write Program Files; the next elevated start does it). Never touches the
+/// running exe itself.
+#[cfg(windows)]
+pub(crate) fn remove_install_leftovers() {
+	let Ok(me) = std::env::current_exe() else { return };
+	let Some(dir) = me.parent().map(|d| d.to_path_buf()) else { return };
+	// The ffmpeg.exe (130 MB) older releases bundled: only in `resources\`, never a copy the user
+	// put elsewhere. Before anything asks whether there is an ffmpeg here, so not in the
+	// background. Not in dev builds, whose `resources\` is the developer's.
+	#[cfg(not(debug_assertions))]
+	if std::fs::remove_file(dir.join("resources").join("ffmpeg.exe")).is_ok() {
+		tracing::info!("removed the ffmpeg.exe an older release bundled");
+	}
+	std::thread::spawn(move || {
+		let me = std::fs::canonicalize(&me).unwrap_or(me);
+		for d in [dir.clone(), dir.join("resources")] {
+			let Ok(entries) = std::fs::read_dir(&d) else { continue };
+			for e in entries.flatten() {
+				let path = e.path();
+				let name = e.file_name().to_string_lossy().into_owned();
+				if !is_leftover(&name) || !path.is_file() {
+					continue;
+				}
+				if std::fs::canonicalize(&path).is_ok_and(|p| p == me) {
+					continue;
+				}
+				match std::fs::remove_file(&path) {
+					Ok(()) => tracing::info!(file = %path.display(), "removed install leftover"),
+					Err(err) => tracing::debug!(file = %path.display(), %err, "install leftover kept"),
+				}
+			}
+		}
+	});
+}
+
+#[cfg(test)]
+mod tests {
+	use super::is_leftover;
+
+	#[test]
+	fn leftovers() {
+		assert!(is_leftover("pulsar.old-213136.exe"));
+		assert!(is_leftover("Pulsar.OLD-1.exe"));
+		assert!(is_leftover("pulsar.exe.old"));
+		assert!(is_leftover("pulsar.old.exe"));
+		assert!(is_leftover("ffplay.exe"));
+		assert!(!is_leftover("pulsar.exe"));
+		assert!(!is_leftover("pulsar-render.exe"));
+		assert!(!is_leftover("ffmpeg.exe"));
+		assert!(!is_leftover("uninstall.exe"));
+		assert!(!is_leftover("holder.old-1.exe"));
+	}
+}

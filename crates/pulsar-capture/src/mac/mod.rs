@@ -21,3 +21,5 @@ mod vt;
 
 #[cfg(target_os = "macos")]
 pub use capture::{display_rect, list_displays, start_capture_encode};
+#[cfg(target_os = "macos")]
+pub use vt::vt_codecs;

@@ -10,6 +10,9 @@ use super::*;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod opus_rtp;
 
+/// The default endpoint's loopback for the in-process encoder (no ffmpeg on the machine).
+#[cfg(any(windows, test))]
+mod endpoint_pcm;
 /// DualSense-aware capture: the default endpoint's loopback while a virtual pad is plugged, so
 /// the pad's own speaker/haptics audio stays out of the stream (process loopback otherwise).
 #[cfg(windows)]
@@ -41,7 +44,12 @@ pub(super) fn spawn_loopback_audio(
 	pinned_default: Option<String>,
 	req_layout: pulsar_core::audio::ChannelLayout,
 	quality: pulsar_core::audio::AudioQuality,
+	epoch: &crate::process::ProcEpoch,
 ) -> bool {
+	// Without an ffmpeg CLI: the same endpoint in stereo through the in-process encoder.
+	if !crate::process::ffmpeg_runs(ffmpeg) {
+		return endpoint_pcm::start(dest, pinned_default, quality, epoch);
+	}
 	use pulsar_core::audio::LoopbackFormat;
 	use std::process::Stdio;
 	// Read the format of the SAME endpoint the capture will tap: the pinned virtual sink
@@ -264,6 +272,9 @@ pub(super) fn spawn_process_loopback_audio(
 			opus_rtp::Codec::L16 => "in-process raw PCM (L16)",
 		}
 	} else {
+		if !crate::process::ffmpeg_runs(ffmpeg) {
+			return false;
+		}
 		let mut args: Vec<String> = vec![
 			"-hide_banner".into(),
 			"-loglevel".into(),
@@ -367,6 +378,9 @@ pub(super) fn spawn_system_audio_mac(
 			opus_rtp::Codec::L16 => "in-process raw PCM (L16)",
 		}
 	} else {
+		if !crate::process::ffmpeg_runs(ffmpeg) {
+			return false;
+		}
 		let mut args: Vec<String> = vec![
 			"-hide_banner".into(),
 			"-loglevel".into(),
@@ -524,7 +538,9 @@ fn spawn_pulse_audio_linux(
 			}
 		}
 		drop(out);
-		if total == 0 {
+		if total == 0 && !crate::process::ffmpeg_runs(&ffmpeg) {
+			tracing::warn!("audio: parec delivered nothing and no ffmpeg CLI is installed — no sound in this stream");
+		} else if total == 0 {
 			// parec could not record at all. A teardown also ends it (its child is killed with
 			// the session's processes, and the epoch moves on under the same lock the fallback
 			// is spawned under, so it never outlives that teardown).
@@ -1287,6 +1303,10 @@ fn effective_audio_input(
 /// virtual output), or `None` if ffmpeg fails or no audio device matches.
 #[cfg(all(not(windows), not(target_os = "linux")))]
 fn avfoundation_input_index(ffmpeg: &str, target: &str) -> Option<u32> {
+	// Only the ffmpeg input takes an index; ScreenCaptureKit records the apps without one.
+	if !crate::process::ffmpeg_runs(ffmpeg) {
+		return None;
+	}
 	let out = std::process::Command::new(ffmpeg)
 		.args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
 		.output()
@@ -1560,6 +1580,8 @@ pub(super) fn restore_stale_mute_fallback() {
 /// (virtual-sink) default and stays live. On Linux/macOS, where capture is a separate
 /// `.monitor`/system source (not the muted endpoint), the historic endpoint-mute path is
 /// kept.
+///
+/// Returns a line for the host's activity list when the client gets no sound at all.
 fn start_audio_and_mute(
 	procs: &Arc<Mutex<Vec<Child>>>,
 	ffmpeg: &str,
@@ -1577,7 +1599,8 @@ fn start_audio_and_mute(
 	// The session's stream generation: an in-process audio encoder stops when it moves on
 	// (re-stream / teardown), as an ffmpeg encoder dies with the `procs` drain.
 	#[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux")), allow(unused_variables))] epoch: &crate::process::ProcEpoch,
-) {
+) -> Option<&'static str> {
+	let mut note = None;
 	// Audio: a second ffmpeg streams Opus/RTP to `audio_dest` — the client's audio
 	// port directly (legacy), or the local media-over-session intake (the forwarder
 	// ships it through the encrypted session). Transmit + host-silent are driven by
@@ -1594,6 +1617,22 @@ fn start_audio_and_mute(
 		req.audio_layout
 	} else {
 		host_layout
+	};
+	// Surround and a capture device picked by name are recorded by the ffmpeg CLI only. Without
+	// one: the system mix, in stereo.
+	let have_ffmpeg = crate::process::ffmpeg_runs(ffmpeg);
+	let neg_layout = if !have_ffmpeg && neg_layout.channels() > 2 {
+		tracing::info!(asked = neg_layout.channels(), "audio: surround needs an ffmpeg CLI — streaming stereo");
+		pulsar_core::audio::ChannelLayout::Stereo
+	} else {
+		neg_layout
+	};
+	#[cfg(any(windows, target_os = "macos"))]
+	let system_mix = acfg.audio_loopback() || {
+		if !have_ffmpeg {
+			tracing::warn!(device = %acfg.audio_input, "audio: a named capture device needs an ffmpeg CLI — streaming the system mix");
+		}
+		!have_ffmpeg
 	};
 	// Resolve host audio policy (game-mode override: forces transmit ON).
 	// mute_host: OR — either the client's host-silent request (game mode) OR the host
@@ -1688,7 +1727,7 @@ fn start_audio_and_mute(
 			// Stereo only (fixed capture format): a surround request keeps the endpoint path,
 			// as does a user-named capture device (when not redirecting).
 			let system_started = !process_started
-				&& (pinned_active || acfg.audio_loopback())
+				&& (pinned_active || system_mix)
 				&& neg_layout.channels() <= 2
 				&& pulsar_core::audio::process_loopback_supported()
 				&& spawn_process_loopback_audio(
@@ -1703,8 +1742,8 @@ fn start_audio_and_mute(
 				);
 			process_started
 				|| system_started
-				|| ((pinned_active || acfg.audio_loopback())
-					&& spawn_loopback_audio(procs, ffmpeg, &dest, pinned, neg_layout, req.audio_quality))
+				|| ((pinned_active || system_mix)
+					&& spawn_loopback_audio(procs, ffmpeg, &dest, pinned, neg_layout, req.audio_quality, epoch))
 		};
 		// macOS: the system mix through ScreenCaptureKit (all apps but Pulsar) whenever the user
 		// did not name an AVFoundation device — also with a host-silent redirect armed (SCK taps
@@ -1712,7 +1751,7 @@ fn start_audio_and_mute(
 		// Stereo only; a surround request, macOS < 13 or a refused start keep the ffmpeg
 		// AVFoundation input below.
 		#[cfg(target_os = "macos")]
-		let started_audio = (acfg.audio_loopback() || UNIX_SILENT_SOURCE.lock().unwrap().is_some())
+		let started_audio = (system_mix || UNIX_SILENT_SOURCE.lock().unwrap().is_some())
 			&& neg_layout.channels() <= 2
 			&& pulsar_core::audio::system_audio_supported()
 			&& spawn_system_audio_mac(procs, ffmpeg, &dest, neg_layout, req.audio_quality, epoch);
@@ -1730,7 +1769,10 @@ fn start_audio_and_mute(
 		);
 		#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 		let started_audio = false;
-		if !started_audio {
+		if !started_audio && !have_ffmpeg {
+			tracing::error!("audio: {NO_AUDIO}");
+			note = Some(NO_AUDIO);
+		} else if !started_audio {
 			// Direct-capture (dshow / pulse `.monitor` / avfoundation) fallback. Honor the
 			// NEGOTIATED channel layout so a 5.1/7.1 source is encoded as multistream Opus
 			// (the loopback path above derives the layout from the live endpoint instead).
@@ -1748,7 +1790,10 @@ fn start_audio_and_mute(
 			let input = effective_audio_input(acfg.audio_input());
 			let (_, aargs) =
 				pulsar_core::audio::audio_command_quality(&input, &dest, neg_layout, req.audio_quality);
-			let _ = spawn_tracked(procs, ffmpeg, &aargs);
+			if let Err(e) = spawn_tracked(procs, ffmpeg, &aargs) {
+				tracing::error!("audio: {e}");
+				note = Some(NO_AUDIO);
+			}
 		}
 	}
 	// Apply the DEFERRED endpoint-mute fallback (no virtual sink / null sink present),
@@ -1763,6 +1808,7 @@ fn start_audio_and_mute(
 		#[cfg(not(windows))]
 		unix_mute_fallback(true);
 	}
+	note
 }
 
 /// Retransmit ring depth for media-over-session video (packets ≈ a few hundred ms
@@ -2325,6 +2371,11 @@ fn apply_screen_adaptation(
 	None
 }
 
+/// How long a Wayland AV1 encoder has for its first picture before the start counts as failed
+/// (PipeWire repeats the last frame every second on a still screen).
+#[cfg(target_os = "linux")]
+const AV1_FIRST_PICTURE_WITHIN: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Build the per-session `on_stream` handler. A (re-)stream request restarts
 /// capture: it kills any ffmpeg/native capture already running for this session,
 /// then spawns the new encode (native DXGI+NVENC on Windows, else ffmpeg), pushes
@@ -2402,6 +2453,9 @@ pub(super) fn make_on_stream(
 	// changed" fast paths (in-process libav / X11 gst) nor the bitrate-step absorbs below take
 	// it (new capture geometry / an IDR). Every OS.
 	host_restart: Arc<std::sync::atomic::AtomicBool>,
+	// The channel those watchers use: a start that failed with every encoder tries itself again
+	// through it (`FailedStart`).
+	retry_tx: tokio::sync::mpsc::Sender<StreamReq>,
 	// Set by failover.rs right before it re-issues a request through the restream channel: the
 	// next request is a restart the host ordered (this session's native capture stalled, or
 	// NVENC is back for a session on a fallback encoder) and is carried out in full.
@@ -2471,14 +2525,14 @@ pub(super) fn make_on_stream(
 	// stalled whenever the driver itself turned out to be fine.
 	#[cfg(windows)]
 	let mut native_stalled_at: Option<u64> = None;
-	// The running native capture encodes with the GPU's Media Foundation encoder (a host without
-	// NVENC), and whether that path failed for THIS session (stalled, stuck, or its build timed
-	// out): the session then keeps the ffmpeg CLI chain. Nothing global — an MF stall says
-	// nothing about NVENC or other sessions.
+	// The encoder the running native capture was started with, and the ones (Media Foundation, the
+	// software MFT) that failed for THIS session (stalled, stuck, or their build failed): the
+	// session goes on with the next encoder. Nothing global — such a stall says nothing about
+	// NVENC (which has its own bookkeeping, `native_stalled_at`) or other sessions.
 	#[cfg(windows)]
-	let mut native_is_mf = false;
+	let mut native_enc = pulsar_capture::NativeEncoder::Nvenc;
 	#[cfg(windows)]
-	let mut native_mf_off = false;
+	let mut native_off: Vec<pulsar_capture::NativeEncoder> = Vec::new();
 	// The request the running ffmpeg CLI encode (Windows/macOS software/fallback path) was
 	// started with, and when: ffmpeg can't change its bitrate live, so every ABR step used to
 	// restart capture (a visible gap + keyframe each time → stutter, and the gap itself read as
@@ -2487,6 +2541,10 @@ pub(super) fn make_on_stream(
 	// the in-process libav and Wayland pipelines take steps live above, and a stream on one of
 	// them clears this so a request for a dead engine is never absorbed.
 	let mut last_ff_req: Option<(StreamReq, std::time::Instant)> = None;
+	// Set while no encoder could be started for the last request: when it is tried again.
+	let mut failed_start: Option<FailedStart> = None;
+	// Counts the full (re)starts: a retry queued for an older one does nothing.
+	let start_no = Arc::new(std::sync::atomic::AtomicU64::new(0));
 	// Cancel flag for the current stream's G2 native encode-stats reporter thread (spawned per
 	// native (re)stream below). Held across restreams so a slow-path restream/teardown can stop
 	// the PRIOR reporter before a new one starts — binding the reporter to its stream generation
@@ -2683,9 +2741,14 @@ pub(super) fn make_on_stream(
 					// below must not walk into the same capture again — NVENC is off until a
 					// probe child gets an answer from the driver (`process::nv`). A thread that
 					// simply died is no such sign; it gets its plain restart.
-					if alive && (forced || !joined || flat >= NATIVE_STUCK_AFTER) && native_is_mf {
-						tracing::warn!("native Media Foundation capture stalled → this session keeps the ffmpeg chain");
-						native_mf_off = true;
+					let other = native_enc != pulsar_capture::NativeEncoder::Nvenc;
+					// A stand-in for NVENC is also restarted when that is back (`failover`): no stall.
+					let nvenc_back = native_stalled_at.is_some_and(|at| at != crate::process::nvenc_back_epoch());
+					if alive && other && ((forced && !nvenc_back) || !joined || flat >= NATIVE_STUCK_AFTER) {
+						tracing::warn!(encoder = ?native_enc, "native capture stalled → this session takes the next encoder");
+						native_off.push(native_enc);
+					} else if other {
+						// A plain restart.
 					} else if alive && (forced || !joined || flat >= NATIVE_STUCK_AFTER) {
 						// (The reporter made the report itself before it forced this restart;
 						// a second one would only send another probe.)
@@ -2752,6 +2815,8 @@ pub(super) fn make_on_stream(
 				}
 			};
 			if handled {
+				// Stored only while NVENC is expected back (see the end of a full restart).
+				refresh_last_req(&last_req_store, &req);
 				tracing::info!(display_idx = req.display_idx, disp, bitrate, "native live restream (fast path)");
 				return;
 			}
@@ -2831,7 +2896,9 @@ pub(super) fn make_on_stream(
 		// restart, native ones included: for a native stream it is what keeps the client's
 		// periodic, unchanged re-request from restarting it (the live fast path above returns only
 		// on a change); retiring a native thread clears it.
-		if let Some((prev, at)) = last_ff_req.as_ref().filter(|_| !forced && !host_ordered) {
+		if let Some((prev, at)) =
+			last_ff_req.as_ref().filter(|_| !forced && !host_ordered && failed_start.is_none())
+		{
 			let mut probe = prev.clone();
 			probe.bitrate_kbps = req.bitrate_kbps;
 			if probe == req && cli_bitrate_absorbs(prev.bitrate_kbps, req.bitrate_kbps, at.elapsed()) {
@@ -2845,6 +2912,26 @@ pub(super) fn make_on_stream(
 				return;
 			}
 		}
+		// Nothing could be started for this request a moment ago: not again before the retry is due,
+		// whoever asks (the client's keyframe requests re-issue it every 1.5 s). Each attempt holds
+		// the session for seconds and may leave a thread behind in a GPU driver.
+		let same_as_failed = match (&failed_start, last_ff_req.as_ref()) {
+			(Some(f), Some((prev, _))) => {
+				let mut probe = prev.clone();
+				probe.bitrate_kbps = req.bitrate_kbps;
+				let same = probe == req;
+				if same && !forced && !f.due(std::time::Instant::now()) {
+					refresh_last_req(&last_req_store, &req);
+					return;
+				}
+				same
+			}
+			_ => false,
+		};
+		if !same_as_failed {
+			failed_start = None;
+		}
+		let this_start = start_no.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
 		last_ff_req = Some((req.clone(), std::time::Instant::now()));
 		let cfg = stream_cfg.lock().unwrap().clone();
 		// A (re-)stream supersedes any prior cursor poller; the (maybe) new KMS branch below
@@ -3045,21 +3132,48 @@ pub(super) fn make_on_stream(
 			} else {
 				req.encoder.clone()
 			};
-			let validated = crate::process::validated_gst_encoders();
+			let validated = super::linux_encoders(crate::process::validated_gst_encoders());
 			let (genc, gcodec) = crate::process::pick_gst(&validated, &enc_pref, &req.codec)
 				.unwrap_or((pipeline::gst::GstEncoder::X264, pipeline::VCodec::H264));
-			let fragment =
-				pipeline::gst::encoder_fragment_with(genc, gcodec, bitrate, fps, req.loss_recovery)
-					.unwrap_or_else(|| {
-						pipeline::gst::encoder_fragment_with(
-							pipeline::gst::GstEncoder::X264,
-							pipeline::VCodec::H264,
-							bitrate,
-							fps,
-							req.loss_recovery,
-						)
-						.expect("x264/h264 fragment always builds")
-					});
+			if codec_from_str(&req.codec) == pipeline::VCodec::Av1 && gcodec != pipeline::VCodec::Av1 {
+				// The client's decoder is set up for AV1 and no encoder here has it (any more):
+				// another codec would stay black. Its next connection gets caps without AV1.
+				cap_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				if let Some(old) = cap_slot.lock().unwrap().take() {
+					tokio::spawn(old.stop());
+				}
+				super::linux_av1::report(&stats_out, &app_h, &peer, sid, crate::i18n::wire("host.av1Failed").to_string());
+				return;
+			}
+			if let Some(msg) = other_codec_error(&req.codec, &req.decode_codecs, (!validated.is_empty()).then_some(gcodec)) {
+				cap_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				if let Some(old) = cap_slot.lock().unwrap().take() {
+					tokio::spawn(old.stop());
+				}
+				super::linux_av1::report(&stats_out, &app_h, &peer, sid, msg);
+				return;
+			}
+			// NVIDIA: the NVENC SDK encoder on the portal's raw frames (reference-frame
+			// invalidation on a client-reported loss); pulsar-core falls back to the gst encoder
+			// on the same portal session when it cannot be built.
+			let sdk = super::nvenc_frames::for_stream(&req, genc, gcodec, fps, bitrate, vdest);
+			// The gst encoder: the pick's own, or another family's when only the SDK has the codec.
+			let gst_enc = crate::process::gst_encoder_for(&validated, genc, gcodec, |e| {
+				crate::process::gst_fragment(e, gcodec, bitrate, fps, req.loss_recovery)
+			})
+			// Nothing validated: a plain x264 start fails visibly.
+			.or_else(|| {
+				(gcodec == pipeline::VCodec::H264).then(|| {
+					let x264 = pipeline::gst::GstEncoder::X264;
+					let f = pipeline::gst::encoder_fragment_with(x264, gcodec, bitrate, fps, req.loss_recovery);
+					(x264, f.expect("x264/h264 fragment always builds"))
+				})
+			});
+			let (gst_family, fragment) = match gst_enc {
+				Some((e, f)) => (Some(e), f),
+				// Empty = the SDK encoder or nothing (`capture::start_full_with_au`).
+				None => (None, String::new()),
+			};
 			// Encode summary for the client's stats panel (the Wayland path never sent
 			// one before, so the panel showed nothing).
 			let fps_part = if eff_fps != req_fps {
@@ -3070,7 +3184,7 @@ pub(super) fn make_on_stream(
 			let wl_label = format!(
 				"{} · {} · — · {} · {} {}",
 				vcodec_label(gcodec),
-				genc.label(),
+				gst_family.unwrap_or(genc).label(),
 				fps_part,
 				(bitrate as f32 / 1000.0).round() as u32,
 				crate::i18n::wire("stream.mbitTarget")
@@ -3123,42 +3237,28 @@ pub(super) fn make_on_stream(
 			let picker_shown = token.is_none();
 			let requested_idx = req.display_idx;
 			let wayland_pick = wayland_pick.clone();
-			// NVIDIA host: the NVENC SDK encoder on the portal's raw frames (reference-frame
-			// invalidation on a client-reported loss); pulsar-core falls back to `fragment` on
-			// the same portal session when it cannot be built. Screen casts only (a window cast
-			// keeps the gst pipeline, which scales it into its box).
-			let sdk_codec = super::libav::sdk_codec(gcodec);
-			// The codec list is only read once the background probe answered (it is cached
-			// then) — never a driver call on this task.
-			let sdk_ready = super::linux_nvenc_sdk();
-			wl_heals = None;
-			let frames = (!wl_window
-				&& super::nvenc_frames::wanted(
-					sdk_ready,
-					if sdk_ready { pulsar_capture::nvenc_codecs() } else { &[] },
-					genc,
-					&enc_pref,
-					sdk_codec,
-					std::env::var("PULSAR_NVENC_SDK").ok().as_deref(),
-				))
-			.then(|| {
-				super::nvenc_frames::factory(pulsar_capture::NvencCudaParams {
-					width: 0,
-					height: 0,
-					fps,
-					bitrate_kbps: bitrate,
-					dest: format!("{ip}:{port}"),
-					codec: sdk_codec,
-					low_latency: match req.quality {
-						QualityPref::Quality => false,
-						QualityPref::Latency => true,
-						QualityPref::Balanced => req.game_mode,
-					},
-					intra_refresh: req.loss_recovery == pulsar_core::service::LossRecovery::IntraRefresh,
-					rfi: req.rfi,
-					device: std::env::var("PULSAR_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
-				}, wl_heals.insert(Arc::default()).clone())
-			});
+			let (frames, heals) = sdk.unzip();
+			wl_heals = heals;
+			// AV1 out of a gst encoder: the app sends its temporal units.
+			let mut on_au = None;
+			let mut au_count = None;
+			let mut av1 = None;
+			if gcodec == pipeline::VCodec::Av1 {
+				match super::linux_av1::packetizer(vdest, fps, pace_target_kbps.clone()) {
+					Ok((f, n)) => (on_au, au_count) = (Some(f), Some(n)),
+					Err(e) => tracing::warn!("no socket for the AV1 packetizer: {e}"),
+				}
+				av1 = Some(super::linux_av1::Av1Start {
+					tried: frames.is_some().then_some(genc).into_iter().chain(gst_family).collect(),
+					req: req.clone(),
+					retry_tx: retry_tx.clone(),
+					host_restart: host_restart.clone(),
+					stats: stats_out.clone(),
+					app_h: app_h.clone(),
+					peer: peer.clone(),
+					sid,
+				});
+			}
 			// The stats line once the SDK encoder took the stream (the one above names the gst pick).
 			let sdk_label = format!(
 				"{} · {} · — · {} · {} {}",
@@ -3169,7 +3269,7 @@ pub(super) fn make_on_stream(
 				crate::i18n::wire("stream.mbitTarget")
 			);
 			// AppImage: an encoder that only validated on the system gst runs there.
-			let system_gst = crate::process::gst_on_system(genc, gcodec);
+			let system_gst = gst_family.is_some_and(|e| crate::process::gst_on_system(e, gcodec));
 			let restore_token = token_slot;
 			let cap_slot = cap_slot.clone();
 			// This (re-)stream's generation: capture::start can sit in the portal
@@ -3180,6 +3280,7 @@ pub(super) fn make_on_stream(
 			// Clone for the spawned capture task; the param `app_h` stays owned so the
 			// synchronous audio+host-mute below (and FnMut re-calls) can still use it.
 			let app_h_task = app_h.clone();
+			let audio_peer = peer.clone();
 			let peer = peer.clone();
 			let stats_task = stats_out.clone();
 			tokio::spawn(async move {
@@ -3205,7 +3306,7 @@ pub(super) fn make_on_stream(
 				// instead of leaving the dialog up — capture.rs's SessionCloseGuard
 				// then closes the portal session and dismisses the picker.
 				let started = {
-					let start_fut = pulsar_core::capture::start_full(
+					let start_fut = pulsar_core::capture::start_full_with_au(
 						&ip,
 						port,
 						&fragment,
@@ -3213,6 +3314,7 @@ pub(super) fn make_on_stream(
 						system_gst,
 						source,
 						frames,
+						on_au,
 					);
 					tokio::pin!(start_fut);
 					loop {
@@ -3260,6 +3362,8 @@ pub(super) fn make_on_stream(
 								let _ = stats_task.try_send(DataMsg::StreamedDisplay(p));
 							}
 						}
+						// Until its first picture, an AV1 gst encoder counts as not started.
+						let mut first_au = au_count.filter(|_| !cap.is_raw_frames());
 						if cap.is_raw_frames() {
 							crate::hw_report::journal::note_host_stream(&sdk_label, "portal (PipeWire)");
 							let _ = stats_task.try_send(DataMsg::Stats(sdk_label));
@@ -3294,12 +3398,34 @@ pub(super) fn make_on_stream(
 						// Nothing else notices a pipeline that dies mid-stream (gst error/EOS,
 						// the gst-launch fallback exiting): the viewer would sit on its last
 						// frame or black. Report it once, like a failed start.
+						let started_at = std::time::Instant::now();
 						loop {
 							tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 							if cap_gen.load(Ordering::SeqCst) != gen {
 								return;
 							}
 							let alive = cap_slot.lock().unwrap().as_ref().map(|c| c.is_alive());
+							if first_au.as_ref().is_some_and(|n| n.load(Ordering::Relaxed) > 0) {
+								first_au = None;
+							}
+							let given_up = alive == Some(false) || started_at.elapsed() >= AV1_FIRST_PICTURE_WITHIN;
+							if first_au.is_some() && given_up {
+								// Out of the slot first: a restart must not be absorbed by it.
+								let dead = {
+									let mut slot = cap_slot.lock().unwrap();
+									if cap_gen.load(Ordering::SeqCst) != gen {
+										return;
+									}
+									slot.take()
+								};
+								if let Some(c) = dead {
+									c.stop().await;
+								}
+								if let Some(av1) = av1.take() {
+									av1.failed("the encoder put out no picture");
+								}
+								return;
+							}
 							match alive {
 								Some(true) => continue,
 								None => return,
@@ -3323,6 +3449,13 @@ pub(super) fn make_on_stream(
 						// LOG it (not just the UI event): a headless/CLI host has no webview for the
 						// toast, so a Wayland capture failure (portal/pipewire/gst) was otherwise invisible.
 						tracing::error!(err = %e, "wayland capture::start failed");
+						// The AV1 encoder itself failed (not the portal, which was never asked or
+						// was dismissed).
+						let encoder_failed = e.downcast_ref::<pulsar_core::capture::StartError>().is_some();
+						if let Some(av1) = av1.take().filter(|_| encoder_failed) {
+							av1.failed(&e.to_string());
+							return;
+						}
 						// And tell the CLIENT ("!" = stream error, see on_failed below): the
 						// viewer otherwise waited on a black screen with no hint why.
 						let msg = format!("{}: {e}", crate::i18n::wire("host.captureFailed"));
@@ -3345,7 +3478,12 @@ pub(super) fn make_on_stream(
 			// ffmpeg is tracked in `procs` and killed on (re-)stream/teardown.
 			let ffmpeg = ffmpeg_bin(&app_h);
 			// No per-process audio loopback on the Wayland path (process-loopback is Windows-only).
-			start_audio_and_mute(&procs, &ffmpeg, &app_h, adest, &req, sid, None, &proc_epoch);
+			if let Some(note) = start_audio_and_mute(&procs, &ffmpeg, &app_h, adest, &req, sid, None, &proc_epoch) {
+				let _ = app_h.emit(
+					"session",
+					SessionEvent { kind: "stream".into(), peer: audio_peer, sid, detail: note.into() },
+				);
+			}
 			return;
 		}
 
@@ -3385,10 +3523,10 @@ pub(super) fn make_on_stream(
 				);
 				// It sits inside a GPU call. The capture this restream is about to start must
 				// not walk into the same driver (its build would only time out): NVENC is off
-				// until a probe child gets an answer (`process::nv`) — or, for the Media
-				// Foundation path, this session keeps ffmpeg.
-				if native_is_mf {
-					native_mf_off = true;
+				// until a probe child gets an answer (`process::nv`) — or, for another
+				// encoder, this session takes the next one.
+				if native_enc != pulsar_capture::NativeEncoder::Nvenc {
+					native_off.push(native_enc);
 				} else {
 					crate::process::nvenc_report_stall("the native capture thread is stuck in a GPU call");
 					native_stalled_at = Some(crate::process::nvenc_back_epoch());
@@ -3560,7 +3698,7 @@ pub(super) fn make_on_stream(
 		} else {
 			req.encoder.clone()
 		};
-		// Probe the bundled ffmpeg ONCE: which backends exist, and (per backend) which
+		// Probe the encoders ONCE: which backends exist, and (per backend) which
 		// codecs. `resolve` degrades the encoder; `resolve_codec` then degrades the codec
 		// to what that encoder can actually emit (requested → H.264 → first available), so a
 		// HEVC/AV1 request on a build lacking it falls back instead of failing.
@@ -3695,6 +3833,27 @@ pub(super) fn make_on_stream(
 		} else {
 			encoder
 		};
+		// The codec the client set its decoder up for (its SDP is written before this request, so
+		// it cannot follow another one): an encoder pick that lacks it — "software" while HEVC was
+		// negotiated, on a host whose software encoder is H.264 only — gives way to one that has it.
+		let want = pipeline::VCodec::from_wire(&req.codec);
+		#[cfg(any(windows, target_os = "macos"))]
+		let encoder = match want {
+			Some(w) => {
+				#[allow(unused_mut)]
+				let mut skip = vec![HwEncoder::Vulkan, HwEncoder::Vaapi];
+				#[cfg(windows)]
+				if native_stalled || !nvenc_told.load(std::sync::atomic::Ordering::SeqCst) {
+					skip.push(HwEncoder::Nvenc);
+				}
+				let e = crate::process::encoder_for_codec(&ffmpeg, encoder, w, &cfg.vaapi_device, &skip);
+				if e != encoder {
+					tracing::info!(picked = ?encoder, encoder = ?e, codec = ?w, "the picked encoder lacks the negotiated codec");
+				}
+				e
+			}
+			None => encoder,
+		};
 		// Validate the codec with a real one-frame encode probe (cached) — catches "listed
 		// but the GPU/driver can't init it" (e.g. av1_nvenc on Ampere), degrading to a codec
 		// that actually works rather than producing a dead stream.
@@ -3722,11 +3881,24 @@ pub(super) fn make_on_stream(
 		} else {
 			codec
 		};
-		// Linux X11: when ffmpeg has no working HW encoder (terminal Software — the
-		// Orange Pi 5 case: rkmpp encode exists only as GStreamer mpph26Xenc) or the
-		// client explicitly asked for "rkmpp", route the encode through a gst
-		// `ximagesrc → mpp/vaapi/nv → RTP` pipeline instead of ffmpeg+libx264.
-		// gst x264 is NOT used here — ffmpeg's own libx264 path has more knobs.
+		// Nothing here encodes the negotiated codec: keep it, so the stream ends in one clear error
+		// below instead of an H.264 stream on an HEVC / AV1 decoder (black for good).
+		// (Linux hosts have more encoders than `encoder` names: only its software pick is settled.)
+		let codec = match want {
+			Some(w) if encoder == HwEncoder::Software => w,
+			Some(w)
+				if cfg!(any(windows, target_os = "macos"))
+					&& (req.decode_codecs.is_empty()
+						|| req.decode_codecs.iter().any(|c| codec_from_str(c) == w)) =>
+			{
+				w
+			}
+			_ => codec,
+		};
+		// Linux X11: `ximagesrc` into the NVENC SDK encoder (NVIDIA) or a gst encoder
+		// (mpp / va / nv / x264), instead of ffmpeg. A `libav` build keeps its own engine and
+		// comes here only for a "rkmpp" pick, or when its ffmpeg has no working HW encoder (the
+		// Orange Pi 5 case: rkmpp encode exists only as GStreamer mpph26Xenc); never for x264.
 		#[cfg(target_os = "linux")]
 		{
 			// Client-selected host monitor → ximagesrc capture region (None = whole root /
@@ -3739,30 +3911,80 @@ pub(super) fn make_on_stream(
 					.filter(|_| displays.len() > 1)
 					.map(|(_, x, y, w, h, _)| (*x, *y, *w, *h))
 			};
-			let want_gst = enc_pref == "rkmpp" || (encoder == HwEncoder::Software && enc_pref != "software");
-			if want_gst {
-				let hw: Vec<_> = crate::process::validated_gst_encoders()
+			// Without the in-process libav engine (cargo feature `libav` off — the default build
+			// links no FFmpeg, issue #24) EVERY X11 stream takes this in-process gst path: it is
+			// the one with live bitrate, keyframe on request and short-GOP recovery. gst x264 is
+			// then a candidate too (last in `GstEncoder::PRIORITY`; the client's "software"
+			// pick names it). The ffmpeg CLI below stays the fallback when no gst encoder
+			// validates and an ffmpeg is installed (`process::ffmpeg_available`), and comes
+			// first where only its encoder is hardware (`process::x11_takes_gst`).
+			let libav_engine = cfg!(feature = "libav");
+			let want_gst = !libav_engine
+				|| enc_pref == "rkmpp"
+				|| (encoder == HwEncoder::Software && enc_pref != "software");
+			let input_target = win_xid.and_then(|id| i64::try_from(id).ok());
+			// The same encoder list the caps answer was made from: the gst families and what the
+			// NVENC SDK encodes. AV1 never comes from ffmpeg (its RTP muxer strips the OBU size
+			// fields the client needs), so without the libav engine it is this path or an error.
+			let hw: Vec<_> = if want_gst {
+				super::linux_encoders(crate::process::validated_gst_encoders())
 					.into_iter()
-					.filter(|(e, _)| *e != pipeline::gst::GstEncoder::X264)
-					.collect();
+					.filter(|(e, _)| !libav_engine || *e != pipeline::gst::GstEncoder::X264)
+					.collect()
+			} else {
+				Vec::new()
+			};
+			let picked = crate::process::pick_gst(&hw, &enc_pref, &req.codec);
+			let av1_wanted = want == Some(pipeline::VCodec::Av1);
+			if !libav_engine && av1_wanted && picked.is_none_or(|(_, c)| c != pipeline::VCodec::Av1) {
+				super::linux_av1::report(&stats_out, &app_h, &peer, sid, crate::i18n::wire("host.av1Failed").to_string());
+				return;
+			}
+			// What an installed ffmpeg's hardware encoder has for this request.
+			let ff_hw = |c: pipeline::VCodec| {
+				c != pipeline::VCodec::Av1
+					&& encoder != HwEncoder::Software
+					&& crate::process::ffmpeg_available(&app_h)
+					&& crate::process::resolve_codec_validated(&ffmpeg, encoder, c, &cfg.vaapi_device) == c
+			};
+			// No encoder here has the negotiated codec any more, and an installed ffmpeg has none in
+			// hardware either: the client moves on by this error.
+			if let Some((_, got)) = picked.filter(|_| !libav_engine) {
+				if let Some(msg) = other_codec_error(&req.codec, &req.decode_codecs, Some(got)).filter(|_| !want.is_some_and(&ff_hw)) {
+					super::linux_av1::report(&stats_out, &app_h, &peer, sid, msg);
+					return;
+				}
+			}
+			if want_gst {
 				tracing::info!(
 					families = hw.len(),
 					%enc_pref,
 					req_codec = %req.codec,
 					"x11 gst hw-encode candidates"
 				);
-				if let Some((genc, gcodec)) = crate::process::pick_gst(&hw, &enc_pref, &req.codec) {
-					if let Some(fragment) = pipeline::gst::encoder_fragment_with(
-						genc,
-						gcodec,
-						eff_bitrate,
-						eff_fps,
-						req.loss_recovery,
-					) {
-						// Encode-pace meter: an identity right AFTER the encoder (the
-						// fragment's first ` ! ` joins encoder→parse; props carry no `!`).
-						let metered =
-							fragment.replacen(" ! ", " ! identity name=encpace silent=false ! ", 1);
+				let takes_gst = |p: &(pipeline::gst::GstEncoder, pipeline::VCodec)| {
+					libav_engine || crate::process::x11_takes_gst(*p, want.unwrap_or(p.1), ff_hw)
+				};
+				if let Some((genc, gcodec)) = picked.filter(takes_gst) {
+					use pulsar_core::service::LossRecovery;
+					// NVIDIA: the NVENC SDK encoder on ximagesrc's raw frames, first.
+					let sdk = super::nvenc_frames::for_stream(&req, genc, gcodec, eff_fps, eff_bitrate, vdest)
+						.filter(|_| super::x11_gst::in_process_allowed());
+					// The gst encoder: the pick's own, or another family's when only the SDK has
+					// the codec (`None`: the SDK or nothing).
+					let gst_enc = crate::process::gst_encoder_for(&hw, genc, gcodec, |e| {
+						crate::process::gst_fragment(e, gcodec, eff_bitrate, eff_fps, req.loss_recovery)
+					});
+					if sdk.is_some() || gst_enc.is_some() {
+						let gst_family = gst_enc.as_ref().map(|(e, _)| *e);
+						// The family whose name the stats line shows.
+						let shown = gst_family.unwrap_or(genc);
+						let on_system = gst_family.is_some_and(|e| crate::process::gst_on_system(e, gcodec));
+						// The requested size, where it is not the captured monitor's own.
+						let native = region.map(|(_, _, w, h)| (w, h)).or_else(|| crate::util::display_size(&cfg.display));
+						let size = native
+							.is_some_and(|(w, h)| (w & !1, h & !1) != (eff_w, eff_h))
+							.then_some((eff_w, eff_h));
 						// Zero-copy KMS capture (scanout DMABuf → MPP): game mode only — the
 						// X HW cursor is NOT in the KMS frame (own DRM plane), fine in-game,
 						// unusable for remote desktop. Probed, never assumed.
@@ -3786,7 +4008,9 @@ pub(super) fn make_on_stream(
 						// monitor and primary-at-(0,0) stay on the fast zero-copy KMS path.
 						let kms_region_safe =
 							region.map_or(true, |(x, y, _, _)| x == 0 && y == 0);
-						// A window grab never takes KMS (that is the whole scanout).
+						// A window grab never takes KMS (that is the whole scanout). The scanout
+						// reaches the encoder at its own size: a smaller requested size is not
+						// applied here, since the copying capture costs far more than the pixels.
 						let kms = kms_mode
 							&& win_xid.is_none()
 							&& genc == pipeline::gst::GstEncoder::Mpp
@@ -3805,8 +4029,9 @@ pub(super) fn make_on_stream(
 							crate::host::cursor::spawn(stats_out.clone(), flag);
 						}
 						// MPP eats BGRx via the RGA blitter — skip the CPU convert.
-						// (Not for a window grab: its pipeline always converts + scales.)
-						let direct_bgrx = genc == pipeline::gst::GstEncoder::Mpp && win_xid.is_none();
+						// It scales there too. (Not for a window grab: its pipeline always converts
+						// + scales.)
+						let direct_bgrx = gst_family == Some(pipeline::gst::GstEncoder::Mpp) && win_xid.is_none();
 						// One description builder for both runners: the in-process pipeline takes
 						// the plain `fragment` (its encode meter is pad probes on the encoder), a
 						// `gst-launch` child the `encpace`-metered one.
@@ -3825,7 +4050,7 @@ pub(super) fn make_on_stream(
 									vdest.port(),
 								)
 							} else {
-								pipeline::gst::x11_pipeline(
+								pipeline::gst::x11_pipeline_sized(
 									&cfg.display,
 									eff_fps,
 									frag,
@@ -3833,6 +4058,7 @@ pub(super) fn make_on_stream(
 									vdest.port(),
 									bgrx,
 									region,
+									size,
 								)
 							}
 						};
@@ -3859,28 +4085,39 @@ pub(super) fn make_on_stream(
 						} else {
 							format!("{}p", eff_h)
 						};
-						let base_label = format!(
-							"{} · {}{} · {} · {} · {} {}",
-							vcodec_label(gcodec),
-							genc.label(),
-							if kms { " (KMS)" } else { "" },
-							res_part,
-							fps_part,
-							(eff_bitrate as f32 / 1000.0).round() as u32,
-							crate::i18n::wire("stream.mbitTarget")
-						);
+						let label = |family: &str| {
+							format!(
+								"{} · {}{} · {} · {} · {} {}",
+								vcodec_label(gcodec),
+								family,
+								if kms { " (KMS)" } else { "" },
+								res_part,
+								fps_part,
+								(eff_bitrate as f32 / 1000.0).round() as u32,
+								crate::i18n::wire("stream.mbitTarget")
+							)
+						};
+						let base_label = label(shown.label());
 						// The `gst-launch` child runner: the `encpace`-metered description (built with
 						// the request's recovery GOP — a child restarts on every recovery flip) and,
-						// for BGRx-direct, its CPU-convert twin for the RGA >4G watchdog.
-						let child_run = super::x11_gst::X11GstChild {
-							procs: procs.clone(),
-							proc_epoch: proc_epoch.clone(),
-							stream_epoch,
-							desc_bgrx: (!kms && direct_bgrx).then(|| build(&metered, true)),
-							desc_plain: build(&metered, false),
-							stats: stats_out.clone(),
-							label: base_label.clone(),
-						};
+						// for BGRx-direct, its CPU-convert twin for the RGA >4G watchdog. AV1 has
+						// none: nothing would send a child's temporal units.
+						let av1 = gcodec == pipeline::VCodec::Av1;
+						let child_run = gst_enc.as_ref().filter(|_| !av1).map(|(_, fragment)| {
+							// Encode-pace meter: an identity right AFTER the encoder (the
+							// fragment's first ` ! ` joins encoder→parse; props carry no `!`).
+							let metered = fragment.replacen(" ! ", " ! identity name=encpace silent=false ! ", 1);
+							super::x11_gst::X11GstChild {
+								procs: procs.clone(),
+								proc_epoch: proc_epoch.clone(),
+								stream_epoch,
+								desc_bgrx: (!kms && direct_bgrx).then(|| build(&metered, true)),
+								desc_plain: build(&metered, false),
+								system: kms || on_system,
+								stats: stats_out.clone(),
+								label: base_label.clone(),
+							}
+						});
 						// IN-PROCESS first (every pipeline but KMS): the same description runs
 						// inside the app, so ABR steps / keyframe requests / recovery flips apply
 						// live (fast path above, `on_nack` via `cap_slot`). KMS keeps the child:
@@ -3889,18 +4126,38 @@ pub(super) fn make_on_stream(
 						// BGRx variant fails) runs on its own thread, never on this session loop;
 						// it falls back to the child itself. Its description is built with the
 						// NORMAL GOP: recovery runs only through the short-GOP key-unit timer, so a
-						// later flip back to Normal really returns to the long GOP.
-						let in_process = !kms && super::x11_gst::in_process_wanted();
+						// later flip back to Normal really returns to the long GOP. An encoder that
+						// only works on the system's GStreamer (AppImage) has no in-process start.
+						let gst_in_process = !kms && !on_system && super::x11_gst::in_process_wanted();
+						let in_process = sdk.is_some() || gst_in_process || child_run.is_none();
 						let started = if in_process {
 							let my_gen = cap_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-							let inproc_fragment = pipeline::gst::encoder_fragment_with(
-								genc,
-								gcodec,
-								eff_bitrate,
-								eff_fps,
-								pulsar_core::service::LossRecovery::Normal,
-							)
-							.unwrap_or_else(|| fragment.clone());
+							let mut on_au = None;
+							if av1 {
+								match super::linux_av1::packetizer(vdest, eff_fps, pace_target_kbps.clone()) {
+									Ok((f, _)) => on_au = Some(f),
+									Err(e) => tracing::warn!("no socket for the AV1 packetizer: {e}"),
+								}
+							}
+							let gst = gst_family.filter(|_| gst_in_process).and_then(|e| {
+								let f = crate::process::gst_fragment(e, gcodec, eff_bitrate, eff_fps, LossRecovery::Normal)?;
+								Some(super::x11_gst::X11GstInProc {
+									desc_bgrx: direct_bgrx.then(|| build(&f, true)),
+									desc_plain: build(&f, false),
+									on_au,
+								})
+							});
+							let (sdk, heals) = sdk.unzip();
+							let av1_start = av1.then(|| super::linux_av1::Av1Start {
+								tried: sdk.is_some().then_some(genc).into_iter().chain(gst_family).collect(),
+								req: req.clone(),
+								retry_tx: retry_tx.clone(),
+								host_restart: host_restart.clone(),
+								stats: stats_out.clone(),
+								app_h: app_h.clone(),
+								peer: peer.clone(),
+								sid,
+							});
 							let now = std::time::Instant::now();
 							x11_run.lock().unwrap().inproc = Some(super::x11_gst::X11InProc {
 								req: req.clone(),
@@ -3908,6 +4165,7 @@ pub(super) fn make_on_stream(
 								starting: true,
 								frames: 0,
 								frames_at: now,
+								heals,
 							});
 							let job = super::x11_gst::X11InProcStart {
 								cap_slot: cap_slot.clone(),
@@ -3915,8 +4173,19 @@ pub(super) fn make_on_stream(
 								my_gen,
 								x11_run: x11_run.clone(),
 								teardown: x11_teardown,
-								desc_bgrx: direct_bgrx.then(|| build(&inproc_fragment, true)),
-								desc_plain: build(&inproc_fragment, false),
+								sdk: sdk.map(|factory| super::x11_gst::X11SdkStart {
+									desc: pipeline::gst::x11_frames_pipeline(
+										&cfg.display,
+										eff_fps,
+										win_xid,
+										region,
+										if win_xid.is_some() { Some((eff_w, eff_h)) } else { size },
+									),
+									factory,
+									label: label(HwEncoder::Nvenc.label()),
+								}),
+								gst,
+								av1: av1_start,
 								start_req: req.clone(),
 								stats: stats_out.clone(),
 								label: base_label.clone(),
@@ -3924,7 +4193,7 @@ pub(super) fn make_on_stream(
 								app_h: app_h.clone(),
 								peer: peer.clone(),
 								sid,
-								detail: format!("{} · {}p", genc.label(), eff_h),
+								detail: format!("{} · {}p", shown.label(), eff_h),
 							};
 							match std::thread::Builder::new()
 								.name("pulsar-x11-gst-start".into())
@@ -3941,7 +4210,7 @@ pub(super) fn make_on_stream(
 							// Not waited for: a child spawn is milliseconds; only the in-process
 							// start must not overlap the old pipeline's teardown.
 							drop(x11_teardown);
-							let pid = child_run.spawn(true);
+							let pid = child_run.as_ref().and_then(|c| c.spawn(true));
 							if let Some(pid) = pid.clone() {
 								// Remembered for the bitrate-step absorb (fast path above); the
 								// RGA fallback swaps in its new child's pid.
@@ -3953,6 +4222,9 @@ pub(super) fn make_on_stream(
 						// re-issue this request — before 2026-11-15 the gst path returned without
 						// storing it, so they never fired on an X11 gst host.
 						*last_req_store.lock().unwrap() = Some(req.clone());
+						// The window this stream shows is the input target (`None` = the screen).
+						*win_capture_hwnd.lock().unwrap() = input_target;
+						crate::coop::set_capture(sid, input_target);
 						// Not an ffmpeg CLI stream: its steps go to `x11_gst` (live / child absorb
 						// above), never to the ffmpeg CLI absorb, which would keep a dead pipeline.
 						last_ff_req = None;
@@ -3961,27 +4233,52 @@ pub(super) fn make_on_stream(
 						let _ = stats_out.try_send(DataMsg::Stats(base_label));
 						let _ = stats_out.try_send(DataMsg::DisplayRotation(display_rotation(None)));
 						// No per-process audio loopback on the x11/gst (Linux) path (Windows-only).
-						start_audio_and_mute(&procs, &ffmpeg, &app_h, adest, &req, sid, None, &proc_epoch);
+						let audio_note =
+							start_audio_and_mute(&procs, &ffmpeg, &app_h, adest, &req, sid, None, &proc_epoch);
+						let mut detail = format!("{} · {}p", shown.label(), eff_h)
+							+ if started { "" } else { crate::i18n::wire("host.gstFailed") };
+						if let Some(note) = audio_note {
+							push_note(&mut detail, note);
+						}
 						let _ = app_h.emit(
 							"session",
-							SessionEvent {
-								kind: "stream".into(),
-								peer: peer.clone(),
-								sid,
-								detail: format!("{} · {}p", genc.label(), eff_h)
-									+ if started { "" } else { crate::i18n::wire("host.gstFailed") },
-							},
+							SessionEvent { kind: "stream".into(), peer: peer.clone(), sid, detail },
 						);
 						return;
 					}
 				}
+				if !libav_engine && !crate::process::ffmpeg_available(&app_h) {
+					tracing::warn!(
+						%enc_pref,
+						"x11: no GStreamer encoder validated and no ffmpeg CLI installed — the stream cannot start \
+						 (install gstreamer1.0-plugins-ugly for x264, or a GPU encoder plugin)"
+					);
+				}
 			}
 		}
 		let capture = capture_from_str(&cfg.capture);
+		// What the ffmpeg CLI itself encodes (empty without one): `enc_text` also names the native
+		// encoders, which it cannot be asked to run.
+		let ff_text = crate::process::ffmpeg_encoders_text(&ffmpeg);
+		// The GDI capture setting exists only in ffmpeg. Without one that can stream this codec the
+		// native capture takes over, and the host's activity list says so.
+		#[cfg(windows)]
+		let gdi_replaced = capture == CaptureMethod::Gdigrab
+			&& !pipeline::detect(&ff_text).iter().any(|e| e.available_codecs(&ff_text).contains(&codec));
+		#[cfg(windows)]
+		let capture = if gdi_replaced {
+			tracing::warn!("the GDI capture setting needs an ffmpeg CLI — using the native capture");
+			CaptureMethod::Ddagrab
+		} else {
+			capture
+		};
 		// NVENC + ddagrab: probe ONCE whether the fully zero-copy
 		// D3D11→CUDA→NVENC path works (display on the NVIDIA GPU). On a
 		// hybrid box it doesn't, and we use the GPU-scale path instead.
-		let gpu_zerocopy = if encoder == HwEncoder::Nvenc && capture == CaptureMethod::Ddagrab {
+		let gpu_zerocopy = if encoder == HwEncoder::Nvenc
+			&& capture == CaptureMethod::Ddagrab
+			&& HwEncoder::Nvenc.available_codecs(&ff_text).contains(&codec)
+		{
 			let ff = ffmpeg.clone();
 			*DDAGRAB_ZEROCOPY.get_or_init(|| probe_ddagrab_zerocopy(&ff))
 		} else {
@@ -4139,44 +4436,67 @@ pub(super) fn make_on_stream(
 		let target_hwnd: Option<i64> = req
 			.window_hwnd
 			.or_else(|| *launched_hwnd.lock().unwrap());
-		// Which encoder the Windows native path drives: NVENC, or — on a host without it (the
-		// stream resolved to an ffmpeg Media Foundation / AMF / QSV encoder) — the capture GPU's
-		// own hardware encoder through Media Foundation, in-process (live bitrate, keyframe on
-		// request, long-term-reference loss recovery, emit-on-arrival; `pulsar-capture`
-		// `encode/mf.rs`). Only for a codec that encoder has (`mf_codecs`), and not again in a
-		// session whose MF path stalled. `PULSAR_NATIVE_MF=0` keeps those hosts on the ffmpeg CLI.
+		// Which encoders the Windows native path tries, in order: NVENC; the capture GPU's own
+		// hardware encoder through Media Foundation (in-process: live bitrate, keyframe on request,
+		// long-term-reference loss recovery, emit-on-arrival; `pulsar-capture` `encode/mf.rs`) where
+		// that GPU has the codec; another GPU's hardware encoder over a copy (NVENC, then Media
+		// Foundation); Microsoft's software H.264 encoder. Each only for the negotiated
+		// codec, and not again in a session where it stalled or failed. A "software" pick takes the
+		// last one only. `PULSAR_NATIVE_MF=0` leaves the Media Foundation step out.
 		#[cfg(windows)]
-		let native_encoder = if encoder == HwEncoder::Nvenc {
-			Some(pulsar_capture::NativeEncoder::Nvenc)
-		} else if native_mf_wanted(encoder)
-			&& !native_mf_off
-			// AV1 through MF only on request (bursty on the Qualcomm MFT; see process.rs).
-			&& (codec != pipeline::VCodec::Av1 || std::env::var("PULSAR_MF_AV1").as_deref() == Ok("1"))
-			&& pulsar_capture::mf_codecs().contains(&native_codec(codec))
-		{
-			Some(pulsar_capture::NativeEncoder::MediaFoundation)
-		} else {
-			None
+		let native_chain: Vec<pulsar_capture::NativeEncoder> = {
+			use pulsar_capture::NativeEncoder as N;
+			let nc = native_codec(codec);
+			let hw = encoder != HwEncoder::Software;
+			// AV1 on AMD / Intel: an installed ffmpeg that encodes it there keeps the stream; the
+			// Media Foundation AV1 encoder never ran on that hardware.
+			let av1_on_ffmpeg = codec == pipeline::VCodec::Av1 && crate::process::av1_prefers_ffmpeg(&ffmpeg, encoder);
+			let mf = hw
+				&& native_mf_wanted(HwEncoder::MediaFoundation)
+				&& !av1_on_ffmpeg
+				&& if target_hwnd.is_some() {
+					pulsar_capture::mf_codecs().contains(&nc)
+				} else {
+					pulsar_capture::mf_codecs_for_output(ffmpeg_display_idx).contains(&nc)
+				};
+			// NVENC as a later step: only while it answers, and never for a session kept off it.
+			let nvenc_later = hw
+				&& encoder != HwEncoder::Nvenc
+				&& !native_stalled
+				&& !av1_on_ffmpeg
+				&& nvenc_told.load(std::sync::atomic::Ordering::SeqCst)
+				&& crate::process::nvenc_codecs_now().contains(&nc);
+			let mf_other = hw
+				&& native_mf_wanted(HwEncoder::MediaFoundation)
+				&& !av1_on_ffmpeg
+				&& pulsar_capture::mf_codecs_other_gpu(target_hwnd.is_none().then_some(ffmpeg_display_idx)).contains(&nc);
+			let sw = codec == pipeline::VCodec::H264 && pulsar_capture::mf_software_h264();
+			[(encoder == HwEncoder::Nvenc, N::Nvenc), (mf, N::MediaFoundation), (nvenc_later, N::Nvenc), (mf_other, N::MediaFoundationOther), (sw, N::MfSoftware)]
+				.into_iter()
+				.filter(|(on, e)| *on && !native_off.contains(e))
+				.map(|(_, e)| e)
+				.collect()
 		};
-		#[cfg(windows)]
-		let native_mf = native_encoder == Some(pulsar_capture::NativeEncoder::MediaFoundation);
-		#[cfg(windows)]
-		{
-			native_is_mf = false;
-		}
-		#[cfg(windows)]
+		// What was started natively and failed (for the error the client gets when nothing works).
+		#[allow(unused_mut)]
+		let mut native_tried: Vec<&'static str> = Vec::new();
 		// The native path runs for the normal display capture (ddagrab) OR whenever a
 		// per-window WGC target is set — WGC is a separate capture SOURCE that does not need the
-		// ddagrab display-capture method, NVENC or Media Foundation (`native_encoder`). HDR stays
+		// ddagrab display-capture method, whichever encoder (`native_chain`). HDR stays
 		// native on NVENC (the capture streams HDR10 from a monitor in HDR mode, SDR otherwise —
 		// `CaptureConfig::hdr`), and so does 4:4:4 (NVENC H.264 High 4:4:4 / HEVC RExt where the
 		// GPU encodes it, else 4:2:0 — `CaptureConfig::yuv444`; an HDR10 build is 4:2:0). The
-		// Media Foundation path streams SDR 4:2:0 for either request. PULSAR_FFMPEG_CAPTURE still
-		// forces ffmpeg.
-		let native_started = if native_encoder.is_some()
-			&& (capture == CaptureMethod::Ddagrab || target_hwnd.is_some())
-			&& std::env::var_os("PULSAR_FFMPEG_CAPTURE").is_none()
-		{
+		// Media Foundation path and the software encoder stream SDR 4:2:0 for either request.
+		// PULSAR_FFMPEG_CAPTURE still forces ffmpeg.
+		// Set when the screen itself could not be captured (UAC prompt, lock screen, exclusive
+		// fullscreen): no encoder is to blame, and the next one would wait for the same screen.
+		#[cfg(windows)]
+		let mut capture_refused = false;
+		#[cfg(windows)]
+		let mut try_native = |native_encoder: pulsar_capture::NativeEncoder| -> bool {
+			if capture_refused {
+				return false;
+			}
 			let ncodec = native_codec(codec);
 			// Clamp the client-requested monitor index to the current attached-output count.
 			// A stale client picker (built from an earlier QueryStreamCaps) may send an index
@@ -4220,7 +4540,7 @@ pub(super) fn make_on_stream(
 				// `output_idx` is then ignored by the capture crate (WGC tracks a window, not a
 				// monitor). `None` (no window target) => the full-monitor DXGI source, unchanged.
 				window_hwnd: target_hwnd.map(|h| h as isize),
-				encoder: native_encoder.unwrap_or_default(),
+				encoder: native_encoder,
 				// HDR10 only on the new `hdr10` opt-in (a new client sets it when this host
 				// advertised FEAT_HDR and its renderer decodes + shows the codec's 10-bit stream)
 				// and only while the monitor is in HDR mode; SDR otherwise (pulsar-capture decides
@@ -4229,10 +4549,8 @@ pub(super) fn make_on_stream(
 				hdr: req.hdr10,
 			}) {
 				Ok(h) => {
-					native_is_mf = native_mf;
-					if native_mf {
-						tracing::info!(?codec, ffmpeg_encoder = ?encoder, "native capture: Media Foundation hardware encoder (in-process)");
-					}
+					native_enc = native_encoder;
+					tracing::info!(?codec, picked = ?encoder, encoder = ?native_encoder, "native capture started");
 					// Publish the confirmed capture monitor for the input path. Use
 					// h.current_output() rather than clamped_display_idx: the thread writes
 					// current_output() from the actual_idx returned by find_output (which may
@@ -4258,15 +4576,21 @@ pub(super) fn make_on_stream(
 					// silicon) host produced a dead stream with zero trace anywhere. Log it,
 					// and remember an nvenc-shaped failure so the ffmpeg chain skips nvenc.
 					let msg = e.to_string();
-					if native_mf {
-						// The GPU's MF encoder could not start here (no hardware MFT for the codec,
-						// a refused media type, a build that timed out): this session streams with
-						// the ffmpeg CLI chain from now on. Nothing about NVENC is implied.
-						tracing::warn!(error = %msg, "native Media Foundation capture failed — falling back to ffmpeg");
-						native_mf_off = true;
+					if msg.starts_with(pulsar_capture::CAPTURE_INIT_ERROR) {
+						tracing::warn!(error = %msg, encoder = ?native_encoder, "native capture could not get the screen");
+						capture_refused = true;
+						return false;
+					}
+					native_tried.push(native_label(native_encoder).label());
+					if native_encoder != pulsar_capture::NativeEncoder::Nvenc {
+						// This encoder could not start here (no MFT for the codec, a refused media
+						// type, a build that timed out): the session goes on with the next one
+						// from now on. Nothing about NVENC is implied.
+						tracing::warn!(error = %msg, encoder = ?native_encoder, "native capture failed — trying the next encoder");
+						native_off.push(native_encoder);
 						false
 					} else {
-						tracing::warn!(error = %msg, "native DXGI+NVENC capture failed — falling back to ffmpeg");
+						tracing::warn!(error = %msg, "native DXGI+NVENC capture failed — trying the next encoder");
 						// The build never finished: its thread sits inside a GPU call (device
 						// creation on an NVIDIA driver that stopped answering). ffmpeg's nvenc
 						// would walk into the same call, so the chain below skips it, and NVENC
@@ -4281,13 +4605,16 @@ pub(super) fn make_on_stream(
 					}
 				}
 			}
-		} else {
-			false
 		};
+		#[cfg(windows)]
+		let native_started = (capture == CaptureMethod::Ddagrab || target_hwnd.is_some())
+			&& std::env::var_os("PULSAR_FFMPEG_CAPTURE").is_none()
+			&& native_chain.into_iter().any(&mut try_native);
 		// NATIVE macOS path: ScreenCaptureKit + VideoToolbox in-process (pulsar-capture `mac/`):
 		// live bitrate, keyframe on request, live display switch — what the ffmpeg CLI cannot do.
-		// Taken when the resolved encoder is VideoToolbox, for a display or ONE window
-		// (`mac_window`: SCK desktop-independent window, same encoder). The ffmpeg chain below
+		// Taken when the resolved encoder is VideoToolbox — or software, which here is VideoToolbox's
+		// own fallback encoder (it still takes the hardware when there is one) — for a display or
+		// ONE window (`mac_window`: SCK desktop-independent window, same encoder). The ffmpeg chain below
 		// stays the fallback (macOS < 12.3, no Screen Recording permission, a codec VideoToolbox
 		// refuses). An HDR request is streamed SDR here like on the ffmpeg path (neither
 		// captures HDR on macOS yet), so it no longer forces ffmpeg. A 4:4:4 request stays here
@@ -4300,8 +4627,11 @@ pub(super) fn make_on_stream(
 		// streams the screen at once instead of waiting through a second SCK query + start.
 		#[cfg(target_os = "macos")]
 		let mut mac_sck_unusable = false;
+		// The client was told about the missing Screen Recording permission already.
+		#[allow(unused_mut)]
+		let mut permission_told = false;
 		#[cfg(target_os = "macos")]
-		let native_started = if encoder == HwEncoder::VideoToolbox
+		let native_started = if matches!(encoder, HwEncoder::VideoToolbox | HwEncoder::Software)
 			&& capture == CaptureMethod::AvFoundation
 			&& codec != pipeline::VCodec::Av1
 			&& std::env::var_os("PULSAR_FFMPEG_CAPTURE").is_none()
@@ -4354,8 +4684,13 @@ pub(super) fn make_on_stream(
 						error = %e,
 						"macOS native capture (ScreenCaptureKit + VideoToolbox) failed — falling back to ffmpeg"
 					);
+					native_tried.push(HwEncoder::VideoToolbox.label());
 					if e.kind() == std::io::ErrorKind::PermissionDenied {
-						notify_screen_permission(&app_h, &stats_out);
+						permission_told = true;
+						// Once, not on every retry of a start that failed.
+						if failed_start.is_none() {
+							notify_screen_permission(&app_h, &stats_out);
+						}
 					}
 					mac_sck_unusable =
 						matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::TimedOut);
@@ -4476,7 +4811,13 @@ pub(super) fn make_on_stream(
 		// native ScreenCaptureKit -> VideoToolbox path (display or window) clears it like Windows
 		// does (a keyframe request is served by request_idr, not a restart). The window watcher
 		// does not read this store: a window stream's request lives in `window_src` (`began`).
-		if !native_started {
+		// A native stream that stands in for a stalled NVENC is stored too: `failover` restarts it
+		// from here when the driver is back.
+		#[cfg(windows)]
+		let stand_in = native_stalled_at.is_some() && native_enc != pulsar_capture::NativeEncoder::Nvenc;
+		#[cfg(not(windows))]
+		let stand_in = false;
+		if !native_started || stand_in {
 			*last_req_store.lock().unwrap() = Some(req.clone());
 		} else {
 			// Native path active: clear any stale req from a prior ffmpeg session so the
@@ -4489,6 +4830,14 @@ pub(super) fn make_on_stream(
 		// part from the encode-pace meter below.
 		// Reflect the RESOLVED codec (after `resolve_codec` fallback), not the request —
 		// the client uses this to pick its decoder, so it must match what we actually send.
+		// The software encoder is held to a size and frame rate a CPU keeps up with.
+		#[cfg(windows)]
+		let (eff_h, eff_fps) = if native_started && native_enc == pulsar_capture::NativeEncoder::MfSoftware {
+			let (_, h, fps) = pulsar_capture::software_encoder_limits(eff_w, eff_h, eff_fps, plan.low_latency);
+			(h, fps)
+		} else {
+			(eff_h, eff_fps)
+		};
 		// The fps part is the overlay's FPS-combo "Aktif:" truth line (overlay.rs act(3)).
 		// When the host clamped the request to its panel, surface BOTH so "I picked 120,
 		// nothing changes" reads as a negotiation, not a bug: "60fps (requested 120)".
@@ -4506,12 +4855,12 @@ pub(super) fn make_on_stream(
 		} else {
 			format!("{}p", eff_h)
 		};
-		// The native Media Foundation path names its encoder (the ffmpeg pick may have been AMF /
-		// QSV on an AMD / Intel host).
+		// The native path names the encoder that took the stream (the pick may have been AMF / QSV
+		// on an AMD / Intel host, or one that failed to start).
 		#[cfg(windows)]
-		let label_encoder = if native_started && native_mf { HwEncoder::MediaFoundation } else { encoder };
+		let label_encoder = if native_started { native_label(native_enc) } else { encoder };
 		#[cfg(not(windows))]
-		let label_encoder = encoder;
+		let label_encoder = if native_started { HwEncoder::VideoToolbox } else { encoder };
 		// A 4:4:4 stream is marked by the native path, from what its encoder really got
 		// (`CaptureStats::yuv444`), in the reporter below (the ffmpeg chain is always 4:2:0).
 		let base_label = format!(
@@ -4523,8 +4872,6 @@ pub(super) fn make_on_stream(
 			(eff_bitrate as f32 / 1000.0).round() as u32,
 			crate::i18n::wire("stream.mbitTarget")
 		);
-		// encode_command always yields ("ffmpeg", args); run the bundled
-		// ffmpeg binary directly rather than relying on a system ffmpeg.
 		// In-process libav encode (Linux X11, decision 1): try it before the ffmpeg CLI so the
 		// controller's bitrate steps and keyframe requests apply live. A start failure (device,
 		// encoder or output) falls back to the CLI chain below, unchanged.
@@ -4574,10 +4921,10 @@ pub(super) fn make_on_stream(
 				// follows its monitor across a primary-change renumbering (RunExit::Moved).
 				#[cfg(windows)]
 				let cur_out_fo = native_out_arc.lock().unwrap().clone();
-				// A Media Foundation stall is this session's business (it keeps ffmpeg after
+				// Another encoder's stall is this session's business (it takes the next one after
 				// the restart), not a sign that the NVIDIA driver stopped answering.
 				#[cfg(windows)]
-				let stall_is_mf = native_is_mf;
+				let stall_is_nvenc = native_enc == pulsar_capture::NativeEncoder::Nvenc;
 				// Bind this reporter to the stream generation: a slow-path restream/teardown flips
 				// this flag (above) so THIS thread exits instead of lingering and re-pushing the old
 				// stream's now-frozen encode-ms label. Store it so the next restream can cancel us.
@@ -4614,13 +4961,18 @@ pub(super) fn make_on_stream(
 						} else {
 							flat_ticks += 1;
 						}
-						if flat_ticks == if n == 0 { NATIVE_DRY_TICKS } else { NATIVE_STUCK_TICKS } {
+						let limit = if n == 0 { NATIVE_DRY_TICKS } else { NATIVE_STUCK_TICKS };
+						// The capture thread says its encoder is dead: no need to wait for the rest.
+						if cs.snapshot().failed {
+							flat_ticks = flat_ticks.max(limit);
+						}
+						if flat_ticks == limit {
 							let why = if n == 0 {
 								"a fresh native capture delivered no frame"
 							} else {
 								"the native capture stopped encoding"
 							};
-							if !stall_is_mf {
+							if stall_is_nvenc {
 								crate::process::nvenc_report_stall(why);
 							}
 							let mut req_now = req_fo.clone();
@@ -4652,7 +5004,11 @@ pub(super) fn make_on_stream(
 					#[cfg(any(windows, target_os = "macos"))]
 					if let Some(cs) = cap_stats.as_ref().filter(|_| ticks % 60 == 4) {
 						let c = cs.snapshot();
-						crate::hw_report::journal::note_host_stream(&label_enc, c.source);
+						#[cfg(windows)]
+						let ran = mark_native_path(label_enc.clone(), c.other_gpu, eff_h, c.limited_height);
+						#[cfg(not(windows))]
+						let ran = label_enc.clone();
+						crate::hw_report::journal::note_host_stream(&ran, c.source);
 						tracing::info!(
 							source = c.source,
 							tick_p50_ms = c.submit_p50_us as f32 / 1000.0,
@@ -4691,6 +5047,12 @@ pub(super) fn make_on_stream(
 					} else {
 						label_enc.clone()
 					};
+					// The encoder sits on another GPU than the monitor, or could not carry the size.
+					#[cfg(windows)]
+					let label_now = match cap_stats.as_ref().map(|c| c.snapshot()) {
+						Some(c) => mark_native_path(label_now, c.other_gpu, eff_h, c.limited_height),
+						None => label_now,
+					};
 					// The codec leads the label ("H.265 · …"): mark a stream NVENC encodes in 4:4:4.
 					#[cfg(windows)]
 					let label_now = if cap_stats.as_ref().is_some_and(|c| c.snapshot().yuv444) {
@@ -4722,10 +5084,10 @@ pub(super) fn make_on_stream(
 		} else if libav_started {
 			true
 		} else {
-			// Runtime-fallback candidate list, quality order: the resolved pick first, then
-			// every other name-detected family that can emit `codec` (the client's SDP is
-			// already written for this codec — it CANNOT change mid-chain), Software as the
-			// terminal candidate. Name/probe detection alone is not trustworthy (an encoder
+			// Runtime-fallback candidate list for the ffmpeg CLI (empty without one; only encoders
+			// it lists itself), quality order: the resolved pick first, then every other family
+			// that can emit `codec` (the client's SDP is already written for this codec — it
+			// CANNOT change mid-chain), Software as the terminal candidate. Name/probe detection alone is not trustworthy (an encoder
 			// can be listed with no working hardware behind it), so each candidate is
 			// spawned under a health watchdog and the chain moves on until one produces
 			// real frames. Windows gets a gdigrab+software absolute last resort: ddagrab
@@ -4733,7 +5095,7 @@ pub(super) fn make_on_stream(
 			// owner can deny while GDI capture still works.
 			let mut candidates: Vec<(pipeline::HwEncoder, pipeline::CaptureMethod)> = Vec::new();
 			{
-				let mut avail = pipeline::detect(&enc_text);
+				let mut avail = pipeline::detect(&ff_text);
 				#[cfg(windows)]
 				{
 					if capture == CaptureMethod::Ddagrab {
@@ -4746,7 +5108,7 @@ pub(super) fn make_on_stream(
 						avail.retain(|e| *e != HwEncoder::Nvenc);
 					}
 				}
-				if !(native_nvenc_failed && encoder == HwEncoder::Nvenc) {
+				if avail.contains(&encoder) && encoder.available_codecs(&ff_text).contains(&codec) {
 					candidates.push((encoder, capture));
 				}
 				loop {
@@ -4759,12 +5121,12 @@ pub(super) fn make_on_stream(
 						break;
 					}
 					avail.retain(|e| *e != best);
-					if best != encoder && best.available_codecs(&enc_text).contains(&codec) {
+					if best != encoder && best.available_codecs(&ff_text).contains(&codec) {
 						candidates.push((best, capture));
 					}
 				}
 				let sw_ok =
-					pipeline::HwEncoder::Software.available_codecs(&enc_text).contains(&codec);
+					pipeline::HwEncoder::Software.available_codecs(&ff_text).contains(&codec);
 				if sw_ok && !candidates.iter().any(|(e, _)| *e == pipeline::HwEncoder::Software) {
 					candidates.push((pipeline::HwEncoder::Software, capture));
 				}
@@ -4853,16 +5215,27 @@ pub(super) fn make_on_stream(
 			};
 			// Every candidate died: tell the CLIENT too (Stats travels the session), not just
 			// the host toast — a viewer stuck on black with zero feedback was the old bug.
-			let tried = candidates
-				.iter()
-				.map(|(e, _)| e.label())
-				.collect::<Vec<_>>()
-				.join(", ");
+			let mut tried = native_tried;
+			for (e, _) in &candidates {
+				if !tried.contains(&e.label()) {
+					tried.push(e.label());
+				}
+			}
+			// H.264 is the way out only when the client decodes it too.
+			let h264_works = codec != pipeline::VCodec::H264
+				&& (req.decode_codecs.is_empty()
+					|| req.decode_codecs.iter().any(|c| codec_from_str(c) == pipeline::VCodec::H264))
+				&& crate::process::software_codecs(&ffmpeg).contains(&pipeline::VCodec::H264);
+			#[cfg(windows)]
+			let refused = capture_refused && candidates.is_empty();
+			#[cfg(not(windows))]
+			let refused = false;
+			let msg =
+				if refused { NO_SCREEN.to_string() } else { no_encoder_message(&tried, codec, h264_works) };
 			let app_fail = app_h.clone();
 			let peer_fail = peer.clone();
 			let stats_fail = stats_out.clone();
 			let on_failed = move || {
-				let msg = format!("{} ({tried})", crate::i18n::wire("host.encodeFailed"));
 				// A leading "!" marks a stream ERROR on the Stats channel — the one host→client
 				// text path every peer already speaks, so no wire change: a current client
 				// shows it as the session's video error (and on its renderer banner), an
@@ -4878,22 +5251,68 @@ pub(super) fn make_on_stream(
 					},
 				);
 			};
-			crate::process::spawn_encode_with_fallback(
-				&procs,
-				&proc_epoch,
-				stream_epoch,
-				&ffmpeg,
-				candidates,
-				mk_args,
-				on_ms,
-				on_settled,
-				on_failed,
-			);
-			true
+			if candidates.is_empty() {
+				// Nothing left to start: say so once, and try every native encoder again later
+				// (`FailedStart`). The client need not ask: without a picture it may send nothing.
+				#[cfg(windows)]
+				{
+					native_off.clear();
+					// A driver that hangs keeps NVENC off by itself (`process::nv`).
+					native_stalled_at = None;
+				}
+				let mut failed = FailedStart::after(failed_start.as_ref(), std::time::Instant::now());
+				tracing::error!(?codec, ?tried, refused, retry_in = ?failed.wait, "the stream did not start");
+				// A refused screen is often back within seconds (a UAC prompt): only the second time,
+				// since a client that is still connecting gives up at the error line.
+				if !failed.told && (!refused || failed.count > 1) {
+					failed.told = true;
+					if !permission_told {
+						on_failed();
+					}
+				}
+				let (tx, flag, latest, store) =
+					(retry_tx.clone(), host_restart.clone(), start_no.clone(), last_req_store.clone());
+				let wait = failed.wait;
+				tokio::spawn(async move {
+					tokio::time::sleep(wait).await;
+					if latest.load(std::sync::atomic::Ordering::SeqCst) != this_start {
+						return; // another start came since
+					}
+					let Some(req) = store.lock().unwrap().clone() else { return };
+					// Closed = the session ended; full = a restart is queued already.
+					let _ = super::send_host_restart(&tx, &flag, req);
+				});
+				failed_start = Some(failed);
+				false
+			} else {
+				crate::process::spawn_encode_with_fallback(
+					&procs,
+					&proc_epoch,
+					stream_epoch,
+					&ffmpeg,
+					candidates,
+					mk_args,
+					on_ms,
+					on_settled,
+					on_failed,
+				);
+				true
+			}
 		};
-		// The native path names its capture source once it runs (the reporter above).
-		crate::hw_report::journal::note_host_stream(&base_label, if native_started { "" } else { capture_report_name(capture) });
-		let _ = stats_out.try_send(DataMsg::Stats(base_label));
+		if started {
+			failed_start = None;
+			// The native path names its capture source once it runs (the reporter above).
+			let source = if native_started {
+				""
+			} else if libav_started {
+				"x11grab (in the app)"
+			} else {
+				capture_report_name(capture)
+			};
+			crate::hw_report::journal::note_host_stream(&base_label, source);
+			// (Not over the error line of a stream that did not start.)
+			let _ = stats_out.try_send(DataMsg::Stats(base_label));
+		}
 		// Tell the client our display orientation so it can render the video upright even if
 		// this host's screen is rotated (e.g. a tent-mode laptop). The NATIVE capture path
 		// (pulsar-capture) already BAKES the rotation into the encoded stream via the
@@ -4937,7 +5356,7 @@ pub(super) fn make_on_stream(
 		let audio_pid = target_hwnd.and_then(|h| pulsar_capture::window_pid(h as isize));
 		#[cfg(not(windows))]
 		let audio_pid: Option<u32> = None;
-		start_audio_and_mute(&procs, &ffmpeg, &app_h, adest, &req, sid, audio_pid, &proc_epoch);
+		let audio_note = start_audio_and_mute(&procs, &ffmpeg, &app_h, adest, &req, sid, audio_pid, &proc_epoch);
 		#[cfg(windows)]
 		spawn_pointer_lock_watch(stats_out.clone(), proc_epoch.clone());
 		// A window capture follows its window, not a monitor index.
@@ -4968,15 +5387,171 @@ pub(super) fn make_on_stream(
 				target_hwnd.is_some(),
 			);
 		}
-		let _ = app_h.emit(
-			"session",
-			SessionEvent {
-				kind: "stream".into(),
-				peer: peer.clone(),
-				sid,
-				detail: format!("{} · {}p", encoder.label(), eff_h)
-					+ if started { "" } else { crate::i18n::wire("host.ffmpegFailed") },
-			},
+		// (A stream that did not start was reported above.)
+		let mut detail = if started { format!("{} · {}p", label_encoder.label(), eff_h) } else { String::new() };
+		#[cfg(windows)]
+		if gdi_replaced {
+			push_note(&mut detail, GDI_REPLACED);
+		}
+		if let Some(note) = audio_note {
+			push_note(&mut detail, note);
+		}
+		if !detail.is_empty() {
+			let _ = app_h.emit(
+				"session",
+				SessionEvent { kind: "stream".into(), peer: peer.clone(), sid, detail },
+			);
+		}
+	}
+}
+
+// English like every line that travels or is logged (`i18n::wire`).
+/// The host's activity line when the GDI capture setting could not be used.
+#[cfg(windows)]
+const GDI_REPLACED: &str = "GDI capture needs ffmpeg, using the native capture";
+/// The host's activity line when no audio capture could start.
+#[cfg(windows)]
+const NO_AUDIO: &str = "no sound: the system audio capture did not start";
+#[cfg(target_os = "macos")]
+const NO_AUDIO: &str = "no sound: recording system audio needs macOS 13 with the Screen Recording permission, or ffmpeg";
+#[cfg(not(any(windows, target_os = "macos")))]
+const NO_AUDIO: &str = "no sound: install pulseaudio-utils (parec) or ffmpeg";
+
+/// The client's error line when the screen could not be captured at all.
+#[cfg(windows)]
+const NO_SCREEN: &str =
+	"The host's screen cannot be captured right now (lock screen, a UAC prompt or a fullscreen app).";
+#[cfg(not(windows))]
+const NO_SCREEN: &str = "The host's screen cannot be captured right now.";
+
+/// A stream no encoder could be started for, and when it is tried again: after 5 s, then twice as
+/// long each time, at most a minute.
+struct FailedStart {
+	count: u32,
+	at: std::time::Instant,
+	wait: std::time::Duration,
+	/// The client and the host's window were told.
+	told: bool,
+}
+
+impl FailedStart {
+	/// One more failure at `now`, after `prev` (of the same request).
+	fn after(prev: Option<&FailedStart>, now: std::time::Instant) -> Self {
+		let count = prev.map_or(0, |p| p.count) + 1;
+		let secs = (5u64 << (count - 1).min(4)).min(60);
+		FailedStart { count, at: now, wait: std::time::Duration::from_secs(secs), told: prev.is_some_and(|p| p.told) }
+	}
+
+	fn due(&self, now: std::time::Instant) -> bool {
+		now.saturating_duration_since(self.at) >= self.wait
+	}
+}
+
+#[cfg(test)]
+mod failed_start_tests {
+	use super::FailedStart;
+	use std::time::{Duration, Instant};
+
+	#[test]
+	fn the_retry_waits_longer_each_time_up_to_a_minute() {
+		let t = Instant::now();
+		let mut prev: Option<FailedStart> = None;
+		for want in [5, 10, 20, 40, 60, 60] {
+			let f = FailedStart::after(prev.as_ref(), t);
+			assert_eq!(f.wait, Duration::from_secs(want));
+			assert!(!f.due(t + Duration::from_secs(want - 1)));
+			assert!(f.due(t + Duration::from_secs(want)));
+			prev = Some(f);
+		}
+	}
+}
+
+fn push_note(detail: &mut String, note: &str) {
+	if !detail.is_empty() {
+		detail.push_str(" · ");
+	}
+	detail.push_str(note);
+}
+
+/// The one error line for a stream no encoder could carry. `tried` = the encoders that were
+/// started; `h264_works` = the host could encode H.264 instead of `codec`.
+fn no_encoder_message(tried: &[&str], codec: pipeline::VCodec, h264_works: bool) -> String {
+	let mut m = if tried.is_empty() {
+		format!("The host has no working video encoder for {}.", vcodec_label(codec))
+	} else {
+		format!("{} ({}).", crate::i18n::wire("host.encodeFailed"), tried.join(", "))
+	};
+	if h264_works {
+		m.push_str(&format!(" {} in the session menu, or connect again with it.", super::CHOOSE_H264));
+		return m;
+	}
+	m.push_str(if cfg!(target_os = "linux") {
+		" Install GStreamer's x264 plugin (gst-plugins-ugly) or ffmpeg on the host."
+	} else {
+		" Update the graphics driver on the host, or install ffmpeg there."
+	});
+	m
+}
+
+/// The error for a Linux stream whose best encoder (`got`; `None` = there is none) has another
+/// codec than the negotiated one: the client's decoder cannot follow, the picture would stay
+/// black. `None` = nothing is wrong.
+#[cfg(target_os = "linux")]
+fn other_codec_error(want: &str, client_decodes: &[String], got: Option<pipeline::VCodec>) -> Option<String> {
+	let want = pipeline::VCodec::from_wire(want).filter(|w| Some(*w) != got)?;
+	let h264_works = got == Some(pipeline::VCodec::H264)
+		&& (client_decodes.is_empty() || client_decodes.iter().any(|c| codec_from_str(c) == pipeline::VCodec::H264));
+	Some(no_encoder_message(&[], want, h264_works))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod other_codec_tests {
+	use super::other_codec_error;
+	use pulsar_core::pipeline::VCodec;
+
+	#[test]
+	fn a_codec_no_encoder_has_is_an_error_that_names_h264() {
+		let says_h264 = |m: Option<String>| m.map(|m| m.contains(crate::host::CHOOSE_H264));
+		assert_eq!(other_codec_error("h265", &[], Some(VCodec::H265)), None);
+		assert_eq!(says_h264(other_codec_error("h265", &[], Some(VCodec::H264))), Some(true));
+		assert_eq!(says_h264(other_codec_error("h265", &[], None)), Some(false));
+		assert_eq!(says_h264(other_codec_error("h265", &["h265".into()], Some(VCodec::H264))), Some(false));
+	}
+}
+
+/// The encoder family a native capture encoder is shown as.
+#[cfg(windows)]
+fn native_label(e: pulsar_capture::NativeEncoder) -> HwEncoder {
+	match e {
+		pulsar_capture::NativeEncoder::Nvenc => HwEncoder::Nvenc,
+		pulsar_capture::NativeEncoder::MediaFoundation | pulsar_capture::NativeEncoder::MediaFoundationOther => HwEncoder::MediaFoundation,
+		pulsar_capture::NativeEncoder::MfSoftware => HwEncoder::Software,
+	}
+}
+
+/// The stats label ("codec · encoder · {height}p · …") with what the native path did: the encoder
+/// runs on another GPU, or streams `limited` lines because it cannot carry `height` (0 = it can).
+#[cfg(windows)]
+fn mark_native_path(label: String, other_gpu: bool, height: u32, limited: u32) -> String {
+	let mut parts: Vec<String> = label.split(" · ").map(str::to_owned).collect();
+	if let (true, Some(p)) = (other_gpu, parts.get_mut(1)) {
+		p.push_str(" (other GPU)");
+	}
+	if let (true, Some(p)) = (limited > 0, parts.get_mut(2)) {
+		*p = p.replacen(&format!("{height}p"), &format!("{limited}p (encoder limit)"), 1);
+	}
+	parts.join(" · ")
+}
+
+#[cfg(all(test, windows))]
+mod native_path_label_tests {
+	#[test]
+	fn the_label_names_the_other_gpu_and_the_encoder_limit() {
+		let l = || "H.264 · Media Foundation · 4320p · 60fps · 40 Mbit".to_string();
+		assert_eq!(super::mark_native_path(l(), false, 4320, 0), l());
+		assert_eq!(
+			super::mark_native_path(l(), true, 4320, 2304),
+			"H.264 · Media Foundation (other GPU) · 2304p (encoder limit) · 60fps · 40 Mbit"
 		);
 	}
 }
@@ -4984,11 +5559,24 @@ pub(super) fn make_on_stream(
 /// The capture method as the hardware report names it.
 fn capture_report_name(c: CaptureMethod) -> &'static str {
 	match c {
-		CaptureMethod::Ddagrab => "ddagrab (ffmpeg)",
-		CaptureMethod::Gdigrab => "gdigrab (ffmpeg)",
-		CaptureMethod::AvFoundation => "avfoundation (ffmpeg)",
-		CaptureMethod::Kmsgrab => "kmsgrab (ffmpeg)",
-		CaptureMethod::X11grab => "x11grab (ffmpeg)",
+		CaptureMethod::Ddagrab => "ddagrab (installed ffmpeg)",
+		CaptureMethod::Gdigrab => "gdigrab (installed ffmpeg)",
+		CaptureMethod::AvFoundation => "avfoundation (installed ffmpeg)",
+		CaptureMethod::Kmsgrab => "kmsgrab (installed ffmpeg)",
+		CaptureMethod::X11grab => "x11grab (installed ffmpeg)",
+	}
+}
+
+#[cfg(test)]
+mod no_encoder_message_tests {
+	use super::{no_encoder_message, pipeline::VCodec};
+
+	#[test]
+	fn names_the_codec_what_was_tried_and_the_way_out() {
+		let m = no_encoder_message(&[], VCodec::H265, true);
+		assert!(m.contains("H.265") && m.contains("Choose H.264"), "{m}");
+		let m = no_encoder_message(&["NVIDIA NVENC", "Software (CPU)"], VCodec::H264, false);
+		assert!(m.contains("NVIDIA NVENC, Software (CPU)") && !m.contains("Choose H.264") && m.contains("ffmpeg"), "{m}");
 	}
 }
 
@@ -5087,7 +5675,7 @@ pub(super) fn make_on_audio() -> impl FnMut(DataMsg) + Send + 'static {
 /// QSV (Intel) — their MFTs are the same GPUs' encoders. `PULSAR_NATIVE_MF=0` keeps the ffmpeg
 /// CLI on all of them. Untested on AMD / Intel hardware (measured on a Snapdragon X host).
 #[cfg(windows)]
-fn native_mf_wanted(encoder: HwEncoder) -> bool {
+pub(super) fn native_mf_wanted(encoder: HwEncoder) -> bool {
 	matches!(encoder, HwEncoder::MediaFoundation | HwEncoder::Amf | HwEncoder::Qsv)
 		&& std::env::var("PULSAR_NATIVE_MF").map(|v| v != "0").unwrap_or(true)
 }

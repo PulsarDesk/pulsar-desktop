@@ -2,8 +2,8 @@
 //!
 //! Windows Defender Firewall asks "allow access?" for EVERY executable that opens a listening
 //! socket — on a fresh install that was a stack of prompts: pulsar.exe, the video renderer
-//! (pulsar-render.exe receives RTP), ffmpeg.exe (the host's fallback encoder sends RTP from a
-//! wildcard socket), ffplay.exe. Pulsar adds one inbound allow rule per program it ships,
+//! (pulsar-render.exe receives RTP), ffmpeg.exe (the host's last-resort fallback encoder sends RTP from a wildcard socket, when
+//! one is bundled or sits next to the exe — releases no longer ship it). Pulsar adds one inbound allow rule per program it ships,
 //! scoped to that program's path and named "Pulsar (<file>)" (visible / removable in the
 //! Windows Firewall UI — the same thing Steam, Parsec, Sunshine do):
 //!
@@ -70,11 +70,14 @@ fn ensure(exe: &str) {
 	tracing::info!(%name, %exe, ok, "firewall: inbound allow rule");
 }
 
+/// Programs earlier releases bundled; `--firewall-remove` still deletes their rules.
+const LEGACY: [&str; 2] = ["ffplay.exe", "ffmpeg.exe"];
+
 /// The programs a Pulsar install ships next to `exe` (resources\ or the exe's own folder).
 fn bundled_near(exe: &Path) -> Vec<PathBuf> {
 	let Some(dir) = exe.parent() else { return Vec::new() };
 	let mut out = Vec::new();
-	for base in ["pulsar-render", "ffmpeg", "ffplay"] {
+	for base in ["pulsar-render", "ffmpeg"] {
 		let file = format!("{base}.exe");
 		for cand in [dir.join("resources").join(&file), dir.join(&file)] {
 			if cand.is_file() {
@@ -95,7 +98,7 @@ pub(crate) fn setup(app: &tauri::AppHandle) {
 	if let Ok(me) = std::env::current_exe() {
 		ensure(&me.to_string_lossy());
 	}
-	let bundled: Vec<String> = ["pulsar-render", "ffmpeg", "ffplay"]
+	let bundled: Vec<String> = ["pulsar-render", "ffmpeg"]
 		.iter()
 		.map(|b| crate::process::bundled_bin(app, b))
 		.collect();
@@ -112,6 +115,16 @@ pub(crate) fn cli(add: bool) -> i32 {
 	let Ok(me) = std::env::current_exe() else { return 1 };
 	let mut all = vec![me.clone()];
 	all.extend(bundled_near(&me));
+	if !add {
+		// Programs older releases shipped (and set a rule for): drop their rules even though
+		// the files are gone. The delete matches on the path, so a missing file is fine.
+		if let Some(dir) = me.parent() {
+			for file in LEGACY {
+				all.push(dir.join("resources").join(file));
+				all.push(dir.join(file));
+			}
+		}
+	}
 	for exe in all {
 		let exe = exe.to_string_lossy().into_owned();
 		if add {

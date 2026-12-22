@@ -1649,6 +1649,7 @@
 						awaitingApproval={hasPendingPromptFor(s.target.id)}
 						preparing={s.playId >= 0}
 						optimizing={!!s.optimizing}
+						hostRetrying={!!s.hostRetrying}
 						onCancel={() => sm.endSession(s.tabId)}
 					/>
 				{:else}

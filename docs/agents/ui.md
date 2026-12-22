@@ -67,7 +67,7 @@ its sessions. The session never restarts:
 - Rust: `src-tauri/src/tabwin.rs`. Play → window map (`window_for_play` — use it instead of
   `get_webview_window("main")` for anything per-session: scale, confine, dialogs, respawn).
   Video moves with `reparent 0x<hwnd>` on the Windows renderer's stdin / a GDK container
-  reparent on Linux; macOS plays in mpv's own window. Capture belongs to the session window
+  reparent on Linux; macOS sends `reparent 0x<windowNumber>` to the renderer. Capture belongs to the session window
   focused last (`input-window` event); `kbd_capture_stop(id)` only stops that session's.
 - Not movable: connecting tabs, local host-game tabs, split mode, Linux single-surface.
 

@@ -28,6 +28,18 @@ use super::platform::Qpc;
 /// How long (ms) a `Reinit`-triggered rebuild backs off before retrying `create()`.
 pub(super) const REINIT_BACKOFF_MS: u64 = 200;
 
+/// Attempts (one per [`REINIT_BACKOFF_MS`]) at a transiently refused duplication, ~5 s: a
+/// running capture whose monitor has to come back.
+pub const RETRY_REBUILD: u32 = 25;
+/// The same for an in-session switch to another monitor, ~600 ms (B30): the picture stands still
+/// meanwhile, and a failed switch goes back to the previous monitor.
+pub const RETRY_SWITCH: u32 = 3;
+/// The same for a session's first build, ~2 s. It has to end inside the 3 s init handshake
+/// (`start_capture_encode`), with time left for the other capture source: a refused screen (UAC
+/// prompt, lock screen, exclusive fullscreen) must be reported as that. A handshake that times
+/// out means a stuck GPU driver to the host, which then turns NVENC off.
+pub const RETRY_FIRST: u32 = 10;
+
 /// Why the pacing loop (`run`) returned. The capture thread (lib.rs) acts on it: tear the
 /// stream down, or rebuild capture+encode on the newly-requested monitor.
 pub enum RunExit {
@@ -147,10 +159,9 @@ impl CaptureDevice {
 		// cross-adapter bridge is 8-bit only). Otherwise the BGRA SDR duplication as before.
 		want_hdr: bool,
 		stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-		// `true` for an in-session SWITCH build (short transient-retry budget — see
-		// `build_duplication`); `false` for the initial build (long budget, the monitor must
-		// come up for the session to start).
-		fast_transient: bool,
+		// How often a transiently refused duplication is tried (see `build_duplication`):
+		// `RETRY_FIRST`, `RETRY_SWITCH` or `RETRY_REBUILD`.
+		transient_attempts: u32,
 	) -> windows::core::Result<Self> {
 		let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
 		let (adapter, output, actual_idx) = Self::find_output(&factory, output_idx)?;
@@ -208,7 +219,7 @@ impl CaptureDevice {
 			hdr: None,
 			sdr_white_nits: 80.0,
 		};
-		me.build_duplication(fast_transient)?;
+		me.build_duplication(transient_attempts)?;
 		Ok(me)
 	}
 
@@ -488,31 +499,23 @@ impl CaptureDevice {
 	/// (Re)build the output duplication and the matching BGRA pool texture. Called from
 	/// `create` and from the Reinit path in `run`.
 	///
-	/// `fast_transient` caps the TRANSIENT-error retry to a short (~600 ms) budget instead of
-	/// the long ~5 s one. It's set for an in-session monitor SWITCH build: during a switch the
-	/// pacing loop isn't running, so every retry second is frozen on-screen video; and a failed
-	/// switch reverts to the previous good output and rebuilds AGAIN, so the long budget would be
-	/// paid twice (~10 s freeze). A short budget lets the switch fall back fast to the still-good
-	/// previous monitor (stream keeps flowing) and the user can retry. The INITIAL build and the
-	/// in-session Reinit recovery keep the long budget (the monitor genuinely needs to come up).
-	pub(super) unsafe fn build_duplication(&mut self, fast_transient: bool) -> windows::core::Result<()> {
+	/// `transient_attempts` is the budget for TRANSIENT errors. An in-session monitor SWITCH
+	/// build gets a short one ([`RETRY_SWITCH`]): during a switch the pacing loop isn't running,
+	/// so every retry second is frozen on-screen video; and a failed switch reverts to the
+	/// previous good output and rebuilds AGAIN, so a long budget would be paid twice (~10 s
+	/// freeze). A short one lets the switch fall back fast to the still-good previous monitor
+	/// (stream keeps flowing) and the user can retry. The INITIAL build stays inside the init
+	/// handshake ([`RETRY_FIRST`]); the in-session Reinit recovery keeps the long budget
+	/// ([`RETRY_REBUILD`]: the monitor genuinely needs to come back).
+	pub(super) unsafe fn build_duplication(&mut self, transient_attempts: u32) -> windows::core::Result<()> {
 		// Try DuplicateOutput, retrying on the TRANSIENT failures. `NOT_CURRENTLY_AVAILABLE`
 		// and `ACCESS_DENIED` are exactly what DXGI returns while a target monitor is mid
 		// fullscreen/mode transition or a hybrid-GPU output is being reparented — and these can
 		// persist for SECONDS (a fullscreen game on the target panel). The old 3×200 ms (~600 ms)
 		// budget gave up far too early: a switch TO a fullscreen monitor failed → the capture
 		// thread died → the client saw a multi-second packet drought + stuck "switching". So
-		// retry the transient errors for a generous ~5 s with re-enumeration each round; a
+		// retry the transient errors up to the caller's budget, re-enumerating each round; a
 		// NON-transient error (a real failure) still bails fast after a few tries.
-		const TRANSIENT_ATTEMPTS: u32 = 25; // ~5 s at REINIT_BACKOFF_MS (200 ms)
-		// A SWITCH build pays the retry as a visible freeze (no pacing) and re-pays it on revert,
-		// so cap it short and let the caller fall back to the previous good monitor (B30).
-		const SWITCH_TRANSIENT_ATTEMPTS: u32 = 3; // ~600 ms
-		let transient_budget = if fast_transient {
-			SWITCH_TRANSIENT_ATTEMPTS
-		} else {
-			TRANSIENT_ATTEMPTS
-		};
 		let mut last_err: Option<windows::core::Error> = None;
 		let mut attempt: u32 = 0;
 		loop {
@@ -553,7 +556,7 @@ impl CaptureDevice {
 					last_err = Some(e);
 					// Transient (fullscreen/mode/reparent): re-enumerate the owning output and
 					// keep retrying up to the budget. Non-transient: give up after 3 tries.
-					let max = if transient { transient_budget } else { 3 };
+					let max = if transient { transient_attempts } else { 3 };
 					if transient {
 						// Keep output_idx accurate (C8): the same monitor by name (renumbered by a
 						// primary change), or find_output's fallback when it was unplugged.
@@ -750,7 +753,7 @@ impl CaptureDevice {
 		}
 		// In-session recovery (Hz change / transient ACCESS_LOST): keep the long retry budget —
 		// the stream is already established and the monitor genuinely needs to come back.
-		let r = self.build_duplication(false);
+		let r = self.build_duplication(RETRY_REBUILD);
 		if r.is_err() && self.output_idx != before {
 			// The retry loop saw the monitor move mid-way (see build_duplication): same hand-back.
 			return Ok(());

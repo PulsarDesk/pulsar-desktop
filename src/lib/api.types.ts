@@ -49,7 +49,7 @@ export interface PlayInfo {
 	ws_port: number;
 	/** True if the host is this same machine — control is disabled (feedback loop). */
 	local: boolean;
-	/** True when the native ffplay renderer is in use (no webview video canvas). */
+	/** True when a native renderer is in use (no webview video canvas). */
 	native: boolean;
 	/** True when the Linux single-surface renderer is active (video in a GLArea behind
 	 * this webview); the session screen must be transparent to show it through. */
@@ -218,7 +218,7 @@ export interface TotpSetup {
 /** Startup-probed local capabilities (the `local-caps` event / `local_caps` command). */
 export interface LocalCaps {
 	platform: 'linux' | 'windows' | 'macos';
-	encoders: { id: string; backend: 'ffmpeg' | 'gst'; codecs: string[] }[];
+	encoders: { id: string; backend: 'native' | 'ffmpeg' | 'gst'; codecs: string[] }[];
 	decoders: { codec: string; ok: boolean; name: string; hw: boolean; tier: string }[];
 }
 

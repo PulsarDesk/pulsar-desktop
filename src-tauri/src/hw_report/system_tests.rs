@@ -95,7 +95,7 @@ fn session_and_capture_lines() {
 	assert_eq!(session_line("tty", false, true, "KDE"), "X11, desktop KDE");
 	assert_eq!(session_line("", false, false, ""), "no graphical session, desktop unknown");
 	assert_eq!(capture_line("linux", true, "auto"), "desktop portal, PipeWire");
-	assert_eq!(capture_line("linux", false, "x11grab"), "X11 (x11grab, ximagesrc or KMS), set to x11grab");
+	assert_eq!(capture_line("linux", false, "x11grab"), "X11 (ximagesrc or KMS, x11grab with an installed ffmpeg), set to x11grab");
 	assert_eq!(capture_line("windows", false, "/home/x"), "DXGI Desktop Duplication or Windows Graphics Capture");
 }
 

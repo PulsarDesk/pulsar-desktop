@@ -8,8 +8,8 @@
 //! delivers nothing for [`audio_devices::STALL`] (driver reset) → reopened.
 //!
 //! Only when SDL's audio subsystem cannot start at all does it fall back to the older
-//! recorder process (`audio_io::spawn_mic_recorder`: ffmpeg / parecord / pw-record /
-//! arecord, default device only).
+//! recorder process (`audio_io::spawn_mic_recorder`: the ffmpeg CLI when the user has one /
+//! parecord / pw-record / arecord, default device only).
 
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,11 +72,11 @@ impl Drop for Mic {
 	}
 }
 
-/// Start capturing into `tx` (the session's side channel). `ffmpeg` = the bundled ffmpeg, for
-/// the fallback recorder only.
+/// Start capturing into `tx` (the session's side channel). `ffmpeg` = the ffmpeg CLI for the
+/// fallback recorder only, `None` when there is none (`process::ffmpeg_available`).
 /// `play` = the session it records for (split screen: that pane's own microphone, see
 /// `audio_devices::play_mic`); `None` = the usual pick (calls).
-pub fn start(tx: tokio::sync::mpsc::Sender<DataMsg>, ffmpeg: String, play: Option<u64>) -> std::io::Result<Mic> {
+pub fn start(tx: tokio::sync::mpsc::Sender<DataMsg>, ffmpeg: Option<String>, play: Option<u64>) -> std::io::Result<Mic> {
 	let stop = Arc::new(AtomicBool::new(false));
 	let child = Arc::new(Mutex::new(None));
 	let (s, c) = (stop.clone(), child.clone());
@@ -84,7 +84,7 @@ pub fn start(tx: tokio::sync::mpsc::Sender<DataMsg>, ffmpeg: String, play: Optio
 		if devs::ensure_sdl() {
 			run_sdl(&tx, &s, play);
 		} else {
-			run_recorder(&tx, &s, &c, &ffmpeg);
+			run_recorder(&tx, &s, &c, ffmpeg.as_deref());
 		}
 		tracing::info!("mic: capture stopped");
 	})?;
@@ -246,8 +246,16 @@ fn run_recorder(
 	tx: &tokio::sync::mpsc::Sender<DataMsg>,
 	stop: &AtomicBool,
 	slot: &Mutex<Option<std::process::Child>>,
-	ffmpeg: &str,
+	ffmpeg: Option<&str>,
 ) {
+	// macOS has no recorder but ffmpeg, Windows none at all (ffmpeg has no WASAPI input, and its
+	// DirectShow one takes no "default device"); Linux has parecord / pw-record / arecord.
+	if cfg!(windows) || (ffmpeg.is_none() && cfg!(target_os = "macos")) {
+		tracing::warn!(err = %devs::sdl_error(), "mic: SDL audio is unavailable and there is no other recorder — the mic stays silent");
+		return;
+	}
+	// An empty path never spawns, so only the native recorders are tried.
+	let ffmpeg = ffmpeg.unwrap_or("");
 	let mut retry = Retry::default();
 	while !stop.load(Ordering::SeqCst) {
 		let now = Instant::now();

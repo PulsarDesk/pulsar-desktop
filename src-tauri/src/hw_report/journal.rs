@@ -14,6 +14,8 @@ const RAW_MAX: usize = 1000;
 pub(crate) struct HostStream {
 	codec: &'static str,
 	encoder: &'static str,
+	/// The encoder sits on another GPU than the captured screen.
+	other_gpu: bool,
 	/// How the screen was captured (`dxgi`, `wgc`, `sck`, …); empty = not known yet.
 	source: String,
 }
@@ -21,6 +23,9 @@ pub(crate) struct HostStream {
 impl fmt::Display for HostStream {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(f, "{}, encoder {}", self.codec, self.encoder)?;
+		if self.other_gpu {
+			write!(f, " on another GPU")?;
+		}
 		if !self.source.is_empty() {
 			write!(f, ", capture {}", self.source)?;
 		}
@@ -154,6 +159,7 @@ fn gst_version(out: &str) -> Option<&str> {
 /// (`H.265 · NVIDIA NVENC · 1080p · …`) and the capture it uses (empty = keep the known one).
 pub(crate) fn note_host_stream(label: &str, source: &str) {
 	let Some((codec, encoder)) = parse_label(label) else { return };
+	let other_gpu = label.split(" · ").nth(1).is_some_and(|e| e.ends_with(OTHER_GPU));
 	// The measured path may encode on the display GPU instead of NVENC.
 	let encoder = if source.ends_with("-mf") { "Media Foundation" } else { encoder };
 	with(|j| {
@@ -161,7 +167,7 @@ pub(crate) fn note_host_stream(label: &str, source: &str) {
 			(Some(h), "") if h.codec == codec && h.encoder == encoder => h.source.clone(),
 			_ => source.to_string(),
 		};
-		j.last_host = Some(HostStream { codec, encoder, source });
+		j.last_host = Some(HostStream { codec, encoder, other_gpu, source });
 	});
 }
 
@@ -182,6 +188,9 @@ pub(crate) fn note_client_host(label: &str) {
 	let Some(host) = parse_label(label) else { return };
 	with(|j| j.last_client.get_or_insert_with(ClientStream::default).host = Some(host));
 }
+
+/// What `host/handlers.rs` (`mark_native_path`) adds to the encoder's name.
+const OTHER_GPU: &str = " (other GPU)";
 
 /// Codec and encoder of a stats label, as names from our own lists (never the text itself).
 /// `None` for an error line (`!…`) or a label of another shape.
@@ -205,6 +214,7 @@ fn parse_label(label: &str) -> Option<(&'static str, &'static str)> {
 		.find(|(wire, _)| codec == *wire || codec.strip_prefix(wire).is_some_and(|r| r.starts_with(' ')))?
 		.1;
 	let encoder = parts.next()?;
+	let encoder = encoder.strip_suffix(OTHER_GPU).unwrap_or(encoder);
 	let encoder = ENCODERS
 		.iter()
 		.map(|e| e.label())
@@ -275,7 +285,12 @@ mod tests {
 		assert_eq!(parse_label("H.265 · NVIDIA NVENC · 1080p · 60fps · 30 Mbps"), Some(("HEVC", "NVIDIA NVENC")));
 		assert_eq!(parse_label("H.265 4:4:4 · NVIDIA NVENC · 1080p"), Some(("HEVC", "NVIDIA NVENC")));
 		assert_eq!(parse_label("H.264 · Rockchip MPP (KMS) · 1080p"), Some(("H.264", "Rockchip MPP")));
+		assert_eq!(
+			parse_label("H.264 · Media Foundation (other GPU) · 2304p (encoder limit) · 60fps"),
+			Some(("H.264", "Media Foundation"))
+		);
 		assert_eq!(parse_label("AV1 · Bob's PC · 1080p"), Some(("AV1", "another encoder")));
+		assert_eq!(parse_label("AV1 · Bob's PC (other GPU) · 1080p"), Some(("AV1", "another encoder")));
 		assert_eq!(parse_label("!encoder failed · Bob's PC"), None);
 		assert_eq!(parse_label("Bob's PC · NVIDIA NVENC"), None);
 	}
@@ -295,6 +310,10 @@ mod tests {
 		assert_eq!(snapshot().last_host.unwrap().to_string(), "HEVC, encoder NVIDIA NVENC, capture wgc");
 		note_host_stream("H.265 · NVIDIA NVENC · 1080p", "dxgi-mf");
 		assert_eq!(snapshot().last_host.unwrap().to_string(), "HEVC, encoder Media Foundation, capture dxgi-mf");
+		note_host_stream("H.264 · Media Foundation (other GPU) · 1080p", "dxgi-mf");
+		assert_eq!(snapshot().last_host.unwrap().to_string(), "H.264, encoder Media Foundation on another GPU, capture dxgi-mf");
+		note_host_stream("H.264 · Software (CPU) · 1080p", "wgc-sw");
+		assert_eq!(snapshot().last_host.unwrap().to_string(), "H.264, encoder Software (CPU), capture wgc-sw");
 		// The host's label usually comes before the renderer names its decoder.
 		note_client_start();
 		note_client_host("H.265 · VA-API · 1080p");

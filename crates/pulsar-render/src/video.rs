@@ -6,7 +6,18 @@
 //! Desktop GPUs take the same road when the decoder sits on the display GPU: VAAPI's
 //! two-layer NV12 dmabuf as two TEXTURE_2D EGLImages, CUDA frames via CUDA↔GL interop.
 
+// The decode backend (Cargo features): `libav` = libavcodec in this file (+ decode.rs), else
+// GStreamer (`video_gst.rs`, a child module so it shares the mailbox / flags below). Both hand
+// the presenter the same frame shapes; without libav `avshim` provides them.
+#[cfg(feature = "libav")]
 use ffmpeg_sys_next as ff;
+#[cfg(not(feature = "libav"))]
+use crate::avshim as ff;
+#[cfg(not(feature = "libav"))]
+#[path = "video_gst.rs"]
+mod gst_backend;
+#[cfg(not(feature = "libav"))]
+use gst_backend::decode_once;
 use std::collections::VecDeque;
 use std::ffi::{c_void, CString};
 use std::os::raw::c_int;
@@ -151,6 +162,7 @@ pub fn hold_for_ms(ms: u64) {
 	}
 }
 
+#[cfg(feature = "libav")]
 /// `max_delay` to open the demuxer with: the env pin, else the app-derived value if it
 /// already arrived, else 100 ms (the pre-Phase-0 default; LAN-sized).
 fn open_max_delay_us() -> u64 {
@@ -159,6 +171,54 @@ fn open_max_delay_us() -> u64 {
 		.and_then(|v| v.parse::<u64>().ok())
 		.or_else(|| Some(MAX_DELAY_US.load(Ordering::Relaxed)).filter(|&v| v > 0))
 		.unwrap_or(100_000)
+}
+
+/// No decoder on this computer shows the current stream (`report_no_decoder`): the codec, for the
+/// message the render loop puts on screen in place of the picture. Cleared by the first picture
+/// and by a reopen.
+pub static NO_DECODER: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// Say that nothing decodes this stream: on stdout for the app (`vidsink-nodec <codec>`), on
+/// stderr, and on screen (`NO_DECODER`). Once per stream.
+fn report_no_decoder(codec: crate::stream::Codec) {
+	let (id, label) = match codec {
+		crate::stream::Codec::H264 => ("h264", "H.264"),
+		crate::stream::Codec::H265 => ("h265", "HEVC (H.265)"),
+		crate::stream::Codec::Av1 => ("av1", "AV1"),
+	};
+	if NO_DECODER.lock().unwrap().replace(label).is_some() {
+		return;
+	}
+	eprintln!("pulsar-render: no working {label} decoder on this computer");
+	println!("vidsink-nodec {id}");
+	use std::io::Write as _;
+	let _ = std::io::stdout().flush();
+	notify_frame();
+}
+
+/// Say that only the CPU decodes this stream (`vidsink-decsw <codec>`): the app may move it to a
+/// codec the GPU decodes. Not for a session that may be 4:4:4, where the CPU is the intended path.
+fn report_cpu_decoding(codec: crate::stream::Codec) {
+	if std::env::var_os("PULSAR_YUV444").is_some() {
+		return;
+	}
+	println!("vidsink-decsw {}", codec.id());
+	use std::io::Write as _;
+	let _ = std::io::stdout().flush();
+}
+
+/// Forget it: a picture came, another stream is opened, or the session ended.
+pub fn clear_no_decoder() {
+	*NO_DECODER.lock().unwrap() = None;
+}
+
+#[cfg(feature = "libav")]
+fn stream_codec(id: ff::AVCodecID) -> crate::stream::Codec {
+	match id {
+		ff::AVCodecID::AV_CODEC_ID_HEVC => crate::stream::Codec::H265,
+		ff::AVCodecID::AV_CODEC_ID_AV1 => crate::stream::Codec::Av1,
+		_ => crate::stream::Codec::H264,
+	}
 }
 
 /// Monotonic milliseconds since first use (for the switch deadline; no wall-clock jumps).
@@ -193,11 +253,13 @@ pub fn request_reopen(sdp_path: &str) {
 		*sdp = Some(sdp_path.to_string());
 		REOPEN.store(true, Ordering::Relaxed);
 	}
+	clear_no_decoder();
 	SWITCHING.store(true, Ordering::Relaxed);
 	// Arm the switch deadline so a silent new stream can't hang the spinner forever.
 	SWITCH_DEADLINE_MS.store(mono_ms() + SWITCH_TIMEOUT_MS, Ordering::Relaxed);
 }
 
+#[cfg(feature = "libav")]
 /// libav interrupt callback: abort a blocked demuxer read on stop/reopen, or once a switch
 /// has waited past its deadline, so the decode loop can't hang waiting for packets that will
 /// never come (e.g. the host already switched codecs / monitors and the new RTP flow stayed
@@ -348,6 +410,7 @@ pub fn set_pace_ceiling(n: usize) {
 /// (incl. the PQ transfer tag) kept, so the presenter's tone-mapping programs take it. The
 /// code values stay PQ; only the precision drops (the GL upload path is 8-bit). Null when the
 /// format is neither or allocation fails.
+#[cfg(feature = "libav")]
 pub(crate) unsafe fn ten_bit_to_8(src: *const ff::AVFrame) -> *mut ff::AVFrame {
 	use ff::AVPixelFormat::*;
 	let f = (*src).format;
@@ -390,10 +453,12 @@ pub(crate) unsafe fn ten_bit_to_8(src: *const ff::AVFrame) -> *mut ff::AVFrame {
 	dst
 }
 
+#[cfg(feature = "libav")]
 pub fn is_displayable_sw(f: c_int) -> bool {
 	is_planar_yuv(f) || f == ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int
 }
 
+#[cfg(feature = "libav")]
 /// Planar 8-bit YUV formats the software presenter can upload (3 separate planes; the
 /// chroma plane size is derived per format in `Presenter::draw`). A High-4:4:4 stream
 /// (e.g. a host that forgot to pin 4:2:0) offers ONLY yuv444p here — rejecting it is a
@@ -513,6 +578,7 @@ pub fn start_decode(sdp_path: &str) {
 	});
 }
 
+#[cfg(feature = "libav")]
 /// Where a decode pass gets its compressed video from.
 enum Source {
 	/// libavformat's RTP/SDP demux on the loopback UDP port (`PULSAR_LINUX_DEMUX=ffmpeg`, or
@@ -524,6 +590,7 @@ enum Source {
 	Rtp(RtpFeed),
 }
 
+#[cfg(feature = "libav")]
 /// Outcome of one [`Source::read`].
 enum Read {
 	/// `pkt` holds a video packet.
@@ -553,6 +620,7 @@ const AU_QCAP: usize = 32;
 /// from it there asked an intra-refreshed stream for a keyframe it otherwise never needs.
 const AU_HARD_CAP: usize = 64;
 
+#[cfg(feature = "libav")]
 struct RtpFeed {
 	par: *mut ff::AVCodecParameters,
 	q: std::sync::Arc<AuQueue>,
@@ -563,6 +631,7 @@ struct RtpFeed {
 	last_ts: Option<u32>,
 }
 
+#[cfg(feature = "libav")]
 impl Source {
 	unsafe fn par(&self) -> *const ff::AVCodecParameters {
 		match self {
@@ -640,6 +709,7 @@ impl Source {
 	}
 }
 
+#[cfg(feature = "libav")]
 /// The decode source for `sdp`: the Rust RTP path when the app named a Unix video socket in
 /// the SDP (the Linux default), else libavformat's demux. None = could not open (logged).
 unsafe fn open_source(sdp: &CString) -> Option<Source> {
@@ -656,9 +726,9 @@ unsafe fn open_source(sdp: &CString) -> Option<Source> {
 
 /// Start the Rust RTP receive thread on the app's Unix video socket `name` (see
 /// `stream::rtp::recv_loop_unix`); the codec comes from the SDP's rtpmap.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "libav"))]
 unsafe fn open_rtp(path: &str, name: &str) -> Option<Source> {
-	use crate::stream::{rtp, Codec};
+	use crate::stream::Codec;
 	let codec = match crate::stream::parse_sdp(path) {
 		Ok((_, c)) => c,
 		Err(e) => {
@@ -676,6 +746,21 @@ unsafe fn open_rtp(path: &str, name: &str) -> Option<Source> {
 		Codec::H265 => ff::AVCodecID::AV_CODEC_ID_HEVC,
 		Codec::Av1 => ff::AVCodecID::AV_CODEC_ID_AV1,
 	};
+	let (q, stop, thread) = spawn_rtp_feed(name, codec);
+	Some(Source::Rtp(RtpFeed { par, q, stop, thread, pts: 0, last_ts: None }))
+}
+
+/// Start the Rust RTP receive thread on the app's Unix video socket `name` (see
+/// `stream::rtp::recv_loop_unix`): access units of `codec` land in the returned queue, bounded
+/// by the Windows overflow rule; a lost reference asks the app for an IDR / reports the hole for
+/// RFI. Shared by both decode backends (libav `open_rtp`, GStreamer `video_gst.rs`). Set the
+/// flag and join the handle to stop it.
+#[cfg(target_os = "linux")]
+fn spawn_rtp_feed(
+	name: &str,
+	codec: crate::stream::Codec,
+) -> (std::sync::Arc<AuQueue>, std::sync::Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>) {
+	use crate::stream::rtp;
 	let q = std::sync::Arc::new(AuQueue { q: Mutex::new(VecDeque::new()), cv: std::sync::Condvar::new() });
 	let stop = std::sync::Arc::new(AtomicBool::new(false));
 	let (q2, stop2, name) = (q.clone(), stop.clone(), name.to_string());
@@ -737,9 +822,10 @@ unsafe fn open_rtp(path: &str, name: &str) -> Option<Source> {
 			);
 		})
 		.ok();
-	Some(Source::Rtp(RtpFeed { par, q, stop, thread, pts: 0, last_ts: None }))
+	(q, stop, thread)
 }
 
+#[cfg(feature = "libav")]
 /// Open libavformat's RTP/SDP demuxer on `sdp` (the pre-Unix-socket path).
 unsafe fn open_demux(sdp: &CString) -> Option<Source> {
 	{
@@ -909,6 +995,7 @@ unsafe fn open_demux(sdp: &CString) -> Option<Source> {
 	}
 }
 
+#[cfg(feature = "libav")]
 /// One decode pass over `sdp` — runs until stop, reopen, EOF or a fatal error. (The body of
 /// the old inline decode thread; extracted so a live reopen can run it again on a new SDP.)
 unsafe fn decode_once(sdp: &CString) {
@@ -939,7 +1026,7 @@ unsafe fn decode_once(sdp: &CString) {
 			let mut sel = match crate::decode::select_skipping(codec_id, &skip) {
 				Some(s) => s.sel,
 				None => {
-					eprintln!("pulsar-render: no decoder validated for this codec");
+					report_no_decoder(stream_codec(codec_id));
 					break 'decode;
 				}
 			};
@@ -947,7 +1034,7 @@ unsafe fn decode_once(sdp: &CString) {
 			if dc.is_null() {
 				break 'decode;
 			}
-			announce_decoder(&sel);
+			announce_decoder(&sel, stream_codec(codec_id));
 			// Tier-1 zero-copy, only when the decoder sits on the DISPLAY GPU (decode.rs):
 			// VAAPI frames are av_hwframe_map'ped to DRM_PRIME (the presenter imports
 			// Mesa's multi-layer R8 + GR88 descriptor as two EGLImages), CUDA frames go to
@@ -1007,7 +1094,7 @@ unsafe fn decode_once(sdp: &CString) {
 								continue;
 							}
 							sel = p.sel;
-							announce_decoder(&sel);
+							announce_decoder(&sel, stream_codec(codec_id));
 							force_readback = !sel.zero_copy;
 							reopened = true;
 							break;
@@ -1080,7 +1167,7 @@ unsafe fn decode_once(sdp: &CString) {
 							dc = ndc;
 							sel = nsel;
 							hw_before_444 = before;
-							announce_decoder(&sel);
+							announce_decoder(&sel, stream_codec(codec_id));
 							force_readback = !sel.zero_copy;
 							gen = DEC_GEN.fetch_add(1, Ordering::Relaxed) + 1;
 							map_failed = false;
@@ -1124,6 +1211,9 @@ unsafe fn decode_once(sdp: &CString) {
 					}
 					while ff::avcodec_receive_frame(dc, frame) == 0 {
 						got_frames += 1;
+						if frames_since_open == 0 {
+							clear_no_decoder();
+						}
 						frames_since_open += 1;
 						{
 							let now = mono_ms();
@@ -1317,7 +1407,7 @@ unsafe fn decode_once(sdp: &CString) {
 									continue;
 								}
 								sel = p.sel;
-								announce_decoder(&sel);
+								announce_decoder(&sel, stream_codec(codec_id));
 								force_readback = !sel.zero_copy;
 								gen = DEC_GEN.fetch_add(1, Ordering::Relaxed) + 1;
 								map_failed = false;
@@ -1331,6 +1421,7 @@ unsafe fn decode_once(sdp: &CString) {
 					}
 					if !reopened {
 						eprintln!("pulsar-render: every decoder candidate failed on this stream");
+						report_no_decoder(stream_codec(codec_id));
 						fallback_exhausted = true;
 						if dc.is_null() {
 							break 'decode;
@@ -1364,6 +1455,7 @@ unsafe fn decode_once(sdp: &CString) {
 	}
 }
 
+#[cfg(feature = "libav")]
 /// `chroma_format_idc` of the SPS the keyframe in `pkt` carries (H.264 / HEVC Annex-B; 3 =
 /// 4:4:4). `None`: no in-band SPS (e.g. `PULSAR_LINUX_DEMUX=ffmpeg` keeps it in the SDP), AV1.
 unsafe fn keyframe_chroma(codec_id: ff::AVCodecID, pkt: *const ff::AVPacket) -> Option<u32> {
@@ -1379,6 +1471,7 @@ unsafe fn keyframe_chroma(codec_id: ff::AVCodecID, pkt: *const ff::AVPacket) -> 
 	crate::stream::chroma::au_chroma_format(codec, data)
 }
 
+#[cfg(feature = "libav")]
 /// Allocate + open a codec context for `sel` on the stream parameters `par` (the decoder the
 /// tier walk picked). Null on failure (the failure is already logged). Shared by the initial
 /// open and the runtime zero-output fallback so both configure the context identically.
@@ -1426,9 +1519,10 @@ unsafe fn open_decoder(
 	dc
 }
 
+#[cfg(feature = "libav")]
 /// Tell the app (stdout) and the HUD which decoder is REALLY in use — the UI shows it
 /// read-only; there is no decoder picker, selection is always automatic.
-fn announce_decoder(sel: &crate::decode::Selected) {
+fn announce_decoder(sel: &crate::decode::Selected, codec: crate::stream::Codec) {
 	use std::io::Write;
 	let hw = if sel.tier == crate::decode::Tier::Software {
 		"sw"
@@ -1446,6 +1540,9 @@ fn announce_decoder(sel: &crate::decode::Selected) {
 	let _ = std::io::stdout().flush();
 	*DEC_LABEL.lock().unwrap() =
 		format!("{} ({})", sel.name, if hw == "hw" { "HW" } else { "SW" });
+	if hw == "sw" {
+		report_cpu_decoding(codec);
+	}
 }
 
 /// Async-signal-safe stop request: ONLY stores the STOP atomic (no lock, no libav free), so it
@@ -1511,7 +1608,7 @@ const CU_MEMORYTYPE_ARRAY: u32 = 3;
 const CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD: u32 = 2;
 
 /// The libcuda entry points the interop needs, plus the two registered GL textures
-/// (Y as LUMINANCE, UV as LUMINANCE_ALPHA — the same layout the NV12 upload path uses).
+/// (the same texture formats the NV12 / P010 upload paths use).
 struct CudaGl {
 	push: unsafe extern "C" fn(*mut c_void) -> CuResult,
 	pop: unsafe extern "C" fn(*mut *mut c_void) -> CuResult,
@@ -1527,8 +1624,10 @@ struct CudaGl {
 	/// it (so a decoder switch can't free the context under live registrations), and the
 	/// Y size the textures were allocated at.
 	ctx: *mut c_void,
-	dev: *mut ff::AVBufferRef,
+	dev: Option<CudaOwner>,
 	dims: (i32, i32),
+	/// The textures are the 10-bit pair (see `cuda_copy`).
+	deep: bool,
 }
 
 impl CudaGl {
@@ -1552,8 +1651,9 @@ impl CudaGl {
 			copy: std::mem::transmute(sym(b"cuMemcpy2D_v2\0")?),
 			res: [ptr::null_mut(); 2],
 			ctx: ptr::null_mut(),
-			dev: ptr::null_mut(),
+			dev: None,
 			dims: (0, 0),
+			deep: false,
 		})
 	}
 
@@ -1571,19 +1671,41 @@ impl CudaGl {
 		}
 		self.res = [ptr::null_mut(); 2];
 		self.ctx = ptr::null_mut();
-		ff::av_buffer_unref(&mut self.dev);
+		self.dev = None;
+	}
+}
+
+/// A reference that keeps a decoder's CUDA context alive (libav: on the device buffer; GStreamer:
+/// on the `GstCudaContext`, `gst_cuda.rs`).
+#[cfg(not(feature = "libav"))]
+type CudaOwner = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+#[cfg(feature = "libav")]
+struct CudaOwner(*mut ff::AVBufferRef);
+#[cfg(feature = "libav")]
+impl Drop for CudaOwner {
+	fn drop(&mut self) {
+		unsafe { ff::av_buffer_unref(&mut self.0) };
 	}
 }
 
 /// Where an AV_PIX_FMT_CUDA frame lives: its CUDA context (AVCUDADeviceContext's first
 /// field), the device buffer that owns that context, and the frames' software layout.
+#[cfg(feature = "libav")]
 struct CudaFrameCtx {
 	ctx: *mut c_void,
 	device_ref: *mut ff::AVBufferRef,
 	sw_format: ff::AVPixelFormat,
 }
 
+#[cfg(feature = "libav")]
+impl CudaFrameCtx {
+	unsafe fn own(&self) -> CudaOwner {
+		CudaOwner(ff::av_buffer_ref(self.device_ref))
+	}
+}
+
 /// None for a frame without a CUDA frames context.
+#[cfg(feature = "libav")]
 unsafe fn cuda_frame_ctx(f: *const ff::AVFrame) -> Option<CudaFrameCtx> {
 	let fr = (*f).hw_frames_ctx;
 	if fr.is_null() {
@@ -1601,6 +1723,18 @@ unsafe fn cuda_frame_ctx(f: *const ff::AVFrame) -> Option<CudaFrameCtx> {
 	})
 }
 
+#[cfg(not(feature = "libav"))]
+impl ff::CudaPicture {
+	fn own(&self) -> CudaOwner {
+		self.owner.clone()
+	}
+}
+
+#[cfg(not(feature = "libav"))]
+unsafe fn cuda_frame_ctx(f: *const ff::AVFrame) -> Option<ff::CudaPicture> {
+	(*f).cuda.clone()
+}
+
 /// How the current frame reaches GL — logged on change, so a session log shows whether
 /// it really runs without a copy.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1610,6 +1744,7 @@ enum PresentPath {
 	CudaInterop,
 	Nv12Upload,
 	YuvUpload,
+	TenBitUpload,
 }
 
 pub struct Presenter {
@@ -1636,11 +1771,15 @@ pub struct Presenter {
 	/// matrix and tone-map it to SDR sRGB (`FRAG_TONEMAP`) instead of showing PQ code values as
 	/// BT.709 gamma (washed out). See `pq_fragment` / docs/agents/client-video.md.
 	pq_progs: [glow::Program; 4],
+	/// 10-bit uploads (software HEVC Main10 / AV1 10-bit, a decoder's P010): `[planar, P010]`,
+	/// each `[SDR, HDR10]`. See `deep_fragment`.
+	deep_progs: [[glow::Program; 2]; 2],
 	/// The `hdr_ref` uniform value the `pq_progs` hold now (hdr_ref.rs; re-set on a change).
 	pq_ref: (f32, f32),
 	colour_u: ColourUniforms,
 	zc_tex: [glow::Texture; 2],
-	// CUDA↔GL interop targets (LUMINANCE + LUMINANCE_ALPHA) — the NV12 shader.
+	// CUDA↔GL interop targets (LUMINANCE + LUMINANCE_ALPHA, the NV12 shader; for P010
+	// LUMINANCE_ALPHA + RGBA, the 10-bit one).
 	cuda_tex: [glow::Texture; 2],
 	cuda: Option<CudaGl>,
 	cuda_load_tried: bool,
@@ -1787,6 +1926,7 @@ const FRAG_PQ_HEAD: &str = "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp f
 // `hdr_ref` = (SDR white, peak) in nits: the host's SDR content brightness and monitor peak
 // (hdr_ref.rs; 203 / 1000 until the host sends them), set by `Presenter::sync_hdr_ref`.
 const FRAG_TONEMAP: &str = "uniform vec2 hdr_ref;\n\
+uniform vec4 yr;\n\
 vec3 pq_eotf(vec3 e){ vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0/78.84375)); return 10000.0*pow(max(p-0.8359375, 0.0)/(18.8515625-18.6875*p), vec3(1.0/0.1593017578125)); }\n\
 vec3 tonemap(vec3 e){\n\
   vec3 n = pq_eotf(e);\n\
@@ -1798,10 +1938,10 @@ vec3 tonemap(vec3 e){\n\
   l = clamp(l, 0.0, 1.0);\n\
   return mix(l*12.92, 1.055*pow(l, vec3(1.0/2.4))-0.055, step(vec3(0.0031308), l));\n\
 }\n\
-vec3 yuv2020(float y8, float u8, float v8){\n\
-  float y = (y8 - 0.0627) * 1.1644;\n\
-  float cb = (u8 - 0.5) * 1.1384;\n\
-  float cr = (v8 - 0.5) * 1.1384;\n\
+vec3 yuv2020(float ys, float us, float vs){\n\
+  float y = ys*yr.x + yr.y;\n\
+  float cb = us*yr.z + yr.w;\n\
+  float cr = vs*yr.z + yr.w;\n\
   float r = y + 1.4746*cr;\n\
   float b = y + 1.8814*cb;\n\
   return vec3(r, (y - 0.2627*r - 0.0593*b)/0.6780, b);\n\
@@ -1809,8 +1949,8 @@ vec3 yuv2020(float y8, float u8, float v8){\n\
 
 /// The HDR10 twin of one of the four video fragment shaders (`kind`: 0 = external OES, 1 =
 /// planar, 2 = NV12 LUMINANCE_ALPHA, 3 = dmabuf RG layers). Planar / NV12 / RG sample the
-/// limited-range code values themselves (an R16 / GR1616 P010 layer normalises to the same
-/// 0–1 scale as 8-bit); the external sampler has already converted to RGB with the driver's
+/// code values themselves (`yr`, set per frame like for the SDR programs: 8-bit and P010 texels
+/// normalise to slightly different scales); the external sampler has already converted to RGB with the driver's
 /// matrix, so only the transfer is fixed there (a small hue error on saturated colours).
 fn pq_fragment(kind: usize) -> String {
 	let body = match kind {
@@ -1821,6 +1961,41 @@ fn pq_fragment(kind: usize) -> String {
 	};
 	let ext = if kind == 0 { "#extension GL_OES_EGL_image_external : require\n" } else { "" };
 	format!("{ext}{FRAG_PQ_HEAD}{FRAG_TONEMAP}{body}")
+}
+
+/// A 10-bit picture uploaded as it is: every 16-bit little-endian sample sits in two 8-bit
+/// channels (low byte, high byte), which any GLES 2 context takes — 16-bit normalised textures
+/// need an extension the older drivers lack. The two channels are filtered with the same weights,
+/// so recombining them after the filter gives the interpolated sample. `planar` = I420 with the
+/// samples in the low 10 bits (three LUMINANCE_ALPHA planes), else P010 with them in the high ones
+/// (LUMINANCE_ALPHA luma, RGBA chroma pairs). `pq` = tone-map HDR10 to SDR.
+fn deep_fragment(planar: bool, pq: bool) -> String {
+	// lo · 255 + hi · 255 · 256 = the 16-bit value, over what `colour::yuv_consts` normalises by.
+	let max = if planar { 1023.0 } else { 65535.0 };
+	let (lo, hi) = (255.0 / max, 65280.0 / max);
+	let (samplers, sample) = if planar {
+		(
+			"uniform sampler2D ty;\nuniform sampler2D tu;\nuniform sampler2D tv;\n",
+			"vec3 p = vec3(s16(texture2D(ty, uv).ra), s16(texture2D(tu, uv).ra), s16(texture2D(tv, uv).ra));",
+		)
+	} else {
+		(
+			"uniform sampler2D ty;\nuniform sampler2D tuv;\n",
+			"vec4 c = texture2D(tuv, uv); vec3 p = vec3(s16(texture2D(ty, uv).ra), s16(c.rg), s16(c.ba));",
+		)
+	};
+	let (decl, out) = if pq {
+		(FRAG_TONEMAP, "gl_FragColor = vec4(tonemap(yuv2020(p.x, p.y, p.z)), 1.0);")
+	} else {
+		(
+			"uniform vec4 yr;\nuniform vec4 ym;\n",
+			"float y = p.x*yr.x + yr.y; float u = p.y*yr.z + yr.w; float v = p.z*yr.z + yr.w;\n  \
+			gl_FragColor = vec4(y + ym.x*v, y - ym.y*u - ym.z*v, y + ym.w*u, 1.0);",
+		)
+	};
+	format!(
+		"{FRAG_PQ_HEAD}{samplers}{decl}float s16(vec2 b){{ return dot(b, vec2({lo:.10}, {hi:.10})); }}\nvoid main(){{\n  {sample}\n  {out}\n}}\n"
+	)
 }
 
 /// Is this decoded frame HDR10 (SMPTE ST 2084 transfer from the bitstream's colour
@@ -1839,7 +2014,7 @@ impl Presenter {
 			return;
 		}
 		self.pq_ref = r;
-		for p in self.pq_progs {
+		for p in self.pq_progs.into_iter().chain(self.deep_progs.map(|d| d[1])) {
 			gl.use_program(Some(p));
 			if let Some(loc) = gl.get_uniform_location(p, "hdr_ref") {
 				gl.uniform_2_f32(Some(&loc), r.0, r.1);
@@ -1880,8 +2055,9 @@ impl Presenter {
 		let nv_prog = build(VERT, FRAG_NV12);
 		let rg_prog = build(VERT, FRAG_NV12_RG);
 		let pq_progs = [0, 1, 2, 3].map(|k| build(VERT, &pq_fragment(k)));
+		let deep_progs = [true, false].map(|planar| [false, true].map(|pq| build(VERT, &deep_fragment(planar, pq))));
 		// Bind the samplers to fixed texture units once — program state persists.
-		for sp in [sw_prog, pq_progs[1]] {
+		for sp in [sw_prog, pq_progs[1], deep_progs[0][0], deep_progs[0][1]] {
 			gl.use_program(Some(sp));
 			for (i, name) in ["ty", "tu", "tv"].iter().enumerate() {
 				if let Some(loc) = gl.get_uniform_location(sp, name) {
@@ -1890,8 +2066,11 @@ impl Presenter {
 			}
 		}
 		let mut colour_u = ColourUniforms::default();
+		// `apply` writes into the program in use and remembers the value: with another one bound
+		// here `sw_prog` kept all-zero constants for the default colour, a black picture.
+		gl.use_program(Some(sw_prog));
 		colour_u.apply(gl, sw_prog, crate::colour::Colour::default(), 8, false);
-		for p in [nv_prog, rg_prog, pq_progs[2], pq_progs[3]] {
+		for p in [nv_prog, rg_prog, pq_progs[2], pq_progs[3], deep_progs[1][0], deep_progs[1][1]] {
 			gl.use_program(Some(p));
 			for (i, name) in ["ty", "tuv"].iter().enumerate() {
 				if let Some(loc) = gl.get_uniform_location(p, name) {
@@ -1970,6 +2149,7 @@ impl Presenter {
 			sw_scratch: Vec::new(),
 			rg_prog,
 			pq_progs,
+			deep_progs,
 			pq_ref: (0.0, 0.0),
 			colour_u,
 			zc_tex,
@@ -1991,7 +2171,8 @@ impl Presenter {
 	}
 
 	/// Upload one packed-tight plane (repacking padded `linesize` rows first).
-	/// `channels` = 1 → LUMINANCE (Y/U/V planes), 2 → LUMINANCE_ALPHA (NV12's UV).
+	/// `channels` (bytes per texel) = 1 → LUMINANCE (Y/U/V planes), 2 → LUMINANCE_ALPHA (NV12's
+	/// UV, a 10-bit plane), 4 → RGBA (P010's UV).
 	unsafe fn upload_plane(
 		&mut self,
 		gl: &glow::Context,
@@ -2005,10 +2186,10 @@ impl Presenter {
 	) {
 		use glow::HasContext;
 		gl.bind_texture(glow::TEXTURE_2D, Some(self.sw_tex[idx]));
-		let fmt = if channels == 2 {
-			glow::LUMINANCE_ALPHA
-		} else {
-			glow::LUMINANCE
+		let fmt = match channels {
+			4 => glow::RGBA,
+			2 => glow::LUMINANCE_ALPHA,
+			_ => glow::LUMINANCE,
 		};
 		let row_bytes = (w * channels) as usize;
 		let tight: &[u8] = if stride as usize == row_bytes {
@@ -2102,7 +2283,8 @@ impl Presenter {
 		self.release();
 		self.cuda = None;
 		self.reset();
-		for p in [self.prog, self.sw_prog, self.nv_prog, self.rg_prog].into_iter().chain(self.pq_progs) {
+		let progs = [self.prog, self.sw_prog, self.nv_prog, self.rg_prog].into_iter();
+		for p in progs.chain(self.pq_progs).chain(self.deep_progs.into_iter().flatten()) {
 			gl.delete_program(p);
 		}
 		gl.delete_buffer(self.vbo);
@@ -2211,35 +2393,43 @@ impl Presenter {
 		false
 	}
 
-	/// Copy an NV12 CUDA frame into `cuda_tex` without leaving the GPU (CUDA↔GL interop).
-	/// False when this GL isn't the CUDA device's (e.g. a Mesa context on a hybrid laptop),
-	/// libcuda is missing, or the frames aren't 8-bit NV12 — the caller falls back.
-	unsafe fn cuda_copy(&mut self, gl: &glow::Context, f: *mut ff::AVFrame, w: i32, h: i32) -> bool {
+	/// Copy an NV12 or P010 CUDA frame into `cuda_tex` without leaving the GPU (CUDA↔GL interop).
+	/// P010 goes over as byte pairs, the texels of the 10-bit upload (`deep_fragment`), because
+	/// GLES has no 16-bit normalised textures without an extension. Returns whether it is the
+	/// 10-bit pair; None when this GL isn't the CUDA device's (e.g. a Mesa context on a hybrid
+	/// laptop), libcuda is missing, or the frames have another layout — the caller falls back.
+	unsafe fn cuda_copy(&mut self, gl: &glow::Context, f: *mut ff::AVFrame, w: i32, h: i32) -> Option<bool> {
 		use glow::HasContext;
 		if !self.cuda_load_tried {
 			self.cuda_load_tried = true;
 			self.cuda = CudaGl::load();
 		}
-		let Some(fc) = cuda_frame_ctx(f) else { return false };
-		if fc.sw_format != ff::AVPixelFormat::AV_PIX_FMT_NV12 {
-			return false;
-		}
+		let fc = cuda_frame_ctx(f)?;
+		let deep = match fc.sw_format {
+			ff::AVPixelFormat::AV_PIX_FMT_NV12 => false,
+			ff::AVPixelFormat::AV_PIX_FMT_P010LE => true,
+			_ => return None,
+		};
 		let ctx = fc.ctx;
 		let (cw, ch) = ((w + 1) / 2, (h + 1) / 2);
 		let tex = self.cuda_tex;
-		let Some(cu) = self.cuda.as_mut() else { return false };
+		let cu = self.cuda.as_mut()?;
 		// (Re)allocate + register the targets on a size or context change; the old
 		// registrations go first, under their own (still referenced) context.
-		let fresh = cu.dims != (w, h) || cu.ctx != ctx || cu.res[0].is_null();
+		let fresh = cu.dims != (w, h) || cu.deep != deep || cu.ctx != ctx || cu.res[0].is_null();
 		if fresh {
 			cu.release();
 		}
 		if (cu.push)(ctx) != 0 {
-			return false;
+			return None;
 		}
 		let ok = 'copy: {
 			if fresh {
-				let planes = [(w, h, glow::LUMINANCE), (cw, ch, glow::LUMINANCE_ALPHA)];
+				let planes = if deep {
+					[(w, h, glow::LUMINANCE_ALPHA), (cw, ch, glow::RGBA)]
+				} else {
+					[(w, h, glow::LUMINANCE), (cw, ch, glow::LUMINANCE_ALPHA)]
+				};
 				for (i, (pw, ph, fmt)) in planes.into_iter().enumerate() {
 					gl.bind_texture(glow::TEXTURE_2D, Some(tex[i]));
 					gl.tex_image_2d(
@@ -2269,14 +2459,16 @@ impl Presenter {
 					}
 				}
 				cu.dims = (w, h);
+				cu.deep = deep;
 				cu.ctx = ctx;
-				cu.dev = ff::av_buffer_ref(fc.device_ref);
+				cu.dev = Some(fc.own());
 			}
 			if (cu.map)(2, cu.res.as_mut_ptr(), ptr::null_mut()) != 0 {
 				break 'copy false;
 			}
 			let mut ok = true;
-			for (i, (bytes, rows)) in [(w, h), (cw * 2, ch)].into_iter().enumerate() {
+			let sample = if deep { 2 } else { 1 };
+			for (i, (bytes, rows)) in [(w * sample, h), (cw * 2 * sample, ch)].into_iter().enumerate() {
 				let mut arr: *mut c_void = ptr::null_mut();
 				if (cu.array)(&mut arr, cu.res[i], 0, 0) != 0 {
 					ok = false;
@@ -2312,7 +2504,7 @@ impl Presenter {
 		};
 		let mut popped: *mut c_void = ptr::null_mut();
 		(cu.pop)(&mut popped);
-		ok
+		ok.then_some(deep)
 	}
 
 	/// Frame-selection half of `draw()`: take the next decoded frame per the pacing policy (or
@@ -2450,8 +2642,8 @@ impl Presenter {
 				}
 				let prog = pick(self.rg_prog, 3);
 				gl.use_program(Some(prog));
-				// R16 / GR1616 = P010: 10-bit samples in the top bits. (A PQ program has no
-				// `yr` / `ym`: it decodes BT.2020 itself, so this is a no-op there.)
+				// R16 / GR1616 = P010: 10-bit samples in the top bits. (A PQ program has no `ym`:
+				// its matrix is always BT.2020.)
 				let p010 = l0.format == DRM_FORMAT_R16;
 				self.colour_u.apply(gl, prog, frame_colour(cur), if p010 { 10 } else { 8 }, p010);
 				for i in 0..2 {
@@ -2474,17 +2666,40 @@ impl Presenter {
 				path = PresentPath::DmabufComposed;
 			}
 		} else if is_cuda {
-			if !self.cuda_copy(gl, cur, vw, vh) {
+			let Some(deep) = self.cuda_copy(gl, cur, vw, vh) else {
 				return self.zero_copy_failed(&imgs, "CUDA-GL interop");
-			}
-			let prog = pick(self.nv_prog, 2);
+			};
+			let prog = if deep { self.deep_progs[1][usize::from(pq)] } else { pick(self.nv_prog, 2) };
 			gl.use_program(Some(prog));
-			self.colour_u.apply(gl, prog, frame_colour(cur), 8, false);
+			self.colour_u.apply(gl, prog, frame_colour(cur), if deep { 10 } else { 8 }, deep);
 			for i in 0..2 {
 				gl.active_texture(glow::TEXTURE0 + i as u32);
 				gl.bind_texture(glow::TEXTURE_2D, Some(self.cuda_tex[i]));
 			}
 			path = PresentPath::CudaInterop;
+		} else if (*cur).format == ff::AVPixelFormat::AV_PIX_FMT_P010LE as c_int
+			|| (*cur).format == ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE as c_int
+		{
+			// 10-bit 4:2:0 in system memory: the 16-bit samples go up as byte pairs.
+			let fmt = (*cur).format;
+			let planar = fmt == ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE as c_int;
+			let (cw, ch) = ((vw + 1) / 2, (vh + 1) / 2);
+			gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+			let alloc = self.sw_dims != (vw, vh, fmt);
+			let planes: &[(i32, i32, i32)] =
+				if planar { &[(vw, vh, 2), (cw, ch, 2), (cw, ch, 2)] } else { &[(vw, vh, 2), (cw, ch, 4)] };
+			for (i, &(pw, ph, bytes)) in planes.iter().enumerate() {
+				gl.active_texture(glow::TEXTURE0 + i as u32);
+				let (data, stride) = ((*cur).data[i] as *const u8, (*cur).linesize[i]);
+				self.upload_plane(gl, i, pw, ph, bytes, data, stride, alloc);
+			}
+			if alloc {
+				self.sw_dims = (vw, vh, fmt);
+			}
+			let prog = self.deep_progs[usize::from(!planar)][usize::from(pq)];
+			gl.use_program(Some(prog));
+			self.colour_u.apply(gl, prog, frame_colour(cur), 10, !planar);
+			path = PresentPath::TenBitUpload;
 		} else if (*cur).format == ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int {
 			// NV12 (hwaccel readback): full-res Y + half-res interleaved UV.
 			let fmt = (*cur).format;
@@ -2670,6 +2885,55 @@ fn bytemuck_cast(f: &[f32]) -> &[u8] {
 }
 
 #[cfg(test)]
+mod shader_tests {
+	use super::*;
+
+	/// The sample arithmetic of `deep_fragment` + `yuv_consts`: 10-bit black, white and grey come
+	/// out as 0, 1 and the exact fraction from both layouts (the shader's own constants).
+	#[test]
+	fn ten_bit_samples_recombine() {
+		let consts = |src: &str| -> (f32, f32) {
+			let a = src.split("dot(b, vec2(").nth(1).unwrap().split(')').next().unwrap().to_string();
+			let v: Vec<f32> = a.split(',').map(|x| x.trim().parse().unwrap()).collect();
+			(v[0], v[1])
+		};
+		for (planar, shift) in [(true, 0u32), (false, 6)] {
+			let (lo, hi) = consts(&deep_fragment(planar, false));
+			assert_eq!((lo, hi), consts(&deep_fragment(planar, true)));
+			let (yr, _) = crate::colour::yuv_consts(crate::colour::Matrix::Bt2020, 10, false, !planar);
+			for code in [64u32, 65, 300, 502, 940] {
+				let raw = code << shift;
+				let (l, h) = ((raw & 0xff) as f32 / 255.0, (raw >> 8) as f32 / 255.0);
+				let y = (l * lo + h * hi) * yr[0] + yr[1];
+				let want = (code as f32 - 64.0) / 876.0;
+				assert!((y - want).abs() < 2e-4, "planar={planar} code={code}: {y} want {want}");
+			}
+			let mid = 512u32 << shift;
+			let c = ((mid & 0xff) as f32 / 255.0 * lo + (mid >> 8) as f32 / 255.0 * hi) * yr[2] + yr[3];
+			assert!(c.abs() < 2e-4, "neutral chroma: {c}");
+		}
+	}
+
+	/// Writes every fragment shader to `PULSAR_SHADER_DUMP` for an offline GLSL ES compiler
+	/// (`glslangValidator`); does nothing without the variable.
+	#[test]
+	fn dump_shaders() {
+		let Some(dir) = std::env::var_os("PULSAR_SHADER_DUMP") else { return };
+		let dir = std::path::PathBuf::from(dir);
+		let mut all: Vec<(String, String)> = [("ext", FRAG), ("yuv", FRAG_YUV), ("nv12", FRAG_NV12), ("rg", FRAG_NV12_RG)]
+			.map(|(n, s)| (n.to_string(), s.to_string()))
+			.into();
+		all.extend((0..4).map(|k| (format!("pq{k}"), pq_fragment(k))));
+		for (planar, pq) in [(true, false), (true, true), (false, false), (false, true)] {
+			all.push((format!("deep-{}-{}", if planar { "planar" } else { "p010" }, if pq { "pq" } else { "sdr" }), deep_fragment(planar, pq)));
+		}
+		for (n, s) in all {
+			std::fs::write(dir.join(format!("{n}.frag")), s).unwrap();
+		}
+	}
+}
+
+#[cfg(all(test, feature = "libav"))]
 mod hdr_tests {
 	use super::*;
 

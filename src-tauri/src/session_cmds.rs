@@ -157,7 +157,7 @@ fn reopen_render_for_codec(state: &State<'_, AppState>, id: u64, codec: &str) {
 		let plays = state.plays.lock().unwrap();
 		let Some(p) = plays.get(&id) else { return };
 		if p.render_child.is_none() {
-			return; // mpv/ffplay fallback paths keep their old behavior
+			return; // the mpv fallback paths keep their old behavior
 		}
 		(p.video_port, p.render_stdin.clone(), p.caps_line.clone())
 	};
@@ -245,7 +245,7 @@ async fn respawn_render_for_codec(
 	};
 	if old_child.is_none() {
 		// render_child is None and we hold the exclusive respawn lock, so no other
-		// respawn transiently cleared it — this session genuinely uses the mpv/ffplay
+		// respawn transiently cleared it — this session genuinely uses the mpv
 		// fallback path (render_child is always None there). Keep old behavior.
 		return;
 	}
@@ -964,7 +964,7 @@ pub(crate) async fn set_play_adapt(
 /// `pace 0|1` line to the `pulsar-render` child's stdin (the same channel the HUD `stat`
 /// lines use); the renderer flips its present path between FIFO-drain (smooth) and
 /// newest-wins (low latency) with no respawn. No-op when the session has no render process
-/// (Windows ffplay / mpv fallback / macOS → render_stdin is None), so it's safe on any
+/// (mpv fallback / single-surface → render_stdin is None), so it's safe on any
 /// platform; both the frontend Settings/overlay toggle and the egui overlay's own toggle
 /// (round-tripped via overlay-cmd) call this.
 #[tauri::command]
@@ -1365,7 +1365,7 @@ pub(crate) async fn render_toast(
 /// Set (or, with empty `text`, clear) the renderer's persistent status banner — the
 /// session's video diagnostics ("no video from host", "decoder rejected the stream").
 /// The webview sits under the native video surface, so this is the only readable
-/// channel for them. No-op when there is no renderer stdin (ffplay / mpv fallbacks).
+/// channel for them. No-op when there is no renderer stdin (mpv fallbacks).
 #[tauri::command]
 pub(crate) async fn render_banner(
 	state: State<'_, AppState>,
@@ -1392,7 +1392,7 @@ pub(crate) async fn render_banner(
 /// the local keyboard/mouse so they drive the webview overlay (without ending the
 /// session) and pauses the embedded `--wid` mpv on Linux (keeping the last frame visible
 /// + the decoder/socket warm); closing re-grabs and resumes. Idempotent and no-op-safe
-/// when there's no IPC socket (Windows ffplay / single-surface — the overlay floats over
+/// when there's no IPC socket (pulsar-render / single-surface — the overlay floats over
 /// live video there).
 /// Per session: was control engaged when its overlay last opened.
 static ENGAGED_AT_OPEN: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
@@ -1484,7 +1484,7 @@ pub(crate) async fn set_overlay(
 					.lock()
 					.unwrap()
 					.get_mut(&id)
-					.and_then(|p| p.ffplay.take());
+					.and_then(|p| p.player.take());
 				if let Some(mut c) = old {
 					let _ = c.kill();
 					let _ = c.wait(); // reap so the X window is destroyed → webview repaints
@@ -1494,7 +1494,7 @@ pub(crate) async fn set_overlay(
 				// The existing IPC stats poller keeps reading this same socket path.
 				if let Some(c) = crate::native_view::spawn_mpv(&sdp, wid, ipc) {
 					if let Some(p) = state.plays.lock().unwrap().get_mut(&id) {
-						p.ffplay = Some(c);
+						p.player = Some(c);
 					}
 					crate::render::set_container_visible(&app, id, true);
 				} else {
@@ -1521,7 +1521,7 @@ pub(crate) async fn set_overlay(
 	// egui overlay on stdin `open`/`close` lines (win/mod.rs stdin_control) — there are
 	// no SIGUSR signals here, and without these lines the overlay is unreachable while
 	// the child HWND occludes the webview menu (the grab is already released above).
-	// No-op-safe when there's no render process (ffplay/mpv fallback → stdin is None).
+	// No-op-safe when there's no render process (mpv fallback → stdin is None).
 	#[cfg(not(all(unix, not(target_os = "macos"))))]
 	{
 		let stdin = state

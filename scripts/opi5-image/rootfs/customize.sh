@@ -20,7 +20,7 @@ apt-get install -y --no-install-recommends \
 # udev rules that give the video group /dev/mpp_service, /dev/rga, /dev/dma_heap (PPA package).
 apt-get install -y --no-install-recommends rockchip-multimedia-config || \
 	echo "customize: rockchip-multimedia-config not available — check /dev/mpp_service permissions" >&2
-# Pulsar itself; apt resolves the .deb's Depends (libwebkit2gtk-4.1, libmpv, …).
+# Pulsar itself; apt resolves the .deb's Depends (libwebkit2gtk-4.1, libavcodec60, …) and Recommends.
 apt-get install -y /tmp/pulsar.deb
 
 # The kiosk user: no password (autologin only, not in sudo). Admin access is the image's own

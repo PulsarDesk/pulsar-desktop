@@ -31,6 +31,7 @@
 	"host.ffmpegFailed": "（FFmpeg 启动失败）",
 	"host.encodeFailed": "视频编码器启动失败，没有可用的编码器。已尝试",
 	"host.captureFailed": "屏幕采集启动失败",
+	"host.av1Failed": "此主机无法启动 AV1。请选择 H.265、H.264 或自动。",
 	"host.captureStopped": "屏幕采集已停止",
 	"host.windowPortalPick": "请在这台电脑上选择窗口（Wayland）",
 	"host.captureNoFrames": "无法采集屏幕，主机未能从显卡获取画面。请尝试在主机上重启 Pulsar。",

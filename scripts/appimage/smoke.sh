@@ -7,7 +7,10 @@
 # The container first gets only what linuxdeploy's excludelist leaves to the host (X11,
 # EGL/GL, gbm, drm, wayland, ALSA, fonts, …) — a desktop that never installed libva or JACK,
 # so the bundled copies must carry it. Then libva + libjack are added and it runs again: now
-# main.rs must swap in the host's libva (selftest's `libva` line). Any FAIL fails the image.
+# main.rs must swap in the host's libva (selftest's `libva` line). Any FAIL fails the image,
+# and so does a selftest that exits non-zero. No working H.264 decoder is a FAIL. The selftest
+# only reports H.265 and AV1; here they are required too, because the AppImage bundles software
+# decoders for both (scripts/gst/stage-appimage.sh).
 set -euo pipefail
 
 appimage="$(realpath "$1")"
@@ -57,8 +60,15 @@ inst $base
 cd /tmp
 check() {
 	echo "--- $1"
-	out="$(/Pulsar.AppImage --selftest 2>&1)" || true
+	rc=0
+	out="$(/Pulsar.AppImage --selftest 2>&1)" || rc=$?
 	echo "$out"
+	# The exit code too: a selftest that crashed prints no FAIL line.
+	[ "$rc" = 0 ] || { echo "selftest exit code $rc"; return 1; }
+	if grep -q '^PASS pulsar-render:.*\(h265\|av1\)=none' <<<"$out"; then
+		echo "a bundled software decoder does not work"
+		return 1
+	fi
 	! grep -q '^FAIL\|error while loading shared libraries' <<<"$out"
 }
 check "$PRETTY_NAME, no libva/libjack (bundled copies)"

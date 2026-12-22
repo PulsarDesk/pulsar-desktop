@@ -125,7 +125,7 @@ pub(crate) struct PlayInfo {
 	/// True when the host is this same machine (loopback P2P) — control would be a
 	/// cursor feedback loop, so the UI disables it.
 	pub(crate) local: bool,
-	/// True when the native ffplay renderer was launched (the webview canvas is not
+	/// True when a native renderer (pulsar-render / mpv / single-surface) was launched (the webview canvas is not
 	/// the video surface for this session).
 	pub(crate) native: bool,
 	/// True when the Linux single-surface renderer is active: video is in a GtkGLArea

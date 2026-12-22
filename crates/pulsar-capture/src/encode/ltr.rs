@@ -17,6 +17,23 @@
 
 use std::collections::VecDeque;
 
+use crate::Codec;
+
+/// Whether a Media Foundation encoder of GPU `vendor` recovers from a loss with long-term
+/// references. Measured on Qualcomm (H.264 and HEVC): on. Elsewhere only with `PULSAR_MF_LTR=1`
+/// until it is tested on AMD and Intel hardware, and only for H.264: Microsoft documents what the
+/// values of `CODECAPI_AVEncVideoLTRBufferControl`, `MarkLTRFrame` and `UseLTRFrame` mean for
+/// H.264 encoders alone. `PULSAR_MF_LTR=0` = off everywhere.
+pub(crate) fn allowed(vendor: u32, codec: Codec, setting: Option<&str>) -> bool {
+	const QUALCOMM: u32 = 0x4D4F_4351;
+	match (setting.map(str::trim), codec) {
+		(Some("0"), _) | (_, Codec::Av1) => false,
+		_ if vendor == QUALCOMM => true,
+		(Some("1"), Codec::H264) => matches!(vendor, 0x1002 | 0x8086),
+		_ => false,
+	}
+}
+
 /// What to tell the encoder for the frame about to be encoded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LtrOps {
@@ -145,6 +162,15 @@ impl LtrPlanner {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn untested_vendors_need_the_switch() {
+		let (qc, amd, intel) = (0x4D4F_4351, 0x1002, 0x8086);
+		assert!(allowed(qc, Codec::H264, None) && allowed(qc, Codec::H265, None) && !allowed(qc, Codec::H264, Some("0")));
+		assert!(!allowed(amd, Codec::H264, None) && !allowed(intel, Codec::H264, None));
+		assert!(allowed(amd, Codec::H264, Some("1")) && allowed(intel, Codec::H264, Some("1")));
+		assert!(!allowed(amd, Codec::H265, Some("1")) && !allowed(qc, Codec::Av1, Some("1")));
+	}
 
 	fn run(p: &mut LtrPlanner, from: u64, to: u64) -> Vec<(u64, LtrOps)> {
 		(from..to)

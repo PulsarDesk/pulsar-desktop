@@ -54,6 +54,13 @@
   Push $4
   Push $5
 
+  ; Files older releases shipped that this one does not: the bundled ffmpeg / ffplay (~100 MB
+  ; each; ffmpeg is now only a fallback found on PATH) and an old exe an update renamed aside.
+  ; An update installs over the old files and would otherwise leave them behind.
+  Delete "$INSTDIR\resources\ffplay.exe"
+  Delete "$INSTDIR\resources\ffmpeg.exe"
+  Delete "$INSTDIR\pulsar.old-*.exe"
+
   ; SYSTEM input agent: create the service, or point an existing one (an older version or a
   ; dev install elsewhere) at this exe, then start it. On every install and update, so the
   ; service always matches the app's helper protocol and trusts this install dir.

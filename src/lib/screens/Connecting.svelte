@@ -17,9 +17,11 @@
 		/** First frames decoded; the stream is held back while its bitrate settles
 		 * (Settings → "optimize the stream before showing it"). */
 		optimizing?: boolean;
+		/** The host could not start the stream and is trying again. */
+		hostRetrying?: boolean;
 		onCancel: () => void;
 	};
-	let { target, mode, awaitingApproval = false, preparing = false, optimizing = false, onCancel }: Props = $props();
+	let { target, mode, awaitingApproval = false, preparing = false, optimizing = false, hostRetrying = false, onCancel }: Props = $props();
 
 	// Real milestones only (no faked "peer found"): we show "reaching out", then the
 	// ACTUAL transport once the core establishes it (direct P2P vs relay), then
@@ -93,7 +95,7 @@
 					]
 				: []),
 			{
-				label: t('connecting.preparing'),
+				label: t(hostRetrying ? 'connecting.hostRetrying' : 'connecting.preparing'),
 				state: optimizing ? 'done' : preparing ? 'active' : 'pending'
 			},
 			// Only once it is actually happening (the setting can be off).

@@ -122,6 +122,18 @@ pub(crate) fn qsv_node(preferred: &str) -> String {
 	qsv_node_in(cards(), preferred)
 }
 
+/// Whether the desktop is on an NVIDIA GPU: one has a lit screen and no other GPU does. (With
+/// screens on both, nobody knows yet which one a stream will show.)
+#[cfg(target_os = "linux")]
+pub(crate) fn nvidia_shows_the_desktop() -> bool {
+	only_nvidia_lit(cards())
+}
+
+fn only_nvidia_lit(cards: &[Card]) -> bool {
+	let mut lit = cards.iter().filter(|c| c.active_outputs > 0).peekable();
+	lit.peek().is_some() && lit.all(|c| c.vendor == Some(VENDOR_NVIDIA))
+}
+
 /// Walk a `/sys/class/drm`-shaped directory and pick the render node (rules 2-3).
 pub(crate) fn pick_from(root: &Path) -> Option<String> {
 	candidates(&scan(root)).into_iter().next()
@@ -296,6 +308,19 @@ mod tests {
 		// One candidate: taken without a probe.
 		let one = vec!["/dev/dri/renderD128".to_string()];
 		assert_eq!(pick_verified(&one, |_| panic!("no probe for a single candidate")).as_deref(), Some("/dev/dri/renderD128"));
+	}
+
+	#[test]
+	fn the_desktop_is_nvidias_only_when_no_other_gpu_has_a_lit_screen() {
+		let r = root("nv-desktop");
+		card(&r, 0, 128, Some("0x10de"));
+		card(&r, 1, 129, Some("0x1002"));
+		assert!(!only_nvidia_lit(&scan(&r.0)), "no lit screen at all");
+		connector(&r, 0, "DP-1", "connected", Some("enabled"));
+		connector(&r, 1, "HDMI-A-1", "disconnected", Some("disabled"));
+		assert!(only_nvidia_lit(&scan(&r.0)));
+		connector(&r, 1, "DP-2", "connected", Some("enabled"));
+		assert!(!only_nvidia_lit(&scan(&r.0)));
 	}
 
 	#[test]

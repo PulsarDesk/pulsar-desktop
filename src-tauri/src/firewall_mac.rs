@@ -3,8 +3,8 @@
 //! The macOS Application Firewall (ALF; System Settings → Network → Firewall) is OFF by
 //! default. When a user turns it on, every program that receives unsolicited inbound traffic
 //! gets its own "Do you want the application … to accept incoming network connections?"
-//! dialog — Pulsar, the renderer (pulsar-render receives the video) and the fallback
-//! ffmpeg/ffplay. Pulsar is not Developer-ID signed, so "automatically allow signed software"
+//! dialog — Pulsar, the renderer (pulsar-render receives the video) and the last-resort
+//! fallback ffmpeg when one is bundled (releases no longer ship it). Pulsar is not Developer-ID signed, so "automatically allow signed software"
 //! does not cover it, and a new build (new ad-hoc signature) can ask again.
 //!
 //! The Windows analog (firewall.rs) adds program-scoped allow rules from the installer. On
@@ -75,7 +75,7 @@ pub(crate) fn setup(app: &tauri::AppHandle) {
 	if let Ok(me) = std::env::current_exe() {
 		paths.push(me.to_string_lossy().into_owned());
 	}
-	for b in ["pulsar-render", "ffmpeg", "ffplay"] {
+	for b in ["pulsar-render", "ffmpeg"] {
 		paths.push(crate::process::bundled_bin(app, b));
 	}
 	let version = app.package_info().version.to_string();

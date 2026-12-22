@@ -14,11 +14,14 @@
 //! Usage: pulsar-render <stream.sdp> --wid <hwnd-decimal-or-0xhex> [--mode game|remote] [--pace on|off]
 //! IPC (identical to linux.rs / desktop.rs so `play.rs` wiring is unchanged):
 //!   stdin:  `open` / `close` (overlay), `stat <fps> <lat> <dec> <mbps>`, `pace 0|1`
-//!   stdout: `vidsink-fps <fps> <w>x<h>` (HUD), `ov set <field> <val>` / `ov end` / `ov close`
+//!   stdout: `vidsink-fps <fps> <w>x<h>` (HUD), `ov set <field> <val>` / `ov end` / `ov close`,
+//!           `vidsink-nodec <codec>` (nothing here decodes the stream: the app restarts it in
+//!           another codec), `vidsink-decsw <codec>` (it decodes, but on the CPU)
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+mod adapter; // which GPU decodes (and presents) the stream
 pub mod decode; // Media Foundation DXVA decode (Annex-B AU → NV12 ID3D11Texture2D)
 pub mod egui_paint; // minimal D3D11 painter for the egui overlay
 mod menu; // the Pulsar menu in its own window next to a picture-in-picture session
@@ -34,10 +37,8 @@ use crate::stream::{self, parse_sdp, AccessUnit, Codec};
 
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-	D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
-	D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+	ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -1386,13 +1387,14 @@ struct Renderer {
 	bytes: u64,
 	dec_ms_acc: f32,
 	dec_n: u32,
-	// ZERO-OUTPUT WATCHDOG state: AUs fed to / frames emitted by the CURRENT decoder
-	// instance. An async-only HW MFT driven synchronously eats input forever without
-	// ever producing a frame (permanent black); when that signature shows up the
-	// decoder is rebuilt once with the async fallback disabled (sync/inbox MFT only).
-	au_since_dec: u32,
-	dec_frames: u64,
-	dec_rebuilt: bool,
+	// ZERO-OUTPUT WATCHDOG of the CURRENT decoder instance: access units in and no picture out
+	// (an async-only HW MFT driven synchronously, an MFT wedged on this stream, a driver that
+	// fails every frame) replaces it, see `health`.
+	health: crate::health::Health,
+	// No decoder works for this stream (`give_up`): the app was told, and when to try again in
+	// case it had nothing else to switch to (ms on `dec_clock`).
+	nodec_told: bool,
+	reopen_at: Option<u64>,
 	// Mid-stream decoder stall watch (stream::recovery::DecodeStall) and its ms clock.
 	dec_stall: crate::stream::recovery::DecodeStall,
 	dec_clock: std::time::Instant,
@@ -1476,7 +1478,8 @@ impl Renderer {
 		(ostate, ov_ui, width.max(1), height.max(1))
 	}
 
-	/// Create the D3D11 device (BGRA + VIDEO support for the later VideoProcessor) and a
+	/// Create the D3D11 device (BGRA + VIDEO support for the later VideoProcessor; on the GPU
+	/// that decodes `codec`, see `adapter`) and a
 	/// flip-model swapchain bound to the child window.
 	unsafe fn new(
 		hwnd: HWND,
@@ -1486,21 +1489,10 @@ impl Renderer {
 		codec: Codec,
 		mode: crate::overlay::Mode,
 	) -> Result<Self> {
-		let mut device: Option<ID3D11Device> = None;
-		let mut context: Option<ID3D11DeviceContext> = None;
-		D3D11CreateDevice(
-			None,
-			D3D_DRIVER_TYPE_HARDWARE,
-			Default::default(),
-			D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-			Some(&[D3D_FEATURE_LEVEL_11_0]),
-			D3D11_SDK_VERSION,
-			Some(&mut device),
-			None,
-			Some(&mut context),
-		)?;
-		let device = device.unwrap();
-		let context = context.unwrap();
+		let (device, context, other_gpu) = adapter::device_for(codec)?;
+		if other_gpu {
+			eprintln!("pulsar-render(win): the default GPU does not decode {codec:?} — using another one");
+		}
 
 		// DXGI factory from the device → CreateSwapChainForHwnd (flip-model, low-latency).
 		let dxgi_device: IDXGIDevice = device.cast()?;
@@ -1562,9 +1554,9 @@ impl Renderer {
 			bytes: 0,
 			dec_ms_acc: 0.0,
 			dec_n: 0,
-			au_since_dec: 0,
-			dec_frames: 0,
-			dec_rebuilt: false,
+			health: crate::health::Health::opened(crate::health::Path::Gpu),
+			nodec_told: false,
+			reopen_at: None,
 			dec_stall: Default::default(),
 			dec_clock: std::time::Instant::now(),
 			shown: false,
@@ -2023,6 +2015,56 @@ impl Renderer {
 		);
 	}
 
+	/// Open the decoder on `from`, else on what follows it (GPU → CPU). False = none opens.
+	unsafe fn open_decoder(&mut self, from: crate::health::Path) -> bool {
+		// The old one goes first: some drivers allow few decoder instances.
+		self.decoder = None;
+		// On a removed device every GPU path fails; the CPU would then look like this
+		// computer's best. The event loop rebuilds the renderer instead.
+		if self.device.GetDeviceRemovedReason().is_err() {
+			return false;
+		}
+		let mut path = Some(from);
+		while let Some(p) = path {
+			// Nominal size; the MFT emits MF_E_TRANSFORM_STREAM_CHANGE → real size, and the
+			// present path resizes to the decoded texture's actual dims.
+			match decode::Decoder::open(&self.device, self.codec, 1920, 1080, 60, p) {
+				Ok(d) => {
+					let cpu = d.on_cpu();
+					// Report the active decoder to the app (read-only UI display; "na" = on the
+					// D3D device, whether through DXVA the MFT does not say).
+					say(&format!("vidsink-dec mediafoundation {}", if cpu { "sw" } else { "na" }));
+					if cpu {
+						say(&format!("vidsink-decsw {}", self.codec.id()));
+					}
+					self.decoder = Some(d);
+					self.health = crate::health::Health::opened(if cpu { crate::health::Path::Cpu } else { p });
+					return true;
+				}
+				Err(e) => eprintln!("pulsar-render(win): decoder init failed ({p:?}): {e}"),
+			}
+			path = p.next();
+		}
+		false
+	}
+
+	/// Nothing here decodes this stream. The app restarts it in another codec (this process is
+	/// replaced then); when it has none, the decoder is tried again now and then.
+	unsafe fn give_up(&mut self) {
+		self.decoder = None;
+		// A removed device fails everything: the event loop rebuilds the renderer.
+		if self.device.GetDeviceRemovedReason().is_err() {
+			return;
+		}
+		const RETRY_MS: u64 = 5_000;
+		self.reopen_at = Some(self.dec_clock.elapsed().as_millis() as u64 + RETRY_MS);
+		if !self.nodec_told {
+			self.nodec_told = true;
+			eprintln!("pulsar-render(win): no working {:?} decoder on this computer", self.codec);
+			say(&format!("vidsink-nodec {}", self.codec.id()));
+		}
+	}
+
 	/// Decode one access unit and present its newest NV12 frame (zero-copy: decoder texture →
 	/// VideoProcessor → swapchain). Builds the decoder lazily on the first AU. Per-AU errors are
 	/// non-fatal (a bad packet must not kill the renderer).
@@ -2031,68 +2073,48 @@ impl Renderer {
 	/// (or a newer one replaces it).
 	unsafe fn on_access_unit(&mut self, au: &AccessUnit, show: bool) {
 		if self.decoder.is_none() {
-			// Nominal size; the MFT emits MF_E_TRANSFORM_STREAM_CHANGE → real size, and the
-			// present path resizes to the decoded texture's actual dims.
-			match decode::Decoder::new(&self.device, self.codec, 1920, 1080, 60) {
-				Ok(d) => {
-					// Report the active decoder to the app (read-only UI display; "na" =
-					// HW/SW split not surfaced by the MFT enum path).
-					println!("vidsink-dec mediafoundation na");
-					{
-						use std::io::Write;
-						let _ = std::io::stdout().flush();
-					}
-					self.decoder = Some(d);
-					self.au_since_dec = 0;
-					self.dec_frames = 0;
-				}
-				Err(e) => {
-					eprintln!("pulsar-render(win): decoder init failed: {e}");
-					return;
-				}
+			let now = self.dec_clock.elapsed().as_millis() as u64;
+			if self.reopen_at.is_some_and(|t| now < t) {
+				return;
+			}
+			if !self.open_decoder(crate::health::Path::Gpu) {
+				self.give_up();
+				return;
+			}
+			if self.reopen_at.take().is_some() {
+				crate::stream::rtp::NEED_IDR.store(true, Ordering::Relaxed);
 			}
 		}
-		// ZERO-OUTPUT WATCHDOG: AUs in, not one frame out = the async-MFT-driven-
-		// synchronously black hole (or an MFT wedged on this stream). Rebuild ONCE with the
-		// async fallback disabled so a sync/inbox MFT must be picked; it re-syncs on the
-		// next IDR. Without this the session stays black forever with zero diagnostics.
-		// 45 AUs, not 120: the low-latency streams carry no B-frames, so a healthy decoder
-		// emits within a few AUs — and 120 AUs from a slow software-encoding host
-		// (seen: libx265 at ~10 fps) meant ~11 s on the Connecting screen.
-		if self.au_since_dec >= 45 && self.dec_frames == 0 && !self.dec_rebuilt {
-			self.dec_rebuilt = true;
-			eprintln!(
-				"pulsar-render(win): decoder consumed {} AUs with zero output — rebuilding with a sync-only MFT",
-				self.au_since_dec
-			);
-			match decode::Decoder::new_ex(&self.device, self.codec, 1920, 1080, 60, false) {
-				Ok(d) => {
-					self.decoder = Some(d);
-					self.au_since_dec = 0;
-					// The fresh decoder starts at a keyframe — ask for one: an intra-refreshed
-					// stream never sends one by itself (the session stayed black).
-					crate::stream::rtp::NEED_IDR.store(true, Ordering::Relaxed);
-				}
-				Err(e) => {
-					eprintln!("pulsar-render(win): sync-only decoder rebuild failed: {e}");
-				}
-			}
-		}
-		self.au_since_dec = self.au_since_dec.saturating_add(1);
 		self.bytes += au.data.len() as u64;
 		let dec_t0 = std::time::Instant::now();
 		let texs = match self.decoder.as_mut().unwrap().decode(au) {
 			Ok(t) => t,
 			Err(e) => {
 				eprintln!("pulsar-render(win): decode error: {e}");
-				return;
+				Vec::new()
 			}
 		};
 		self.dec_ms_acc += dec_t0.elapsed().as_secs_f32() * 1000.0;
 		self.dec_n += 1;
-		self.dec_frames = self.dec_frames.saturating_add(texs.len() as u64);
 		crate::stream::framelog(format_args!("d {} {}", au.pts_90k, texs.len()));
 		self.note_output(!texs.is_empty());
+		match self.health.on_decode(self.dec_clock.elapsed().as_millis() as u64, au.key, texs.len()) {
+			crate::health::Step::Keep => {}
+			crate::health::Step::Reopen(path) => {
+				eprintln!("pulsar-render(win): access units in, no picture out — new decoder ({path:?})");
+				if !self.open_decoder(path) {
+					self.give_up();
+				}
+				// The fresh decoder starts at a keyframe — ask for one: an intra-refreshed
+				// stream never sends one by itself (the session stayed black).
+				crate::stream::rtp::NEED_IDR.store(true, Ordering::Relaxed);
+				return;
+			}
+			crate::health::Step::Dead => {
+				self.give_up();
+				return;
+			}
+		}
 		if au.conceal {
 			return; // a stand-in for a lost picture (stream::hevc): it keeps the references whole
 		}
@@ -2674,6 +2696,13 @@ pub fn run() {
 		eprintln!("pulsar-render(win): fatal: {e}");
 		std::process::exit(1);
 	}
+}
+
+/// One line for the app on stdout, at once.
+fn say(line: &str) {
+	use std::io::Write as _;
+	println!("{line}");
+	let _ = std::io::stdout().flush();
 }
 
 /// Parse a window handle written as decimal or `0x`-hex.

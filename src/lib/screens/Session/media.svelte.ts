@@ -105,7 +105,7 @@ export class SessionMedia {
 
 		// Real client-side stats from the native renderer (pulsar-render on Windows, Linux and
 		// macOS — on macOS it runs in a borderless panel that tracks the session tab and gets
-		// its viewrect in points — or the mpv/ffplay fallback). No WebCodecs sink in the
+		// its viewrect in points — or the mpv fallback). No WebCodecs sink in the
 		// native/single-surface paths. CRITICAL: the default --wid path has embedded===false
 		// but native===true, so gate on (native || embedded) — otherwise the renderer's vstats
 		// are ignored and every number stays zero. Only a session with no native renderer

@@ -4,7 +4,6 @@
 
 use pulsar_core::config::Config;
 // Controller reading + rumble are via crate::controllers (SDL3) now, not gilrs.
-use pulsar_core::pipeline::HwEncoder;
 use pulsar_core::service::{
 	decode_data, decode_game_art, gen_password, request_games, request_launch, send_bye, send_game_art_request, DataMsg,
 	GameInfo,
@@ -108,21 +107,23 @@ pub(crate) async fn forget_peer(
 	Ok(())
 }
 
-/// Available hardware encoders detected via ffmpeg (kebab-case values).
+/// Available encoder families (kebab-case values): the native ones (Windows NVENC / Media
+/// Foundation, macOS VideoToolbox; on Linux the GStreamer ones and the NVENC SDK) plus what an
+/// ffmpeg CLI lists, if there is one.
 #[tauri::command]
 pub(crate) async fn available_encoders(app: AppHandle) -> Vec<String> {
-	// `detect_encoders` shells out to ffmpeg (`-encoders`), which can take a second
-	// or more — run it off the async runtime so it doesn't block a tokio worker.
+	// `detect_encoders` may shell out to ffmpeg (`-encoders`, once) and probe the native
+	// encoders (once) — run it off the async runtime so it doesn't block a tokio worker.
 	let ffmpeg = ffmpeg_bin(&app);
 	tokio::task::spawn_blocking(move || {
 		let mut ids: Vec<String> = detect_encoders(&ffmpeg)
 			.into_iter()
 			.map(|e| crate::process::encoder_wire_id(e).to_string())
 			.collect();
-		// Families served by the GStreamer backend (e.g. Rockchip MPP encode on RK3588,
-		// where ffmpeg has no rkmpp encoders) count as available too.
+		// The families a stream really starts with: GStreamer's (e.g. Rockchip MPP on RK3588,
+		// where ffmpeg has no rkmpp encoders) and the NVENC SDK.
 		#[cfg(target_os = "linux")]
-		for (enc, _codecs) in crate::process::validated_gst_encoders() {
+		for (enc, _codecs) in crate::host::linux_encoders(crate::process::validated_gst_encoders()) {
 			let id = enc.wire_id().to_string();
 			if !ids.contains(&id) {
 				ids.push(id);
@@ -141,14 +142,17 @@ pub(crate) async fn available_encoders(app: AppHandle) -> Vec<String> {
 #[tauri::command]
 pub(crate) async fn list_audio_sources(app: AppHandle) -> Vec<String> {
 	let _ = &app;
-	// Device enumeration shells out (ffmpeg `-list_devices` / `pactl`) and can take a
-	// second or more, so run it off the async runtime to avoid blocking a tokio worker.
+	// Device enumeration (WASAPI / ffmpeg `-list_devices` / `pactl`) can take a second or
+	// more, so run it off the async runtime to avoid blocking a tokio worker.
 	#[cfg(windows)]
-	let ffmpeg = ffmpeg_bin(&app);
+	let ffmpeg = crate::process::ffmpeg_available(&app).then(|| ffmpeg_bin(&app));
 	tokio::task::spawn_blocking(move || {
+		// Only the ffmpeg dshow capture records a named device (the native capture is the system
+		// mix), so the list is its DirectShow names — and empty without an ffmpeg CLI: a device
+		// offered there would stream the system mix instead (`start_audio_and_mute`).
 		#[cfg(windows)]
 		{
-			audio_sources_dshow(&ffmpeg)
+			ffmpeg.map(|f| audio_sources_dshow(&f)).unwrap_or_default()
 		}
 		#[cfg(target_os = "linux")]
 		{
@@ -163,7 +167,7 @@ pub(crate) async fn list_audio_sources(app: AppHandle) -> Vec<String> {
 	.unwrap_or_default()
 }
 
-/// Windows: enumerate DirectShow audio capture devices via the bundled ffmpeg.
+/// Windows: enumerate DirectShow audio capture devices via an installed ffmpeg.
 /// `ffmpeg -list_devices true -f dshow -i dummy` prints the devices to STDERR; the
 /// audio devices follow a `DirectShow audio devices` header, each on its own line as
 /// a quoted name. We collect those quoted names.

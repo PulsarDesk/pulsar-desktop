@@ -10,7 +10,7 @@
 //! - **Privacy.** [`system`] never reads names of displays, windows, networks or devices, nor
 //!   serial numbers, and [`HwReport::render`] sends every value through [`scrub::Scrubber`]
 //!   (user, host, paths, addresses, IDs). The user sees the text before sharing it.
-//! - **One data structure.** [`HwReport`] knows nothing about ffmpeg, GStreamer or the native
+//! - **One data structure.** [`HwReport`] knows nothing about GStreamer, an installed ffmpeg or the native
 //!   encoders: a probe is a family, the backend that ran it, a codec and an [`Outcome`]. A
 //!   change of the probes only has to keep calling [`journal::note`].
 
@@ -43,7 +43,8 @@ pub(crate) enum Outcome {
 pub(crate) struct EncoderProbe {
 	/// Wire id of the encoder family (`nvenc`, `vaapi`, …).
 	pub(crate) family: String,
-	/// What ran the probe (`ffmpeg`, `NVENC SDK`, `GStreamer bundled`, …), with the GPU node if any.
+	/// What ran the probe (`NVENC SDK`, `native, AMD GPU`, `GStreamer bundled`, `installed ffmpeg`, …),
+	/// with the GPU node if any.
 	pub(crate) backend: String,
 	/// `h264` / `h265` / `av1`.
 	pub(crate) codec: String,
@@ -282,15 +283,19 @@ fn decoder_line(d: &DecoderProbe, s: &scrub::Scrubber) -> String {
 /// (software encoding today), read from the caps so this stays true when the probes change.
 fn encoder_probes(journaled: Vec<EncoderProbe>, caps: Option<&crate::caps::LocalCaps>) -> Vec<EncoderProbe> {
 	let mut out = journaled;
-	let probed: Vec<String> = out.iter().map(|p| p.family.clone()).collect();
+	let probed: Vec<(String, String)> = out.iter().map(|p| (p.family.clone(), p.codec.clone())).collect();
 	for e in caps.map(|c| c.encoders.as_slice()).unwrap_or_default() {
 		// A journaled family may carry more detail after its id ("vaapi, va plugin").
-		if probed.iter().any(|f| f.split(',').next() == Some(e.id.as_str())) {
-			continue;
-		}
-		out.extend(e.codecs.iter().map(|c| EncoderProbe {
+		let known = |c: &str| probed.iter().any(|(f, codec)| f.split(',').next() == Some(e.id.as_str()) && codec == c);
+		let backend = match e.backend.as_str() {
+			// Pulsar brings none: it is the user's own.
+			"ffmpeg" => "installed ffmpeg",
+			"gst" => "GStreamer",
+			b => b,
+		};
+		out.extend(e.codecs.iter().filter(|c| !known(c)).map(|c| EncoderProbe {
 			family: e.id.clone(),
-			backend: e.backend.clone(),
+			backend: backend.into(),
 			codec: c.clone(),
 			outcome: Outcome::Assumed,
 		}));
@@ -313,6 +318,10 @@ fn decoder_probes(caps: Option<&crate::caps::LocalCaps>, error: bool) -> Vec<Dec
 			outcome: match (d.ok, error) {
 				(true, false) => Outcome::Ok,
 				(true, true) => Outcome::Assumed,
+				// Windows: a GPU here has it (`DecoderCap::name`).
+				(false, _) if d.name == "store-extension-missing" => {
+					Outcome::Failed("the Microsoft Store video extension is not installed".into())
+				}
 				(false, _) => Outcome::Failed("no working decoder found".into()),
 			},
 		})

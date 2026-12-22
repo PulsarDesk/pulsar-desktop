@@ -37,7 +37,8 @@ vi.mock('#lib/api.js', async () => {
 			setPaneCount: _vi.fn().mockResolvedValue(undefined),
 			setPlayResolution: _vi.fn().mockResolvedValue(undefined),
 			setActiveSession: _vi.fn().mockResolvedValue(undefined),
-			pipOpen: _vi.fn().mockResolvedValue('pip-1')
+			pipOpen: _vi.fn().mockResolvedValue('pip-1'),
+			renderToast: _vi.fn().mockResolvedValue(undefined)
 		},
 		onPlayReady: _vi.fn(),
 		onPlayOptimizing: _vi.fn(),
@@ -62,8 +63,8 @@ vi.mock('#lib/couchStore.svelte.js', () => ({ recordGamePlay: vi.fn(), addPlayTi
 // Stub i18n (t) to avoid loading JSON files in Node
 vi.mock('#lib/i18n.svelte.js', () => ({ t: (k: string) => k }));
 
-import { api } from '#lib/api.js';
-import { SessionManager, RESUME_DELAYS_MS } from './sessions.svelte';
+import { api, onPlayReady, onPlayStats } from '#lib/api.js';
+import { SessionManager, RESUME_DELAYS_MS, HOST_RETRY_GRACE_MS, nextStoreHint, storeQuestion } from './sessions.svelte';
 import { ui } from '#lib/settings.svelte.js';
 import { PORTAL_PICK } from '#lib/api.types.js';
 import { recordGamePlay } from '#lib/couchStore.svelte.js';
@@ -634,5 +635,100 @@ describe('entering split uses the open tabs', () => {
 		mgr.activeTab = a;
 		mgr.enterSplit('grid4', 'remote');
 		expect(mgr.panes).toEqual([a, c, b, null]);
+	});
+});
+
+describe('SessionManager — stream errors while connecting', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		vi.useFakeTimers();
+	});
+	afterEach(() => vi.useRealTimers());
+
+	/** A manager with one native session still connecting, and the two events that matter. */
+	async function connecting(patch: Record<string, unknown> = {}) {
+		const sm = makeManager();
+		await sm.startConnect(target);
+		sm.sessions = sm.sessions.map((s) => ({ ...s, phase: 'connecting' as const, native: true, ...patch }));
+		const id = sm.sessions[0].playId;
+		const stats = vi.mocked(onPlayStats).mock.calls.at(-1)![0];
+		const ready = vi.mocked(onPlayReady).mock.calls.at(-1)![0];
+		return { sm, id, stats: (label: string) => stats({ id, label }), ready: () => ready(id) };
+	}
+
+	it('survives a failed start that the host retries', async () => {
+		const { sm, stats, ready } = await connecting();
+		stats('!encoder failed');
+		await vi.advanceTimersByTimeAsync(16_000);
+		expect(sm.sessions[0].phase).toBe('connecting');
+		expect(sm.sessions[0].hostRetrying).toBe(true);
+		ready();
+		await vi.advanceTimersByTimeAsync(HOST_RETRY_GRACE_MS);
+		expect(sm.sessions[0].phase).toBe('active');
+		expect(sm.sessions[0].hostRetrying).toBe(false);
+		expect(sm.connectErr).toBe('');
+	});
+
+	it('ends with the host error when no picture comes', async () => {
+		const { sm, stats } = await connecting();
+		stats('!encoder failed');
+		stats('1920x1080 60 fps');
+		await vi.advanceTimersByTimeAsync(HOST_RETRY_GRACE_MS + 1);
+		expect(sm.sessions).toHaveLength(0);
+		expect(sm.connectErr).toBe('encoder failed');
+	});
+
+	it('a repeated host error does not extend the wait', async () => {
+		const { sm, stats } = await connecting();
+		stats('!encoder failed');
+		await vi.advanceTimersByTimeAsync(HOST_RETRY_GRACE_MS - 1000);
+		stats('!no picture');
+		await vi.advanceTimersByTimeAsync(1001);
+		expect(sm.sessions).toHaveLength(0);
+	});
+
+	it('ends at once, translated, on an error of this app', async () => {
+		const { sm, stats } = await connecting();
+		stats('!@session.noDecoderAv1');
+		expect(sm.sessions).toHaveLength(0);
+		expect(sm.connectErr).toBe('session.noDecoderAv1');
+	});
+
+	it('takes stats as the recovery where no renderer reports a picture', async () => {
+		const { sm, stats } = await connecting({ native: false, embedded: false });
+		stats('!encoder failed');
+		stats('1920x1080 60 fps');
+		expect(sm.sessions[0].phase).toBe('active');
+	});
+
+	it('a codec fallback is shown and leaves the codec choice', async () => {
+		const { sm, id } = await connecting({ hostCodecs: ['h264', 'h265'] });
+		sm.codecFallback({ id, from: 'h265', to: 'h264' });
+		expect(sm.sessions[0].hostCodecs).toEqual(['h264']);
+		expect(api.renderToast).toHaveBeenCalledWith(id, 'session.codecFallback');
+		sm.codecFallback({ id: id + 99, from: 'h264', to: 'h265' });
+		expect(api.renderToast).toHaveBeenCalledTimes(1);
+	});
+
+	it('says when it was the host that could not encode the codec', async () => {
+		const { sm, id } = await connecting({ hostCodecs: ['h264', 'av1'] });
+		sm.codecFallback({ id, from: 'av1', to: 'h264', host: true });
+		expect(sm.sessions[0].hostCodecs).toEqual(['h264']);
+		expect(api.renderToast).toHaveBeenCalledWith(id, 'session.codecFallbackHost');
+	});
+});
+
+describe('Store extension hint', () => {
+	it('offers each codec once', () => {
+		const kept = new Map<string, string>();
+		const store = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v) };
+		expect(nextStoreHint(['av1', 'h265'], store)).toBe('av1');
+		expect(nextStoreHint(['av1', 'h265'], store)).toBe('h265');
+		expect(nextStoreHint(['av1', 'h265'], store)).toBeNull();
+	});
+
+	it('mentions the fee only for HEVC', () => {
+		expect(storeQuestion('h265').text).toBe('store.codecTextPaid');
+		expect(storeQuestion('av1').text).toBe('store.codecText');
 	});
 });

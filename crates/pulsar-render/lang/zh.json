@@ -37,6 +37,7 @@
 	"muted": "已静音",
 	"switching": "正在切换屏幕…",
 	"stalled": "串流已停止，主机可能已停止共享屏幕。",
+	"nodecoder": "此电脑没有可用的 {codec} 解码器，无法显示画面。请安装 GStreamer 编解码插件（bad 和 libav）后重新连接，或选择其他编码格式。",
 	"recovering": "正在恢复连接…",
 	"monitor.title": "显示器",
 	"monitor.primary": "主屏幕",

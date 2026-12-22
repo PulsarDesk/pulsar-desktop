@@ -58,7 +58,7 @@ impl At {
 
 /// The error `--mock-fail` / `--mock-at=failed` shows.
 pub const ERROR: &str =
-	r"(mock) could not write C:\Users\user\AppData\Local\Programs\Pulsar\resources\ffmpeg.exe: Access is denied. (os error 5)";
+	r"(mock) could not write C:\Users\user\AppData\Local\Programs\Pulsar\resources\pulsar-render.exe: Access is denied. (os error 5)";
 
 /// The fake WebView2 download: a couple of seconds, then success (or `--mock-wv2-fail`).
 pub fn install_webview2(m: Mock) -> Result<(), String> {
@@ -74,8 +74,7 @@ pub fn install_webview2(m: Mock) -> Result<(), String> {
 const ENTRIES: &[&str] = &[
 	"pulsar.exe",
 	"pulsar-render.exe",
-	"resources/ffmpeg.exe",
-	"resources/ffplay.exe",
+	"resources/pulsar-update.exe",
 	"resources/icons/icon.ico",
 	"resources/interception/install-interception.exe",
 	"resources/interception/x64/interception.dll",

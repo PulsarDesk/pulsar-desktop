@@ -32,6 +32,17 @@ pub enum Codec {
 	Av1,
 }
 
+impl Codec {
+	/// The id in the lines to the app (`vidsink-nodec`, `vidsink-decsw`).
+	pub fn id(self) -> &'static str {
+		match self {
+			Codec::H264 => "h264",
+			Codec::H265 => "h265",
+			Codec::Av1 => "av1",
+		}
+	}
+}
+
 /// One complete access unit ready for the decoder: an **Annex-B** elementary-stream chunk
 /// (H.264/HEVC NALs with `00 00 00 01` start codes) or the raw **OBU stream** (AV1), the
 /// presentation timestamp in 90 kHz RTP ticks, and whether it begins an IDR/keyframe.

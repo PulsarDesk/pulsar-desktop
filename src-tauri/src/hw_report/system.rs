@@ -420,9 +420,9 @@ fn on_wayland() -> bool {
 fn capture_line(os: &str, wayland: bool, setting: &str) -> String {
 	let path = match os {
 		"windows" => "DXGI Desktop Duplication or Windows Graphics Capture",
-		"macos" => "ScreenCaptureKit (AVFoundation before macOS 12.3)",
+		"macos" => "ScreenCaptureKit (AVFoundation with an installed ffmpeg otherwise)",
 		_ if wayland => "desktop portal, PipeWire",
-		_ => "X11 (x11grab, ximagesrc or KMS)",
+		_ => "X11 (ximagesrc or KMS, x11grab with an installed ffmpeg)",
 	};
 	// Only our own setting values.
 	let known = ["x11grab", "kmsgrab", "gdigrab", "ddagrab", "avfoundation"];

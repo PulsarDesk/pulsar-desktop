@@ -17,6 +17,10 @@ mod hdr_ref;
 // otherwise) and the YCbCr → RGB constants every backend uses. Pure Rust, tested everywhere.
 #[allow(dead_code)] // each backend uses its own part
 mod colour;
+// When a decoder that shows nothing is replaced, and by what (Windows, macOS). Pure.
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod health;
 
 /// Select the native overlay language from the app's `--lang tr|en|zh` argument.
 fn apply_lang() {
@@ -58,8 +62,18 @@ fn boost_process() -> (pulsar_prio::Session, pulsar_prio::ThreadBoost) {
 	(session, main)
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+// Decoder selection + `--probe`: libavcodec's tiered walk (`libav` feature, the Rockchip
+// builds) or the GStreamer one (default) — same JSON, same functions for main() below.
+#[cfg(all(unix, not(target_os = "macos"), feature = "libav"))]
 mod decode;
+#[cfg(all(unix, not(target_os = "macos"), not(feature = "libav")))]
+#[path = "gst_probe.rs"]
+mod decode;
+// The libav frame shapes the presenter reads, filled by the GStreamer decoder.
+#[cfg(all(unix, not(target_os = "macos"), not(feature = "libav")))]
+mod avshim;
+#[cfg(all(unix, not(target_os = "macos"), not(feature = "libav"), not(feature = "gst")))]
+compile_error!("pulsar-render on Linux needs a decode backend: feature `gst` (default) or `libav`");
 #[cfg(all(unix, not(target_os = "macos")))]
 mod gpu;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -72,7 +86,7 @@ mod video;
 mod gl_fsr;
 
 // Shared streaming types + RTP depacketizer for the native-decode backends (Win MF, mac VT,
-// Linux libavcodec — the Linux renderer feeds the decoder from it unless
+// Linux libavcodec / GStreamer — the Linux renderer feeds the decoder from it unless
 // `PULSAR_LINUX_DEMUX=ffmpeg` brings back libavformat's RTP demux). Pure Rust, unit-tested
 // on every host.
 #[cfg(any(target_os = "windows", unix, test))]

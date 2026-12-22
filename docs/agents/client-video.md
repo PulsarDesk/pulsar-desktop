@@ -6,10 +6,99 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
 The old in-webview WebCodecs video path (`h264.ts`) was **removed — too slow**.
 Video renders **natively on every platform** via the separate `pulsar-render`
-process: Linux rkmpp/EGL zero-copy, Windows MF+D3D11 zero-copy (DXVA), macOS
+process: Linux GStreamer (VA-API and V4L2 dmabuf → EGL, NVDEC → CUDA-GL interop, else a system-memory upload; rkmpp
+through libavcodec on Rockchip builds), Windows MF+D3D11 zero-copy (DXVA), macOS
 VideoToolbox+Metal zero-copy (mpv only as a fallback — see "macOS renderer" below). The egui overlay draws on the video natively. Audio is native
 too (`src-tauri/src/native_audio.rs`, libopus + SDL3; see audio.md), so no media
 reaches the webview. Don't resurrect a webview video path.
+
+## Decoder order, and when a codec does not work (2026-12-22, not run on hardware)
+
+| Client | Order for one codec |
+| --- | --- |
+| Windows | Media Foundation (DXVA) on the default GPU; if it has no profile for the codec, the whole renderer runs on the GPU that has one (`win/adapter.rs`, `PULSAR_DECODE_OTHER_GPU=0` = off); a fresh synchronous GPU decoder; the same MFT on the CPU |
+| Linux, desktop on NVIDIA | `nv*dec`, `va*dec`, `vaapi*dec`, V4L2, software |
+| Linux, else | `va*dec` on the display GPU, `vaapi*dec`, `nv*dec`, VA on another GPU and V4L2, software |
+| Linux, RK3588 vendor kernel (libav build) | `rkmpp`, other hardware, software |
+| macOS | VideoToolbox (it picks hardware or software itself), one fresh session |
+
+The automatic codec pick is AV1, HEVC, H.264 among the codecs decoded in hardware, then among the
+others. A codec only a second GPU decodes counts only when the first decodes none in hardware.
+
+**The renderer replaces a decoder by itself, the app replaces the codec** (`src-tauri/src/play/decoder.rs`):
+
+- `vidsink-nodec <codec>` (all three renderers) = nothing here decodes the stream. The app restarts
+  it in another negotiated codec: hardware first, then H.264, HEVC, AV1. With none left the session
+  gets `!@session.noDecoder…`. The codec stays out of new sessions for 10 minutes, unless it is the
+  only one.
+- `vidsink-decsw <codec>` (all three) = it decodes on the CPU. The app moves on only when the probe
+  had promised hardware for it and another codec has hardware. Not printed with `PULSAR_YUV444`:
+  4:4:4 may be on the CPU on purpose.
+- The host's error names another codec (`host_gave_up`) = its encoder is gone. The app takes
+  H.264, or after a failed AV1 start the automatic pick among the rest. Once per codec and session;
+  other hosts are still asked for that codec. pulsar-mobile and pulsar-ps5 do not do this yet.
+- "Dead" on Windows and macOS (`health.rs`): 45 access units and 1 s from a keyframe on without a
+  picture. Linux has its own walk (below).
+- A connecting session survives a host error for 25 s (`HOST_RETRY_GRACE_MS`), because the host
+  tries again after 5 and 15 s; the connecting screen says so. The app's own `!@…` errors end it at
+  once.
+- **Store extension:** when a GPU decodes AV1 or HEVC and only the Microsoft Store extension is
+  missing, the probe says `store-extension-missing` and the app asks once per codec whether to open
+  the Store page.
+
+**Linux decode backends** (`crates/pulsar-render/Cargo.toml` features):
+
+- `gst` (default; every release bundle): GStreamer. `gst_probe.rs` picks a decoder per codec by
+  really decoding a canned keyframe (order: `nv*dec` when the display GPU is NVIDIA → `va*dec` on
+  the display GPU → `vaapi*dec` → `nv*dec` → VA on another GPU / every V4L2 decoder → software `avdec_*`, `openh264dec`, `libde265dec`,
+  `dav1ddec`, `av1dec`), `video_gst.rs` runs it. It links no FFmpeg, so one build runs on every distro (issue #24), but
+  the decoder PLUGINS must be installed or bundled.
+- `libav` (`--no-default-features --features libav`): libavcodec linked directly (`decode.rs` +
+  the libav half of `video.rs`). Only the Rockchip renderers use it: `pulsar-render-rkmpp`
+  (`scripts/rkmpp/`) and the opi5 `.deb` (`scripts/opi5-image/`). A plain
+  `cargo build -p pulsar-render` there has no rkmpp decoder.
+
+`pulsar --selftest` FAILS when H.264 has no working decoder (every OS); the platform smoke and
+the AppImage smoke test stop the release on it. The AppImage smoke test wants H.265 and AV1 too.
+
+- `PULSAR_HW_DECODE=0`: software decoders only; the GPU is not probed.
+- A decoder that fails in a session is replaced in the same decode pass, never by a new session
+  (`video_gst.rs` `Decoder`): bus error → 3 restarts → next candidate; hang (input not taken for
+  2 s, or a stop that does not return) → next; pictures that cannot be shown → same decoder with
+  system-memory output → next; no picture for 120 access units from a keyframe on → one restart →
+  next. A hardware candidate that hangs in the start-up check is given up after 10 s. Test:
+  `a_failing_hardware_decoder_falls_to_the_next` (fake decoders, `PULSAR_FALLBACK_TEST=1`, no GPU).
+- No decoder for the stream's codec: the video window names the codec (en, tr, zh) and the
+  renderer prints `vidsink-nodec <h264|h265|av1>`.
+- Software-decoded 10-bit pictures stay 10-bit up to the shader; HDR is tone-mapped (the window
+  surface is 8-bit SDR).
+
+### Software decoders in the Linux packages (2026-12-22, not yet built by CI)
+
+| Package | H.264 | HEVC | AV1 |
+| --- | --- | --- | --- |
+| AppImage (bundled, GStreamer 1.20) | ours, then openh264 | ours, then libde265 | libaom |
+| .deb (x64 and arm64) | gst-libav (recommended) or ours, then openh264 | gst-libav or ours, then libde265 | libaom (plugins-bad) |
+| .rpm (Fedora, openSUSE) | gst-libav where it has H.264, else ours | the same | libaom (plugins-bad) |
+| opi5 .deb | the PPA's libavcodec | same | same |
+
+- **Ours** = `libgstpulsarlibav.so` (about 2.4 MB arm64, 3.1 MB x64), built by
+  `scripts/gst/build-gst-libav.sh`: gst-libav 1.20 with only FFmpeg 6.1's H.264 and HEVC
+  decoders, linked statically. Same element names as gst-libav (`avdec_h264`, `avdec_h265`),
+  including 10-bit and 4:4:4; its output was byte-identical to Ubuntu's gst-libav on the test
+  streams. It loads into newer GStreamer versions (tried on 1.28).
+- **.deb / .rpm** carry the same file in `/usr/lib/Pulsar/resources/gst-plugins/`, a private folder
+  GStreamer does not search. The renderer loads it (`gst_probe.rs` `load_private_plugins`) when
+  the system has no `avdec_h264` or no `avdec_h265`. Screenshots run
+  `gst-launch-1.0` instead, which has to be given the file (`video_still/linux.rs`).
+- **libde265** decodes 8-bit 4:2:0 only and is too slow for 1080p60 on some machines, so the .deb
+  also recommends `gstreamer1.0-libav`.
+- **Frame threads hang** in gst-libav 1.20 + FFmpeg 6.1 (deadlock while draining, about one file
+  in ten under load). Our build defaults to slice threads; do not ask it for `thread-type=frame`.
+- **Dependencies:** `scripts/deb/runtime-dependencies.py` writes them for the .deb (dpkg-shlibdeps +
+  the plugin packages) and the .rpm (sonames + `gstreamer1(element-…)` names, which Fedora and
+  openSUSE share). Recommendations are in `tauri.linux.conf.json`.
+- **AppImage plugin list + third-party notices:** `scripts/gst/stage-appimage.sh`.
 
 ## 4:4:4 streams (2026-11-15, LOCAL, not tested in a real session)
 
@@ -29,13 +118,13 @@ chroma"). Per renderer:
   `444f`/`444v` (Metal samples the full-size CbCr plane like NV12's), else falls back to the
   4:2:0 formats; the probe decodes the fixture first. Untested on a Mac.
 - **Linux** (`video.rs`): a keyframe whose SPS (`stream::chroma`) says 4:4:4 → the decoder
-  switches to libavcodec in software (`decode::yuv444_decoder`: validated once per process —
+  switches to a software decoder (`decode::yuv444_decoder`: validated once per process —
   warmed before the first keyframe when `PULSAR_YUV444` is set — so the switch only opens it)
   and its yuv444p goes through the planar GL upload. A later keyframe that says 4:2:0 (the
   host's encoder rebuilt without 4:4:4) switches back to the hardware decoder it replaced. The
   software decode is effectively single-threaded (slice threads; NVENC writes one slice), so
   the app asks for 4:4:4 only within the measured `max_px_s` of `--probe-444` (host-encode.md). VAAPI / CUDA stay out for 4:4:4: their packed
-  4:4:4 surfaces and the NV12 interop/readback have no presenter. With
+  4:4:4 surfaces and the NV12 interop/readback have no presenter. `libav` builds only: with
   `PULSAR_LINUX_DEMUX=ffmpeg` the SPS may sit in the SDP instead of in-band — then nothing
   switches, and a hardware decoder that accepts 4:4:4 hands out frames no presenter shows (one
   that refuses it falls back to software inside libavcodec). Not compiled on Windows: CI / the
@@ -101,11 +190,12 @@ constants (`yuv_consts`, shared with macOS) and the EGL / KMS hint values.
   yet built or booted; see the verify checklist in its README.
 - **Generic linux-arm64 release on Rockchip boards (`pulsar-render-rkmpp`, 2026-11-15, NOT yet
   built by CI nor run on a board):**
-  - The generic arm64 `pulsar-render` links Ubuntu 22.04's libavcodec58, which has no rkmpp,
-    so on an RK3588 it decodes in software.
+  - The generic arm64 `pulsar-render` decodes through GStreamer, which has no rkmpp decoder
+    here, so on an RK3588 it decodes in software.
   - So the release workflow's linux-arm64 job also runs `scripts/rkmpp/build-rkmpp-render.sh`.
     It builds Rockchip MPP, dav1d and a minimal ffmpeg-rockchip (nyanmisaka, FFmpeg 7.1,
-    threaded, pinned SHAs) into a private prefix and builds the SAME renderer source against it.
+    threaded, pinned SHAs) into a private prefix and builds the SAME renderer source against it
+    with the `libav` backend.
   - ffmpeg-rockchip 7.x declares the rkmpp decoders' DRM_PRIME output only in their hw configs
     (no `pix_fmts`), so tier 0 in `decode.rs` also accepts a hardware decoder whose hw config
     offers DRM_PRIME with internal setup. The build fails unless `pulsar-render-rkmpp
@@ -121,10 +211,10 @@ constants (`yuv_consts`, shared with macOS) and the EGL / KMS hint values.
     2. an MPP node exists (`/dev/mpp_service`, or `/dev/vpu_service` / `/dev/vpu-service` on
        old vendor kernels);
     3. `PULSAR_PREFER_SYSTEM_FFMPEG` is not `1`/`on`/`true` (that keeps `pulsar-render` on the
-       board's own ffmpeg, as before);
+       generic renderer);
     4. the GENERIC `pulsar-render --probe`, with its usual lib env, puts no codec on a
-       zero-copy `*_rkmpp` decoder. A board whose system libavcodec58 already has rkmpp keeps
-       the generic renderer;
+       zero-copy `*_rkmpp` decoder (the GStreamer renderer never does; a `libav` build on a
+       board whose system libavcodec has rkmpp would);
     5. the variant's own `--probe` puts at least one codec on a zero-copy `*_rkmpp` decoder.
     Otherwise `pulsar-render` runs as before: x64, other arm64 boards, mainline-kernel
     Rockchip boards, and boards without access to the MPP nodes. The probe that decided is kept
@@ -148,8 +238,8 @@ constants (`yuv_consts`, shared with macOS) and the EGL / KMS hint values.
   - To try it without a release: run the manual **Rockchip renderer check** workflow
     (`.github/workflows/rkmpp-check.yml`). It uploads the staged files; its header says how to
     probe them on a board.
-  - Still separate: the opi5 `.deb`/image (PPA ffmpeg, its own update channel) and the bundled
-    ffmpeg CLI (host capture/encode; on RK3588 the host encodes through gst `mpph26xenc`).
+  - Still separate: the opi5 `.deb`/image (PPA ffmpeg, its own update channel). On RK3588 the
+    host encodes through gst `mpph26xenc`.
 
 - **WebKitGTK can't hardware-decode** the stream. Video MUST be native:
   historically `mpv --wid=<XID>` with `--hwdec` → `h264_rkmpp`/`hevc_rkmpp`
@@ -168,14 +258,14 @@ constants (`yuv_consts`, shared with macOS) and the EGL / KMS hint values.
     packets skip the IP stack and netfilter.
   - `write_sdp` names that socket in the SDP as `a=x-pulsar-unix:`. The renderer binds it.
   - `video.rs` runs `stream::rtp` (the Windows reorder buffer and depacketizer) on that
-    socket. It feeds the access units straight into `avcodec_send_packet`, with no
-    libavformat.
+    socket. It feeds the access units straight into the decoder (`appsrc`, or
+    `avcodec_send_packet` in a `libav` build), with no libavformat.
   - The renderer prints `vidsink-needidr` and `vidsink-rfi` like on Windows, and takes
     `ir` and `rfi` on stdin.
   - If nobody has bound the socket (an mpv fallback consumer), the app falls back to UDP
     per packet.
-  - `PULSAR_LINUX_DEMUX=ffmpeg` (app env, inherited by the renderer) restores the old
-    path: loopback UDP and libavformat's SDP/RTP demux with its jitter buffer.
+  - `libav` builds only: `PULSAR_LINUX_DEMUX=ffmpeg` (app env, inherited by the renderer)
+    restores the old path: loopback UDP and libavformat's SDP/RTP demux with its jitter buffer.
 - **Control on Linux** = `kbdhook/linux.rs`: grabs local keyboard+mouse via
   **evdev (EVIOCGRAB)**, hotplug-aware. **Leave combo: Ctrl+Shift+Q**; fullscreen **Ctrl+Shift+F11**.
 - **Rendezvous gotcha:** a host serving LAN clients must register with its
@@ -205,16 +295,28 @@ experimental-features` shows that blur case, shows the one-time hint `hint.xwayl
 ## Linux desktop GPUs — zero-copy needs the decoder on the DISPLAY GPU
 
 `crates/pulsar-render/src/gpu.rs` asks EGL (`EGL_EXT_device_query`) which render node
-the renderer's GL runs on; `decode.rs` then ranks the hwaccels display-GPU-first:
-VAAPI on that node → CUDA → VAAPI on any other node → Vulkan → DRM (each still
-validated on the canned keyframe). How frames reach GL (`present path …` in the log):
+the renderer's GL runs on; `gst_probe.rs` ranks the decoders display-GPU-first (order above),
+`decode.rs` (libav build) VAAPI on that node → CUDA → VAAPI on any other node → Vulkan → DRM.
+Each is still validated on the canned keyframe. How frames reach GL (`present path …` in the log):
 
 | Decoder | Display GPU | Path |
 | --- | --- | --- |
 | VAAPI (Mesa AMD/Intel, nouveau, nvidia-vaapi-driver) | same GPU | `DmabufLayers` — two-layer R8+GR88 dmabuf, two TEXTURE_2D EGLImages |
-| CUDA | NVIDIA | `CudaInterop` — GPU-side copy into GL textures (libcuda dlopen'ed) |
+| NVDEC (`nv*dec`, libav CUDA) | NVIDIA | `CudaInterop` — GPU-side copy into GL textures (libcuda dlopen'ed), NV12 and P010 |
+| V4L2, linear NV12 / P010 (Raspberry Pi H.264, Snapdragon, Rockchip mainline) | the SoC's GPU | `DmabufLayers` |
+| V4L2, NV12 in 128-byte columns (`SAND128`, Raspberry Pi HEVC), NV15, planar 4:2:0 | the SoC's GPU | one whole-picture EGLImage, sampled as `samplerExternalOES` |
 | any | another GPU / unknown | `Nv12Upload` — readback (the old path) |
 
+- GStreamer NVDEC (`gst_cuda.rs`, 2026-12-22, **untested on hardware**): the caps offer
+  `memory:CUDAMemory`; the frame's device pointers come from a `GST_MAP_CUDA` map, the CUDA
+  context from `gst_cuda_context_get_handle` (GStreamer ≥ 1.22) or `cuPointerGetAttribute` (1.20,
+  the AppImage's version, whose `GstCudaMemory` keeps the plane layout in the struct).
+- V4L2 (2026-12-22, **untested on hardware**): `DMA_DRM` caps list only layouts with an import
+  path (`drm_layout`), so a decoder never picks a tiled one we cannot show. GStreamer older than
+  1.24 (stateless) / 1.26 (stateful) gives system-memory caps over exported dmabufs; those are
+  imported as linear. Raspberry Pi HEVC needs GStreamer ≥ 1.26 (`NV12:0x0700000000000004`), and
+  its 10-bit format (NC30) has no GStreamer name yet. Qualcomm's compressed formats have none
+  either, so Snapdragon decoders give linear pictures.
 - Hybrid laptops (iGPU + NVIDIA) decode on the iGPU now; under PRIME offload the GL is on
   NVIDIA and CUDA interop wins. A dmabuf can't cross GPUs (tiled layouts), and interop
   only exists inside an NVIDIA GL — so "use the stronger NVDEC" means a copy there.
@@ -282,9 +384,9 @@ no recovery tag there).
 
 - **Which clients** (`play.rs` `rfi_client`, 2026-11-15; Windows-only before): every desktop OS
   when the session's renderer is `pulsar-render` — Windows (Media Foundation), macOS
-  (VideoToolbox) and Linux (libavcodec / rkmpp) all run the same `stream/rtp.rs` reorder buffer
+  (VideoToolbox) and Linux (GStreamer / rkmpp) all run the same `stream/rtp.rs` reorder buffer
   + depacketizer (hole reports, release-at-tag, the reorder-aware report delay). Not on Linux's
-  `PULSAR_LINUX_DEMUX=ffmpeg` libavformat demux, and not with an mpv / ffplay fallback: neither
+  `PULSAR_LINUX_DEMUX=ffmpeg` libavformat demux, and not with the mpv fallback: it never
   reports a hole, and `hold.rs` skips the keyframe request on an unrepaired loss while RFI is on
   (`rfi_reach`). Untested in a real Linux / macOS session (unit tests + type checks only).
 - The report goes out from the renderer's RTP receive thread (`rtp::report_rfi`, the `pump`
@@ -498,8 +600,8 @@ side (stall vs congestion, mobile start, adaptive off): pulsar-core `docs/adapti
     skipped picture order count, a stand-in (the last picture's slices with the missing
     `slice_pic_order_cnt_lsb` patched in; `take_stand_ins`, `AccessUnit.conceal` = decode, never
     show). Windows only (`rtp::HEVC_CONCEAL`). Safety net: `recovery::DecodeStall` — 6 AUs over
-    250 ms without a picture → `vidsink-needidr` (re-asked ≤ 1/s); the 45-AU zero-output decoder
-    rebuild asks for an IDR too (it waited for one forever on an IR stream).
+    250 ms without a picture → `vidsink-needidr` (re-asked ≤ 1/s); a rebuilt decoder (`health.rs`)
+    asks for an IDR too (it waited for one forever on an IR stream).
   - *RFI on a reordering path*: a hole was reported after a fixed 3 ms, so every packet the
     tether delivered 5–60 ms late became an invalidation + recovery frame, and release-at-tag
     then skipped past packets still in flight (reordering turned into loss): 11–13 fps, 0.5–1 s
@@ -621,7 +723,7 @@ renderer really decodes AND presents that codec's 10-bit stream without making i
 | --- | --- | --- | --- |
 | Windows | MF picks P010 when the decoder lists it ahead of NV12; PQ from `MF_MT_TRANSFER_FUNCTION` (unset on 10-bit = PQ). Probe decodes `testdata/test-hdr10.*` on its own thread under a 4 s budget, after the MFT enumeration (a wedged driver only clears `ten_bit`, never the base caps). | P010 skips the VideoProcessor (its HDR colour-space support is optional per driver) → `win/hdr.rs` shader; a P010 picture the decoder does not flag PQ is drawn as BT.709 SDR (`ps_709`). Monitor in HDR mode (`IDXGIOutput6` colour space): checked at most every 500 ms with `MonitorFromWindow` + a cached factory's `IsCurrent()`, outputs re-walked only on a change; a swapchain that refuses HDR10 is latched SDR until the display setup changes (no ResizeBuffers retry hitch). HDR monitor: swapchain R10G10B10A2 + `RGB_FULL_G2084_NONE_P2020`, PQ passes through, egui re-encoded to PQ at 203 nits. SDR monitor: tone-mapped, then FSR / SGSR (the GPU's VSR is a VideoProcessor feature → FSR there; own failure flag, the overlay names the upscaler that really runs). | Real NVENC HDR10 stream decoded + tone-mapped on the Snapdragon laptop (ignored test `real_hdr10_stream_decodes_and_tone_maps`). HDR10 swapchain switch untested (no HDR monitor here; no windows opened). AV1 10-bit untested (no AV1 MFT on the test laptop). `PULSAR_HDR_OUT=0/1` forces SDR / HDR output, `PULSAR_DEC_10BIT=0` keeps NV12. |
 | macOS | VideoToolbox; a format description tagged PQ asks for x420 / xf20 first (8-bit first otherwise). PQ from `kCVImageBufferTransferFunctionKey`. Probe really decodes `testdata/test-hdr10.*`: `ten_bit` only for a 10-bit picture tagged PQ. | `video_fs` tone-maps every PQ-tagged frame (8 or 10 bit) to the 8-bit SDR layer. True HDR output (EDR: RGBA16Float `CAMetalLayer`, `wantsExtendedDynamicRangeContent`, PQ / extended-linear colour space) is not wired. | cargo check aarch64-apple-darwin only; MSL not compiled here. |
-| Linux | **`ten_bit` is reported false** (the client never asks for HDR): on every path but one the picture would be worse than the SDR stream with no HDR benefit (the output is 8-bit SDR anyway). Software decode and every hwaccel readback (NVDEC's CUDA interop is NV12-only) go through a single-threaded CPU 10 → 8-bit shift (`video.rs::ten_bit_to_8`; several ms per 1080p frame, and 8-bit PQ bands worse than 8-bit sRGB). rkmpp / v4l2m2m (Orange Pi, RK3588) hand 10-bit out as NV15 / AFBC dmabufs with no import path, and the kiosk's KMS plane has no PQ handling. Only VAAPI's two-layer R16 + GR1616 dmabuf keeps 10 bits to the tone-map; unverified on hardware → `PULSAR_LINUX_TEN_BIT=1` advertises HEVC / AV1 10-bit for that test. A stream that is HDR anyway (`PULSAR_HDR`, an old host) still shows right: readback copies the frame props (`av_frame_copy_props`, the PQ tag survives), PQ frames take tone-mapping twins of all four GL programs (`pq_fragment`, `hdr_ref` uniform), and the DRM-lease KMS plane declines PQ frames (`kms_lease::frame_ok`) so they take the GL path. The external-OES path only fixes the transfer (the driver's matrix converts YUV). X11 / EGL has no HDR output; Wayland colour management could take PQ — not wired. | Not compiled here (no Linux build on this machine), untested on hardware. |
+| Linux | **`ten_bit` is reported false** (the client never asks for HDR): on every path but one the picture would be worse than the SDR stream with no HDR benefit (the output is 8-bit SDR anyway). Software decode and every hwaccel readback of the libav build go through a single-threaded CPU 10 → 8-bit shift (`video.rs::ten_bit_to_8`; several ms per 1080p frame, and 8-bit PQ bands worse than 8-bit sRGB). rkmpp / v4l2m2m (Orange Pi, RK3588) hand 10-bit out as NV15 / AFBC dmabufs with no import path, and the kiosk's KMS plane has no PQ handling. VAAPI's two-layer R16 + GR1616 dmabuf and the CUDA interop (P010) keep 10 bits to the tone-map; unverified on hardware → `PULSAR_LINUX_TEN_BIT=1` advertises HEVC / AV1 10-bit for that test. A stream that is HDR anyway (`PULSAR_HDR`, an old host) still shows right: readback copies the frame props (`av_frame_copy_props`, the PQ tag survives), PQ frames take tone-mapping twins of all four GL programs (`pq_fragment`, `hdr_ref` uniform), and the DRM-lease KMS plane declines PQ frames (`kms_lease::frame_ok`) so they take the GL path. The external-OES path only fixes the transfer (the driver's matrix converts YUV). X11 / EGL has no HDR output; Wayland colour management could take PQ — not wired. | Not compiled here (no Linux build on this machine), untested on hardware. |
 
 ## macOS renderer (`crates/pulsar-render/src/mac/`, 2026-11-14, UNTESTED on Mac hardware)
 
@@ -637,6 +739,7 @@ pulsar-render`); never run on a Mac. The macOS analogue of `win/`:
 | `metalfx.rs` | MetalFX spatial scaler through `dlopen` + `msg_send!` (no link-time dependency) |
 | `view.rs` | pure: fit / stretch / original, rotation (quad UVs), upscale mode + `pick` (MetalFX / FSR / none), YUV constants (tests on every host) |
 | `window.rs` | the panel + `CVDisplayLink` refresh counter |
+| `../health.rs` | when a decoder without output is replaced or given up (shared with Windows) |
 | `ffi.rs` | hand-written CF / CM / CV / VT / CG-window-list bindings |
 
 - **Why a panel, not a child window:** macOS has no cross-process child windows (an `NSView`
@@ -653,8 +756,8 @@ pulsar-render`); never run on a Mac. The macOS analogue of `win/`:
   `render_parent`, read on the main thread), `viewrect` is in **points** (CSS px) on macOS
   (`io_cmds::native_view_rect`), tab tear-off sends `reparent 0x<windowNumber>`
   (`tabwin::move_video`), codec / monitor switches respawn it (`respawn_render_for_codec`), and
-  `caps.rs` takes the decoders from its `--probe`. mpv (then the bundled ffplay) only plays
-  when the renderer fails to start.
+  `caps.rs` takes the decoders from its `--probe`. A system-installed mpv only plays
+  when the renderer fails to start (nothing is bundled for that).
 - **Input:** the keyboard never leaves the app (the panel is never key). The panel ignores the
   mouse — clicks reach the app's session view, which already does click-to-control and the
   remote pointer on macOS — except while the overlay is open or the pointer is on the
@@ -678,7 +781,8 @@ pulsar-render`); never run on a Mac. The macOS analogue of `win/`:
   are never released — the drawable pool runs dry, `nextDrawable` blocks for its 1 s timeout
   and the video freezes, and memory grows every frame. Keep any new AppKit / Metal call inside
   the loop body (or its own pool).
-- **Errors to the user:** when pulsar-render, mpv and ffplay all fail, `play.rs` sends
+- **Errors to the user:** when pulsar-render and mpv both fail (Windows: when pulsar-render
+  fails — there is no fallback renderer), `play.rs` sends
   `!@session.rendererFailed` on `host-stats`; the UI maps `!@<key>` through i18n
   (`media.svelte.ts` `statsVideoError`) and shows it as the session's video error.
 - **Orphans:** no job object on macOS — the renderer exits when its parent process changes.

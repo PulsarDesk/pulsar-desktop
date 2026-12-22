@@ -22,19 +22,28 @@
 //!               sample → IMFDXGIBuffer::GetResource(ID3D11Texture2D) + GetSubresourceIndex
 //!                       → CopyResource the slice into a fresh single-slice NV12 texture
 //!                         (SHADER_RESOURCE|RENDER_TARGET) so the VideoProcessor can read it.
+//!
+//! CPU decoding (`on_cpu`): an MFT that is not D3D11-aware, or that refuses the manager or the
+//! types with it (MF_E_UNSUPPORTED_D3D_TYPE: no DXVA configuration for the codec), gets the
+//! manager cleared and the types negotiated again — the sequence of "Supporting Direct3D 11
+//! Video Decoding in Media Foundation", Fallback to Software Decoding. Its pictures come in
+//! system memory, usually in samples the CLIENT has to allocate (`own_samples`), and are
+//! uploaded into the same single-slice textures.
 
 #![allow(dead_code)]
 
+use super::adapter;
+use crate::health::Path;
 use crate::stream::{AccessUnit, Codec};
 use std::sync::Once;
 use windows::core::{Interface, Result, GUID};
 use windows::Win32::Graphics::Direct3D11::{
 	ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-	D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-	D3D11_USAGE_DEFAULT,
+	D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
+	D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-	DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+	DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Media::MediaFoundation::{
 	IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample, IMFTransform,
@@ -46,7 +55,9 @@ use windows::Win32::Media::MediaFoundation::{
 	MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
 	MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
 	MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-	MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+	MFT_REGISTER_TYPE_INFO, MF_E_INVALIDMEDIATYPE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+	MF_E_TRANSFORM_STREAM_CHANGE,
+	MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_MT_DEFAULT_STRIDE,
 	MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
 	MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
@@ -73,8 +84,13 @@ pub struct Decoder {
 	device: ID3D11Device,
 	context: ID3D11DeviceContext,
 	// Keep the device manager alive for the lifetime of the decoder (the MFT holds it weakly
-	// via the ULONG_PTR we passed in SET_D3D_MANAGER).
-	_manager: IMFDXGIDeviceManager,
+	// via the ULONG_PTR we passed in SET_D3D_MANAGER). `None` = decoding on the CPU.
+	manager: Option<IMFDXGIDeviceManager>,
+	/// The MFT does not allocate its output samples (the usual case on the CPU): the buffer size
+	/// ours need.
+	own_samples: Option<u32>,
+	/// Size and row pitch of a picture in system memory (the output type's; see `upload`).
+	surface: Surface,
 	subtype: GUID,
 	/// The picture's VISIBLE size (the stream's display aperture: 1920×1080 of a 1920×1088
 	/// surface — decoders pad to the macroblock grid). `None` until the MFT reports it.
@@ -99,21 +115,9 @@ pub struct Decoder {
 unsafe impl Send for Decoder {}
 
 impl Decoder {
-	pub fn new(device: &ID3D11Device, codec: Codec, w: u32, h: u32, fps: u32) -> Result<Self> {
-		Self::new_ex(device, codec, w, h, fps, true)
-	}
-
-	/// Like `new`, but `allow_async: false` refuses the async-HW-MFT last resort: an async
-	/// MFT driven synchronously accepts input forever and never emits a frame, so the
-	/// zero-output watchdog rebuilds the decoder through here to force a sync (inbox) MFT.
-	pub fn new_ex(
-		device: &ID3D11Device,
-		codec: Codec,
-		w: u32,
-		h: u32,
-		fps: u32,
-		allow_async: bool,
-	) -> Result<Self> {
+	/// Open a decoder on `path` (see `health::Path`). The GPU paths fall back to the CPU by
+	/// themselves when the MFT cannot use this device (`on_cpu` tells).
+	pub fn open(device: &ID3D11Device, codec: Codec, w: u32, h: u32, fps: u32, path: Path) -> Result<Self> {
 		unsafe {
 			// 1. Init Media Foundation (idempotent; guarded so multiple decoders are fine).
 			MF_INIT.call_once(|| {
@@ -127,8 +131,10 @@ impl Decoder {
 			};
 
 			// 2. Find the decoder MFT for this input subtype. Prefer a hardware DXVA MFT (sync
-			//    or async); fall back to a software MFT so the path works on any GPU.
-			let transform = create_decoder_mft(subtype, allow_async)?;
+			//    or async); fall back to a software MFT so the path works on any GPU. An async
+			//    MFT driven synchronously accepts input forever and never emits a frame, so only
+			//    the first try takes one.
+			let transform = create_decoder_mft(subtype, path == Path::Gpu)?;
 			// Low-latency decoding: without MF_LOW_LATENCY the Microsoft decoders hold frames
 			// back (a DPB/reorder output delay of one to several frames) before emitting them —
 			// pure added glass-to-glass latency for a bframes=0 live stream. Best effort: a
@@ -144,38 +150,37 @@ impl Decoder {
 				let _ = mt.SetMultithreadProtected(true);
 			}
 
-			let mut reset_token: u32 = 0;
-			let mut manager: Option<IMFDXGIDeviceManager> = None;
-			MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)?;
-			let manager = manager.unwrap();
-			manager.ResetDevice(device, reset_token)?;
-
-			// ProcessMessage takes the manager as a ULONG_PTR (usize). The MFT AddRefs it, so we
-			// keep our own reference in `_manager` to balance lifetimes.
-			transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
-
-			// 4a. Input type: major=Video, subtype=codec, frame size/rate, progressive.
-			let input = MFCreateMediaType()?;
-			input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-			input.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-			input.SetUINT64(&MF_MT_FRAME_SIZE, pack_2x32(w, h))?;
-			input.SetUINT64(&MF_MT_FRAME_RATE, pack_2x32(fps.max(1), 1))?;
-			input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-			transform.SetInputType(0, &input, 0)?;
-
-			// 4b. Output type: walk the available output types and pick NV12 (P010 for a
-			//     10-bit stream — re-decided on the stream change once the SPS is known).
-			let out_format = set_output(&transform)?;
+			// 4. Types: with the manager first, without it when the MFT refuses.
+			let mut opened = None;
+			// Only a D3D11-aware MFT may get the message (MF_SA_D3D11_AWARE); the async ones are
+			// hardware MFTs and always got it.
+			if path != Path::Cpu && (is_d3d11_aware(&transform) || is_async_mft(&transform)) {
+				match bind_gpu(&transform, device).and_then(|m| Ok((negotiate(&transform, &subtype, w, h, fps)?, m))) {
+					Ok((f, m)) => opened = Some((f, Some(m))),
+					// An async MFT does not run on the CPU: the caller goes on to a synchronous one.
+					Err(e) if is_async_mft(&transform) => return Err(e),
+					Err(e) => {
+						eprintln!("pulsar-render(win): the {codec:?} decoder refused the graphics card ({e}) — decoding on the CPU");
+						let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+					}
+				}
+			}
+			let (out_format, manager) = match opened {
+				Some(o) => o,
+				None => (negotiate(&transform, &subtype, w, h, fps)?, None),
+			};
 
 			// 5. Begin streaming.
 			transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
 			transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
 
-			Ok(Self {
+			let mut d = Self {
 				transform,
 				device: device.clone(),
 				context,
-				_manager: manager,
+				manager,
+				own_samples: None,
+				surface: Surface::default(),
 				subtype,
 				visible: None,
 				out_format,
@@ -184,7 +189,30 @@ impl Decoder {
 				width: w,
 				height: h,
 				fps,
-			})
+			};
+			d.read_output();
+			Ok(d)
+		}
+	}
+
+	/// This decoder has no D3D manager: it runs on the CPU.
+	pub fn on_cpu(&self) -> bool {
+		self.manager.is_none()
+	}
+
+	/// What the current output type means for `drain`: who allocates the samples, and how a
+	/// picture lies in system memory.
+	unsafe fn read_output(&mut self) {
+		self.own_samples = self.transform.GetOutputStreamInfo(0).ok().and_then(|i| {
+			let theirs = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+			(i.dwFlags & theirs == 0).then_some(i.cbSize)
+		});
+		self.surface = Surface::default();
+		if let Ok(t) = self.transform.GetOutputCurrentType(0) {
+			let size = t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+			// Stored as a UINT32 holding a signed stride.
+			let stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(0, |v| v as i32);
+			self.surface = Surface { w: (size >> 32) as u32, h: size as u32, stride };
 		}
 	}
 
@@ -221,18 +249,32 @@ impl Decoder {
 	/// Pull every ready output sample, converting each to a fresh single-slice NV12 texture.
 	unsafe fn drain(&mut self) -> Result<Vec<ID3D11Texture2D>> {
 		let mut out = Vec::new();
+		let mut changes = 0;
 		loop {
 			let mut data = [MFT_OUTPUT_DATA_BUFFER::default(); 1];
 			// For a DXGI/D3D11 MFT, the transform allocates the output samples itself
-			// (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES), so we leave pSample = null.
+			// (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES), so we leave pSample = null. On the CPU it
+			// usually does not, and a call without one fails.
+			if let Some(size) = self.own_samples {
+				let sample = MFCreateSample()?;
+				sample.AddBuffer(&MFCreateMemoryBuffer(size.max(1))?)?;
+				data[0].pSample = std::mem::ManuallyDrop::new(Some(sample));
+			}
 			let mut status: u32 = 0;
 			let hr = self.transform.ProcessOutput(0, &mut data, &mut status);
+			// Both are ours to release, whatever the call returned.
+			let sample = data[0].pSample.take();
+			drop(data[0].pEvents.take());
 
 			match hr {
 				Ok(()) => {
-					if let Some(sample) = data[0].pSample.take() {
-						if let Ok(tex) = self.sample_to_texture(&sample) {
-							out.push(tex);
+					if let Some(sample) = sample {
+						match self.sample_to_texture(&sample) {
+							Ok(tex) => out.push(tex),
+							Err(e) => {
+								static SAID: Once = Once::new();
+								SAID.call_once(|| eprintln!("pulsar-render(win): a decoded picture could not be used: {e}"));
+							}
 						}
 					}
 				}
@@ -240,13 +282,15 @@ impl Decoder {
 					// No more output for now; hand back what we decoded.
 					break;
 				}
-				Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+				Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && changes < 8 => {
+					changes += 1;
 					// The decoder discovered the real stream geometry (and bit depth);
 					// renegotiate NV12 / P010 and retry.
 					self.out_format = set_output(&self.transform)?;
 					self.pq = output_is_pq(&self.transform, self.out_format);
 					self.visible = visible_size(&self.transform);
 					self.colour = output_colour(&self.transform);
+					self.read_output();
 					continue;
 				}
 				Err(e) => return Err(e),
@@ -260,7 +304,9 @@ impl Decoder {
 	/// of the same format the downstream VideoProcessor can bind as a shader/render resource.
 	unsafe fn sample_to_texture(&self, sample: &IMFSample) -> Result<ID3D11Texture2D> {
 		let buffer = sample.GetBufferByIndex(0)?;
-		let dxgi: IMFDXGIBuffer = buffer.cast()?;
+		let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() else {
+			return self.upload(sample);
+		};
 
 		// The MFT-owned texture is often a texture-array; GetSubresourceIndex tells us our slice.
 		let mut src: Option<ID3D11Texture2D> = None;
@@ -273,21 +319,11 @@ impl Decoder {
 		// format this path always used).
 		let mut desc = D3D11_TEXTURE2D_DESC::default();
 		src.GetDesc(&mut desc);
-		desc.ArraySize = 1;
-		desc.MipLevels = 1;
-		// NV12 / AYUV (4:4:4) for the VideoProcessor present; P010 is read by the HDR shader
-		// (hdr.rs) through two plane views, so it needs SHADER_RESOURCE only.
-		if desc.Format != DXGI_FORMAT_P010 && desc.Format != DXGI_FORMAT_AYUV {
-			desc.Format = DXGI_FORMAT_NV12;
-		}
-		desc.Usage = D3D11_USAGE_DEFAULT;
-		desc.BindFlags = if desc.Format == DXGI_FORMAT_P010 {
-			D3D11_BIND_SHADER_RESOURCE.0 as u32
-		} else {
-			(D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32
+		let format = match desc.Format {
+			f @ (DXGI_FORMAT_P010 | DXGI_FORMAT_AYUV) => f,
+			_ => DXGI_FORMAT_NV12,
 		};
-		desc.CPUAccessFlags = 0;
-		desc.MiscFlags = 0;
+		let desc = picture_desc(format, desc.Width, desc.Height);
 
 		let mut dst: Option<ID3D11Texture2D> = None;
 		self.device.CreateTexture2D(&desc, None, Some(&mut dst))?;
@@ -299,6 +335,105 @@ impl Decoder {
 
 		Ok(dst)
 	}
+
+	/// A picture in system memory (CPU decoding) → the same kind of texture.
+	unsafe fn upload(&self, sample: &IMFSample) -> Result<ID3D11Texture2D> {
+		let unusable = || windows::core::Error::from(MF_E_INVALIDMEDIATYPE);
+		// One buffer comes back as it is; `Lock` presents a 2D one as contiguous rows.
+		let buffer = sample.ConvertToContiguousBuffer()?;
+		let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+		buffer.Lock(&mut ptr, None, Some(&mut len))?;
+		let made = match self.surface.pitch(self.out_format, len as usize) {
+			Some(pitch) if !ptr.is_null() => {
+				let desc = picture_desc(self.out_format, self.surface.w, self.surface.h);
+				// NV12 / P010 initial data: the Y rows, then the UV rows, one pitch (DXGI_FORMAT docs).
+				let init = D3D11_SUBRESOURCE_DATA { pSysMem: ptr as *const _, SysMemPitch: pitch, SysMemSlicePitch: 0 };
+				let mut tex = None;
+				self.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)).and_then(|()| tex.ok_or_else(unusable))
+			}
+			_ => Err(unusable()),
+		};
+		let _ = buffer.Unlock();
+		made
+	}
+}
+
+/// The texture a decoded picture is handed on in: one slice, readable by the present path.
+fn picture_desc(format: DXGI_FORMAT, w: u32, h: u32) -> D3D11_TEXTURE2D_DESC {
+	D3D11_TEXTURE2D_DESC {
+		Width: w,
+		Height: h,
+		MipLevels: 1,
+		ArraySize: 1,
+		Format: format,
+		SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+		Usage: D3D11_USAGE_DEFAULT,
+		// NV12 / AYUV (4:4:4) for the VideoProcessor present; P010 is read by the HDR shader
+		// (hdr.rs) through two plane views, so it needs SHADER_RESOURCE only.
+		BindFlags: if format == DXGI_FORMAT_P010 {
+			D3D11_BIND_SHADER_RESOURCE.0 as u32
+		} else {
+			(D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32
+		},
+		CPUAccessFlags: 0,
+		MiscFlags: 0,
+	}
+}
+
+/// A decoded picture in system memory: its padded size and the output type's default stride
+/// (0 = not stated).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Surface {
+	w: u32,
+	h: u32,
+	stride: i32,
+}
+
+impl Surface {
+	/// The row pitch of a `len`-byte picture in `format`, or `None` when the bytes cannot hold
+	/// one (never read past the buffer).
+	fn pitch(&self, format: DXGI_FORMAT, len: usize) -> Option<u32> {
+		let (bytes, planar) = match format {
+			DXGI_FORMAT_NV12 => (1, true),
+			DXGI_FORMAT_P010 => (2, true),
+			DXGI_FORMAT_AYUV => (4, false),
+			_ => return None,
+		};
+		if self.w == 0 || self.h == 0 || (planar && (self.w % 2 != 0 || self.h % 2 != 0)) {
+			return None;
+		}
+		let row = self.w.checked_mul(bytes)?;
+		let rows = if planar { self.h as usize / 2 * 3 } else { self.h as usize };
+		let pitch = u32::try_from(self.stride).ok().filter(|&s| s >= row).unwrap_or(row);
+		(len >= (pitch as usize).checked_mul(rows)?).then_some(pitch)
+	}
+}
+
+/// Hand the MFT our device (zero-copy output). The caller keeps the manager alive.
+unsafe fn bind_gpu(transform: &IMFTransform, device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
+	let mut reset_token: u32 = 0;
+	let mut manager: Option<IMFDXGIDeviceManager> = None;
+	MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)?;
+	let manager = manager.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+	manager.ResetDevice(device, reset_token)?;
+	// ProcessMessage takes the manager as a ULONG_PTR (usize).
+	transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+	Ok(manager)
+}
+
+/// Set the input type, then the output type (`set_output`).
+unsafe fn negotiate(transform: &IMFTransform, subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<DXGI_FORMAT> {
+	// Input type: major=Video, subtype=codec, frame size/rate, progressive.
+	let input = MFCreateMediaType()?;
+	input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+	input.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+	input.SetUINT64(&MF_MT_FRAME_SIZE, pack_2x32(w, h))?;
+	input.SetUINT64(&MF_MT_FRAME_RATE, pack_2x32(fps.max(1), 1))?;
+	input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+	transform.SetInputType(0, &input, 0)?;
+	// Output type: walk the available output types and pick NV12 (P010 for a 10-bit stream —
+	// re-decided on the stream change once the SPS is known).
+	set_output(transform)
 }
 
 impl Decoder {
@@ -486,8 +621,8 @@ pub fn probe_json() -> String {
 	});
 	let deadline = std::time::Instant::now() + TEN_BIT_PROBE_BUDGET;
 	// 3. The real hw / sw tier per codec: a D3D11-aware MFT and a DXVA profile on the GPU
-	// (bounded query on its own thread, see `dxva_nv12_profiles_bounded`).
-	let dxva = dxva_nv12_profiles_bounded(DXVA_QUERY_TIMEOUT);
+	// (bounded query on its own thread, see `gpu_profiles_bounded`).
+	let gpus = gpu_profiles_bounded(DXVA_QUERY_TIMEOUT);
 	let mut ten = [false; 3];
 	let mut answered = 0;
 	while let Ok((i, ok)) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
@@ -499,29 +634,54 @@ pub fn probe_json() -> String {
 		DXVA_QUERY_ABANDONED.store(true, std::sync::atomic::Ordering::SeqCst);
 	}
 	let mut entries = Vec::new();
-	for (i, (name, subtype, ..)) in codecs.iter().enumerate() {
-		let ok = mfts[i].is_ok();
-		let hw = match &mfts[i] {
-			Ok(t) => unsafe { is_d3d11_aware(t) && gpu_decodes(*subtype, &dxva) },
-			Err(_) => false,
-		};
-		entries.push(probe_entry(name, ok, hw, ten[i]));
+	for (i, (name, _, codec, _)) in codecs.iter().enumerate() {
+		let mft = mfts[i].as_ref().ok().map(|t| unsafe { is_d3d11_aware(t) });
+		entries.push(probe_entry(name, *codec, mft, gpus.decodes(*codec), ten[i]));
 	}
 	format!("[{}]", entries.join(","))
 }
 
-/// One probe JSON entry (same keys as the Linux / macOS probes).
-/// `ten_bit`: the 10-bit HDR10 decode check passed (never without `ok`).
-fn probe_entry(codec: &str, ok: bool, hw: bool, ten_bit: bool) -> String {
+/// Which GPU decodes a codec.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gpu {
+	/// The default one (what the renderer opens).
+	Default,
+	/// Only another one of this PC (`adapter::device_for` moves the renderer there).
+	Other,
+	None,
+}
+
+/// One probe JSON entry (same keys as the Linux / macOS probes). `mft`: a decoder this renderer
+/// can drive exists, and whether it is D3D11-aware. `ten_bit`: the 10-bit HDR10 decode check
+/// passed (never without `ok`).
+///
+/// `tier` is `hwaccel-other-gpu` when only a second GPU decodes the codec: the app then takes it
+/// for a codec picked by name and leaves it out of the automatic pick. `decoder` is
+/// `store-extension-missing` when a GPU decodes the codec and only the Microsoft Store extension
+/// that drives it is absent (HEVC, AV1; H.264 is part of Windows): the app offers the Store page.
+fn probe_entry(name: &str, codec: Codec, mft: Option<bool>, gpu: Gpu, ten_bit: bool) -> String {
+	let ok = mft.is_some();
+	let hw = mft == Some(true) && gpu != Gpu::None;
+	let tier = match gpu {
+		Gpu::Other if hw => "hwaccel-other-gpu",
+		_ if hw => "hwaccel",
+		_ => "software",
+	};
+	let decoder = if !ok && gpu != Gpu::None && codec != Codec::H264 {
+		"store-extension-missing"
+	} else {
+		"mediafoundation"
+	};
 	format!(
 		concat!(
-			"{{\"codec\":\"{}\",\"ok\":{},\"decoder\":\"mediafoundation\",",
+			"{{\"codec\":\"{}\",\"ok\":{},\"decoder\":\"{}\",",
 			"\"hw\":{},\"tier\":\"{}\",\"incompatible_with\":[],\"ten_bit\":{}}}"
 		),
-		codec,
+		name,
 		ok,
-		hw && ok,
-		if hw && ok { "hwaccel" } else { "software" },
+		decoder,
+		hw,
+		tier,
 		ten_bit && ok
 	)
 }
@@ -530,27 +690,71 @@ fn probe_entry(codec: &str, ok: bool, hw: bool, ten_bit: bool) -> String {
 /// none (`hw:false`).
 const DXVA_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
 
-/// `dxva_nv12_profiles` on a worker thread, bounded by `timeout`. The query is informational
-/// (it only sets `hw`/`tier`); `ok` comes from the MFT enumeration alone. `D3D11CreateDevice`
-/// can block for good on a GPU whose driver is wedged by another process (seen on NVIDIA:
-/// every device creation blocks while one hung encoder holds the driver). Without the bound
-/// the whole `--probe` would hang until caps.rs kills it after 15 s and falls back to H.264
-/// only, so one informational flag would cost HEVC/AV1 and a 15 s delay. On a timeout the
-/// worker is left behind (the process exits right after printing) and the list is empty.
-fn dxva_nv12_profiles_bounded(timeout: std::time::Duration) -> Vec<GUID> {
-	let (tx, rx) = std::sync::mpsc::channel();
-	let spawned = std::thread::Builder::new()
-		.name("dxva-probe".into())
-		.spawn(move || {
-			let _ = tx.send(unsafe { dxva_nv12_profiles() });
-		});
-	if spawned.is_err() {
-		return Vec::new();
+/// The NV12 decoder profiles of the default GPU and of the PC's other ones together.
+#[derive(Default)]
+struct GpuProfiles {
+	default: Vec<GUID>,
+	others: Vec<GUID>,
+}
+
+impl GpuProfiles {
+	fn decodes(&self, codec: Codec) -> Gpu {
+		let p = adapter::profile_of(codec);
+		if self.default.contains(&p) {
+			Gpu::Default
+		} else if self.others.contains(&p) {
+			Gpu::Other
+		} else {
+			Gpu::None
+		}
 	}
-	rx.recv_timeout(timeout).unwrap_or_else(|_| {
-		DXVA_QUERY_ABANDONED.store(true, std::sync::atomic::Ordering::SeqCst);
-		Vec::new()
-	})
+}
+
+/// The GPUs' decoder profiles, read on a worker thread bounded by `timeout`. The query is
+/// informational (it only sets `hw`/`tier`); `ok` comes from the MFT enumeration alone.
+/// `D3D11CreateDevice` can block for good on a GPU whose driver is wedged by another process
+/// (seen on NVIDIA: every device creation blocks while one hung encoder holds the driver).
+/// Without the bound the whole `--probe` would hang until caps.rs kills it after 15 s and falls
+/// back to H.264 only, so one informational flag would cost HEVC/AV1 and a 15 s delay. On a
+/// timeout the worker is left behind (the process exits right after printing). The other GPUs
+/// are asked only when the default one lacks a codec, and their timeout keeps its answer.
+fn gpu_profiles_bounded(timeout: std::time::Duration) -> GpuProfiles {
+	let (tx, rx) = std::sync::mpsc::channel();
+	let spawned = std::thread::Builder::new().name("dxva-probe".into()).spawn(move || {
+		let Ok((device, _)) = adapter::create_device(None) else {
+			let _ = tx.send(Vec::new());
+			return;
+		};
+		let default = adapter::nv12_profiles(&device);
+		let _ = tx.send(default.clone());
+		let all = [Codec::H264, Codec::H265, Codec::Av1];
+		if all.iter().any(|c| !default.contains(&adapter::profile_of(*c))) {
+			if let Some(list) = adapter::others(&device, timeout) {
+				let _ = tx.send(list.into_iter().flat_map(|(_, p)| p).collect());
+				return;
+			}
+			// Still inside a driver: the channel closes after this, which ends the wait below.
+			DXVA_QUERY_ABANDONED.store(true, std::sync::atomic::Ordering::SeqCst);
+		}
+	});
+	if spawned.is_err() {
+		return GpuProfiles::default();
+	}
+	use std::sync::mpsc::RecvTimeoutError::Timeout;
+	let mut got = GpuProfiles::default();
+	match rx.recv_timeout(timeout) {
+		Ok(p) => got.default = p,
+		Err(_) => {
+			DXVA_QUERY_ABANDONED.store(true, std::sync::atomic::Ordering::SeqCst);
+			return got;
+		}
+	}
+	match rx.recv_timeout(timeout + std::time::Duration::from_millis(500)) {
+		Ok(p) => got.others = p,
+		Err(Timeout) => DXVA_QUERY_ABANDONED.store(true, std::sync::atomic::Ordering::SeqCst),
+		Err(_) => {}
+	}
+	got
 }
 
 static DXVA_QUERY_ABANDONED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -563,73 +767,8 @@ pub fn probe_abandoned_worker() -> bool {
 	DXVA_QUERY_ABANDONED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// The DXVA (D3D11 video) decoder profiles of one codec subtype, 8-bit 4:2:0 — what the
-/// stream is unless HDR is on (HEVC Main10 is not needed for the SDR stream).
-fn dxva_profiles_for(subtype: GUID) -> &'static [GUID] {
-	use windows::Win32::Graphics::Direct3D11::{
-		D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
-		D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
-	};
-	const H264: [GUID; 1] = [D3D11_DECODER_PROFILE_H264_VLD_NOFGT];
-	const HEVC: [GUID; 1] = [D3D11_DECODER_PROFILE_HEVC_VLD_MAIN];
-	const AV1: [GUID; 1] = [D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0];
-	if subtype == MFVideoFormat_H264 {
-		&H264
-	} else if subtype == MFVideoFormat_HEVC {
-		&HEVC
-	} else if subtype == MFVideoFormat_AV1 {
-		&AV1
-	} else {
-		&[]
-	}
-}
-
-/// Does the GPU (its NV12-output DXVA profiles in `dxva`) decode this codec subtype?
-fn gpu_decodes(subtype: GUID, dxva: &[GUID]) -> bool {
-	dxva_profiles_for(subtype).iter().any(|p| dxva.contains(p))
-}
-
-/// The DXVA decoder profiles of the default hardware adapter (the one the renderer's
-/// `D3D11CreateDevice(None, HARDWARE, …, VIDEO_SUPPORT)` opens) that can output NV12.
-/// Empty when there is no D3D11 video device (WARP / basic display driver / no GPU).
-unsafe fn dxva_nv12_profiles() -> Vec<GUID> {
-	use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
-	use windows::Win32::Graphics::Direct3D11::{
-		D3D11CreateDevice, ID3D11VideoDevice, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-	};
-	let mut device: Option<ID3D11Device> = None;
-	if D3D11CreateDevice(
-		None,
-		D3D_DRIVER_TYPE_HARDWARE,
-		Default::default(),
-		D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-		Some(&[D3D_FEATURE_LEVEL_11_0]),
-		D3D11_SDK_VERSION,
-		Some(&mut device),
-		None,
-		None,
-	)
-	.is_err()
-	{
-		return Vec::new();
-	}
-	let Some(video) = device.and_then(|d| d.cast::<ID3D11VideoDevice>().ok()) else {
-		return Vec::new();
-	};
-	let mut out = Vec::new();
-	for i in 0..video.GetVideoDecoderProfileCount() {
-		let Ok(p) = video.GetVideoDecoderProfile(i) else {
-			continue;
-		};
-		if video.CheckVideoDecoderFormat(&p, DXGI_FORMAT_NV12).is_ok_and(|b| b.as_bool()) {
-			out.push(p);
-		}
-	}
-	out
-}
-
 /// Is this MFT D3D11-aware (`MF_SA_D3D11_AWARE`)? Only such an MFT decodes through DXVA on
-/// the device manager `Decoder::new_ex` hands it; any other decodes on the CPU.
+/// the device manager `Decoder::open` hands it; any other decodes on the CPU.
 unsafe fn is_d3d11_aware(t: &IMFTransform) -> bool {
 	t.GetAttributes()
 		.and_then(|a| a.GetUINT32(&windows::Win32::Media::MediaFoundation::MF_SA_D3D11_AWARE))
@@ -643,29 +782,59 @@ mod probe_tests {
 
 	#[test]
 	fn entry_reports_the_real_tier() {
-		let hw = probe_entry("h264", true, true, false);
+		let hw = probe_entry("h264", Codec::H264, Some(true), Gpu::Default, false);
 		assert!(hw.contains("\"hw\":true") && hw.contains("\"tier\":\"hwaccel\""), "{hw}");
-		let sw = probe_entry("h265", true, false, true);
+		let sw = probe_entry("h265", Codec::H265, Some(true), Gpu::None, true);
 		assert!(sw.contains("\"hw\":false") && sw.contains("\"tier\":\"software\""), "{sw}");
+		// A decoder that cannot use Direct3D runs on the CPU whatever the GPU has.
+		let cpu = probe_entry("h265", Codec::H265, Some(false), Gpu::Default, false);
+		assert!(cpu.contains("\"hw\":false") && cpu.contains("\"tier\":\"software\""), "{cpu}");
+		let other = probe_entry("av1", Codec::Av1, Some(true), Gpu::Other, false);
+		assert!(other.contains("\"hw\":true") && other.contains("\"tier\":\"hwaccel-other-gpu\""), "{other}");
 		// No decoder at all is never "hardware".
-		let none = probe_entry("av1", false, true, true);
+		let none = probe_entry("av1", Codec::Av1, None, Gpu::Default, true);
 		assert!(none.contains("\"ok\":false") && none.contains("\"hw\":false"), "{none}");
 		// No decoder: no 10-bit either; a 10-bit pass is reported as such.
 		assert!(none.contains("\"ten_bit\":false") && sw.contains("\"ten_bit\":true"), "{none} {sw}");
-		for e in [hw, sw, none] {
+		for e in [hw, sw, cpu, other, none] {
 			let v: serde_json::Value = serde_json::from_str(&e).expect("valid JSON");
 			assert!(v["incompatible_with"].is_array());
 		}
 	}
 
 	#[test]
+	fn a_missing_store_extension_is_named_only_when_a_gpu_could_use_it() {
+		let missing = |codec, gpu| probe_entry("x", codec, None, gpu, false).contains("store-extension-missing");
+		assert!(missing(Codec::H265, Gpu::Default) && missing(Codec::Av1, Gpu::Other));
+		assert!(!missing(Codec::Av1, Gpu::None), "no GPU decodes it: the extension would only add CPU decoding");
+		assert!(!missing(Codec::H264, Gpu::Default), "H.264 is no Store extension");
+		assert!(!probe_entry("x", Codec::H265, Some(true), Gpu::Default, false).contains("store-extension-missing"));
+	}
+
+	#[test]
 	fn gpu_profile_match_is_per_codec() {
-		use windows::Win32::Graphics::Direct3D11::D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
-		let only_h264 = [D3D11_DECODER_PROFILE_H264_VLD_NOFGT];
-		assert!(gpu_decodes(MFVideoFormat_H264, &only_h264));
-		assert!(!gpu_decodes(MFVideoFormat_HEVC, &only_h264));
-		assert!(!gpu_decodes(MFVideoFormat_AV1, &only_h264));
-		assert!(!gpu_decodes(MFVideoFormat_H264, &[]));
+		let h264 = adapter::profile_of(Codec::H264);
+		let g = GpuProfiles { default: vec![h264], others: vec![h264, adapter::profile_of(Codec::Av1)] };
+		assert_eq!(g.decodes(Codec::H264), Gpu::Default);
+		assert_eq!(g.decodes(Codec::H265), Gpu::None);
+		assert_eq!(g.decodes(Codec::Av1), Gpu::Other);
+		assert_eq!(GpuProfiles::default().decodes(Codec::H264), Gpu::None);
+	}
+
+	#[test]
+	fn system_memory_pictures_are_read_within_their_buffer() {
+		let s = Surface { w: 1920, h: 1088, stride: 0 };
+		assert_eq!(s.pitch(DXGI_FORMAT_NV12, 1920 * 1088 * 3 / 2), Some(1920));
+		assert_eq!(s.pitch(DXGI_FORMAT_NV12, 1920 * 1088 * 3 / 2 - 1), None);
+		assert_eq!(s.pitch(DXGI_FORMAT_P010, 1920 * 1088 * 3), Some(3840));
+		assert_eq!(s.pitch(DXGI_FORMAT_AYUV, 1920 * 1088 * 4), Some(7680));
+		// The type's stride counts when it is wider than a row; a bogus one does not.
+		let wide = Surface { stride: 2048, ..s };
+		assert_eq!(wide.pitch(DXGI_FORMAT_NV12, 2048 * 1632), Some(2048));
+		assert_eq!(wide.pitch(DXGI_FORMAT_NV12, 1920 * 1632), None);
+		assert_eq!(Surface { stride: -1920, ..s }.pitch(DXGI_FORMAT_NV12, 1920 * 1632), Some(1920));
+		assert_eq!(Surface { w: 1919, ..s }.pitch(DXGI_FORMAT_NV12, usize::MAX), None);
+		assert_eq!(Surface::default().pitch(DXGI_FORMAT_NV12, 100), None);
 	}
 
 	/// The real probe on this machine: valid JSON, three codecs, `hw` only where `ok`.
@@ -677,7 +846,7 @@ mod probe_tests {
 		for e in arr {
 			if e["hw"].as_bool() == Some(true) {
 				assert_eq!(e["ok"].as_bool(), Some(true));
-				assert_eq!(e["tier"].as_str(), Some("hwaccel"));
+				assert!(e["tier"].as_str().is_some_and(|t| t.starts_with("hwaccel")));
 			}
 		}
 	}
@@ -740,9 +909,12 @@ unsafe fn probe_yuv444(codec: Codec) -> bool {
 		return false;
 	}
 	let Some(device) = device else { return false };
-	let Ok(mut dec) = Decoder::new_ex(&device, codec, 320, 180, 30, false) else {
+	let Ok(mut dec) = Decoder::open(&device, codec, 320, 180, 30, Path::GpuSync) else {
 		return false;
 	};
+	if dec.on_cpu() {
+		return false;
+	}
 	let au = AccessUnit { data: fixture.to_vec(), pts_90k: 0, key: true, conceal: false };
 	let mut frames = dec.decode(&au).unwrap_or_default();
 	if frames.is_empty() {
@@ -789,42 +961,25 @@ const TEN_BIT_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs
 const TEST_HDR10_H265: &[u8] = include_bytes!("../../testdata/test-hdr10.h265");
 const TEST_HDR10_AV1: &[u8] = include_bytes!("../../testdata/test-hdr10.av1.obu");
 
-/// A hardware D3D11 device with video support (what the renderer decodes on).
-fn probe_device() -> Option<ID3D11Device> {
-	use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
-	use windows::Win32::Graphics::Direct3D11::{
-		D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-		D3D11_SDK_VERSION,
-	};
-	let mut d = None;
-	unsafe {
-		D3D11CreateDevice(
-			None,
-			D3D_DRIVER_TYPE_HARDWARE,
-			Default::default(),
-			D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-			Some(&[D3D_FEATURE_LEVEL_11_0]),
-			D3D11_SDK_VERSION,
-			Some(&mut d),
-			None,
-			None,
-		)
-		.ok()?;
-	}
-	d
+/// The device the renderer decodes `codec` on.
+fn probe_device(codec: Codec) -> Option<ID3D11Device> {
+	adapter::device_for(codec).ok().map(|(d, ..)| d)
 }
 
 /// Decode one canned keyframe the way the renderer does; true when a picture comes out as
 /// P010 flagged PQ.
 fn decodes_to_p010(codec: Codec, sample: &[u8]) -> bool {
-	let Some(dev) = probe_device() else { return false };
+	let Some(dev) = probe_device(codec) else { return false };
 	decode_sample(&dev, codec, sample).is_some_and(|(fmt, pq)| fmt == DXGI_FORMAT_P010 && pq)
 }
 
 /// Feed `sample` as one access unit (then drain) and report the first picture's format.
 fn decode_sample(dev: &ID3D11Device, codec: Codec, sample: &[u8]) -> Option<(DXGI_FORMAT, bool)> {
 	use windows::Win32::Media::MediaFoundation::MFT_MESSAGE_COMMAND_DRAIN;
-	let mut d = Decoder::new_ex(dev, codec, 64, 64, 30, false).ok()?;
+	let mut d = Decoder::open(dev, codec, 64, 64, 30, Path::GpuSync).ok()?;
+	if d.on_cpu() {
+		return None; // HDR is asked for only where the GPU decodes it
+	}
 	let au = AccessUnit { data: sample.to_vec(), pts_90k: 0, key: true, conceal: false };
 	let mut out = d.decode(&au).ok()?;
 	if out.is_empty() {
@@ -892,8 +1047,8 @@ mod tests {
 				let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
 			});
 		}
-		let dev = probe_device().expect("device");
-		let mut d = Decoder::new_ex(&dev, Codec::H265, 1280, 720, 60, false).unwrap();
+		let dev = probe_device(Codec::H265).expect("device");
+		let mut d = Decoder::open(&dev, Codec::H265, 1280, 720, 60, Path::GpuSync).unwrap();
 		let mut pics = vec![];
 		for (n, au) in hevc_aus(&bs).into_iter().enumerate() {
 			let au = AccessUnit { data: au, pts_90k: n as u32 * 1500, key: n == 0, conceal: false };
@@ -920,7 +1075,7 @@ mod tests {
 				let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
 			});
 		}
-		let Some(dev) = probe_device() else {
+		let Some(dev) = probe_device(Codec::H265) else {
 			eprintln!("skip: no hardware D3D11 device");
 			return;
 		};

@@ -49,8 +49,10 @@ jobs:
             libudev-dev libasound2-dev libpulse-dev libdbus-1-dev libdrm-dev libgbm-dev \
             libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libwayland-dev libxkbcommon-dev \
             libx11-dev libxext-dev libxfixes-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev libxcursor-dev \
-            libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libmpv-dev ffmpeg xvfb
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev ffmpeg xvfb
+          # The GStreamer plugins the .deb requires, no more: the self-test below then shows
+          # whether that set really decodes H.264. (ffmpeg only makes the test streams.)
+          sudo apt-get install -y $(python3 scripts/deb/runtime-dependencies.py --print-gst)
 
       - name: Install macOS deps
         if: runner.os == 'macOS'
@@ -68,14 +70,6 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
-
-      # The app bundles ffmpeg (+ ffplay on macOS) and pulsar-render as resources; the build
-      # script refuses to run without them (same preparation as release.yml).
-      - name: Bundled ffmpeg / ffplay
-        shell: bash
-        run: |
-          bun scripts/fetch-ffmpeg.mjs
-          if [ "$RUNNER_OS" = "macOS" ]; then bun scripts/fetch-player.mjs; fi
 
       - name: Build renderer, then the app
         shell: bash
@@ -97,11 +91,10 @@ jobs:
             if cargo metadata --format-version 1 --no-deps | grep -q "\"name\":\"$c\""; then cargo test --locked -p "$c"; fi
           done
 
-      - name: Self-test (bundled media stack)
+      # Fails the job on any FAIL line, a missing H.264 decoder included.
+      - name: Self-test (media stack, H.264 decoder)
         shell: bash
-        run: |
-          set +e
-          ./target/debug/pulsar --selftest; echo "selftest exit $?"
+        run: ./target/debug/pulsar --selftest
 
       - name: App starts and stays up (30 s)
         shell: bash

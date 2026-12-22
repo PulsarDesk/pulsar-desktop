@@ -13,8 +13,8 @@ Hardware video decode on the RK3588 needs three board-specific pieces together:
 - The MPP/RGA userspace libraries.
 - An ffmpeg built with the `rkmpp` decoders.
 
-The generic `linux-arm64` release's main renderer links Ubuntu's own libavcodec, which has no
-rkmpp. Since 2026-11-15 those bundles also carry `pulsar-render-rkmpp` (a private
+The generic `linux-arm64` release's main renderer decodes through GStreamer, which has no rkmpp
+decoder here. Since 2026-11-15 those bundles also carry `pulsar-render-rkmpp` (a private
 ffmpeg-rockchip + MPP build, see `scripts/rkmpp/build-rkmpp-render.sh` and
 `docs/agents/client-video.md`), which the app picks on a board whose vendor kernel exposes the
 MPP device. That variant is not yet verified on a board. The image still matters: it brings the
@@ -30,7 +30,8 @@ vendor kernel, the GPU userspace and the device permissions as one consistent st
     still served.
   - The maintained successor is Armbian's `orangepi5b` with the `vendor` 6.1 kernel. There
     MPP, RGA, ffmpeg-rockchip and the GPU userspace would have to be built from source.
-- **Pulsar:** a `.deb` built against that PPA's libavcodec (`build-deb.sh`), so
+- **Pulsar:** a `.deb` built against that PPA's libavcodec (`build-deb.sh`; the renderer's
+  `libav` cargo feature), so
   `pulsar-render` gets `h264_rkmpp`/`hevc_rkmpp`.
 - **Kiosk:** the flow at boot is:
   1. tty1 autologin as `pulsar`.

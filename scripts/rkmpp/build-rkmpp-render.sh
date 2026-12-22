@@ -2,10 +2,10 @@
 # Build `pulsar-render-rkmpp`: the Rockchip variant of the Linux renderer for the GENERIC
 # linux-arm64 bundles (AppImage / .deb / .rpm), and stage it into src-tauri/resources/.
 #
-# Why: the generic arm64 build links Ubuntu 22.04's libavcodec58, which has no rkmpp decoders,
+# Why: the generic arm64 build decodes through the distro's GStreamer, which has no rkmpp decoders,
 # so on an RK3588 board (Orange Pi 5, Rock 5, …) the stream decoded in SOFTWARE unless the
 # board ran the separate opi5 .deb. This builds the SAME pulsar-render source a second time,
-# linked against a private, minimal ffmpeg-rockchip (h264/hevc/av1_rkmpp → DRM_PRIME, the
+# with its libavcodec backend (`--no-default-features --features libav`), linked against a private, minimal ffmpeg-rockchip (h264/hevc/av1_rkmpp → DRM_PRIME, the
 # zero-copy EGL path the opi5 build uses), Rockchip MPP and dav1d, and ships them NEXT TO the
 # normal renderer. Nothing changes for anyone else:
 #   - The app only runs the variant on a board with an MPP device node, when the normal
@@ -14,7 +14,7 @@
 #     (src-tauri/src/process.rs, `rkmpp_render_bin`). x64, non-Rockchip arm64 boards and
 #     mainline-kernel Rockchip boards keep `pulsar-render`.
 #   - Its libs live in their own dir (resources/pulsar-rkmpp/, sonames libavcodec.so.61 & co.,
-#     different from the bundle's .58) and only the variant's LD_LIBRARY_PATH names it.
+#     which nothing else in the bundle uses) and only the variant's LD_LIBRARY_PATH names it.
 #
 # Output (staged only when everything built and checked out):
 #   src-tauri/resources/pulsar-render-rkmpp
@@ -26,7 +26,7 @@
 #
 # Env: RKMPP_WORK=<dir> (sources + prefix, default target/rkmpp-build),
 #      CARGO_TARGET_DIR (default target/rkmpp-<pinned SHAs>: kept apart so the normal
-#      renderer's ffmpeg-sys build, against the system libav, is never mixed with this one, and
+#      renderer's build is never mixed with this one, and
 #      named after the pins because ffmpeg-sys-next's build script prints no rerun-if-changed:
 #      a reused target dir would keep bindings generated against the OLD ffmpeg headers after a
 #      pin bump. CI passes a fresh dir under $RUNNER_TEMP instead).
@@ -47,7 +47,7 @@ MPP_REF=848b885f95587994a53216e435f650041a894e31
 FFMPEG_REPO=https://github.com/nyanmisaka/ffmpeg-rockchip.git
 FFMPEG_REF=8b4385e985c0a50bf7d3f96cf3cb6d0b63c53e6c
 # dav1d 1.5.4: the variant's software AV1 decoder (libdav1d), the same floor the generic
-# renderer has through Ubuntu's libavcodec58 (FFmpeg's native av1 decoder is hwaccel-only).
+# renderer has through GStreamer's dav1ddec (FFmpeg's native av1 decoder is hwaccel-only).
 DAV1D_REPO=https://github.com/videolan/dav1d.git
 DAV1D_REF=54706fc6bc0cdecab7e9593974a4039cc038fca7
 pins="${MPP_REF:0:12}-${FFMPEG_REF:0:12}-${DAV1D_REF:0:12}"
@@ -152,7 +152,8 @@ grep -q '^#define HAVE_PTHREADS 1' "$work/ffmpeg/config.h" ||
 	export CARGO_TARGET_DIR="$target_dir"
 	export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 	export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath-link,$prefix/lib -C link-arg=-Wl,-rpath,\$ORIGIN/pulsar-rkmpp"
-	cargo build --release -p pulsar-render
+	# `libav`: the default renderer decodes through GStreamer and would link none of this.
+	cargo build --release -p pulsar-render --no-default-features --features libav
 )
 bin="$target_dir/release/pulsar-render"
 
@@ -212,5 +213,17 @@ rm -rf "$res/pulsar-rkmpp" "$res/pulsar-render-rkmpp"
 cp -r "$stage/pulsar-rkmpp" "$res/pulsar-rkmpp"
 cp "$stage/pulsar-render-rkmpp" "$res/pulsar-render-rkmpp"
 chmod 755 "$res/pulsar-render-rkmpp"
+# The licences travel with the libraries. (A plain text file: the bundlers' ELF walk skips it.)
+{
+	echo "This folder holds three third-party projects, built by scripts/rkmpp/build-rkmpp-render.sh"
+	echo "of https://github.com/PulsarDesk/pulsar-desktop from these sources:"
+	echo "  FFmpeg (ffmpeg-rockchip), GPL-3.0-or-later: $FFMPEG_REPO $FFMPEG_REF"
+	echo "  Rockchip MPP, Apache-2.0 and MIT:           $MPP_REPO $MPP_REF"
+	echo "  dav1d, BSD-2-Clause:                        $DAV1D_REPO $DAV1D_REF"
+	for l in ffmpeg/COPYING.GPLv3 mpp/LICENSES/Apache-2.0 mpp/LICENSES/MIT dav1d/COPYING; do
+		printf '\n======== %s ========\n\n' "$l"
+		cat "$work/$l"
+	done
+} >"$res/pulsar-rkmpp/LICENSES.txt"
 ls -l "$res/pulsar-render-rkmpp" "$res/pulsar-rkmpp"
 du -sh "$res/pulsar-rkmpp"
