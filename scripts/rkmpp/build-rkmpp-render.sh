@@ -213,5 +213,17 @@ rm -rf "$res/pulsar-rkmpp" "$res/pulsar-render-rkmpp"
 cp -r "$stage/pulsar-rkmpp" "$res/pulsar-rkmpp"
 cp "$stage/pulsar-render-rkmpp" "$res/pulsar-render-rkmpp"
 chmod 755 "$res/pulsar-render-rkmpp"
+# The licences travel with the libraries. (A plain text file: the bundlers' ELF walk skips it.)
+{
+	echo "This folder holds three third-party projects, built by scripts/rkmpp/build-rkmpp-render.sh"
+	echo "of https://github.com/PulsarDesk/pulsar-desktop from these sources:"
+	echo "  FFmpeg (ffmpeg-rockchip), GPL-3.0-or-later: $FFMPEG_REPO $FFMPEG_REF"
+	echo "  Rockchip MPP, Apache-2.0 and MIT:           $MPP_REPO $MPP_REF"
+	echo "  dav1d, BSD-2-Clause:                        $DAV1D_REPO $DAV1D_REF"
+	for l in ffmpeg/COPYING.GPLv3 mpp/LICENSES/Apache-2.0 mpp/LICENSES/MIT dav1d/COPYING; do
+		printf '\n======== %s ========\n\n' "$l"
+		cat "$work/$l"
+	done
+} >"$res/pulsar-rkmpp/LICENSES.txt"
 ls -l "$res/pulsar-render-rkmpp" "$res/pulsar-rkmpp"
 du -sh "$res/pulsar-rkmpp"

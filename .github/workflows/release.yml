@@ -256,61 +256,43 @@ jobs:
             console.log("endpoint ->", c.plugins.updater.endpoints[0]);
           '
 
+      # Software H.264 + HEVC decoding in one 2.5 MB file, libgstpulsarlibav.so, for every Linux
+      # bundle: FFmpeg's two decoders behind GStreamer's own plugin (the script says why).
+      - name: Build the small libav decoder plugin
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          INSTALL_DEPS=1 GST_LIBAV_WORK="$RUNNER_TEMP/gst-libav" \
+            bash scripts/gst/build-gst-libav.sh "$RUNNER_TEMP/libav"
+
       # AppImage: the binary links libgstreamer 1.20 (pulsar-core's in-process Wayland
       # capture and pulsar-render) and linuxdeploy bundles it, but NO plugins — and a distro's newer plugins
       # can't load into the old core, so on every non-Debian Wayland host the pipeline had
-      # no elements and the viewer stayed black. Bundle the plugins the pipelines use
-      # (pulsar-core pipeline/gst.rs) from this 22.04 runner and gst-launch/gst-inspect
-      # (process.rs probes the Wayland encoders with the same stack). pipewiresrc runs on
-      # the SYSTEM libpipewire (linuxdeploy's excludelist keeps it out; ABI-stable soname).
-      # linuxdeploy-plugin-gstreamer copies EVERY file of GSTREAMER_PLUGINS_DIR, hence the
-      # curated dir. nvcodec is optional (dlopens the NVIDIA driver; absent on some arches).
-      # vaapi (vaapih264enc, AMD/Intel) needs the HOST's libva — main.rs::appimage_host_libs.
+      # no elements and the viewer stayed black. scripts/gst/stage-appimage.sh picks the plugins
+      # the pipelines and the renderer use from this 22.04 runner, plus gst-launch/gst-inspect
+      # (process.rs probes the Wayland encoders with the same stack), libjack and the notices.
       - name: Stage GStreamer + libjack for the AppImage
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get install -y gstreamer1.0-tools gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
             gstreamer1.0-pipewire gstreamer1.0-vaapi
-          MA="$(uname -m)-linux-gnu"
-          SRC="/usr/lib/$MA/gstreamer-1.0"
-          DST="$RUNNER_TEMP/gst-plugins"
-          mkdir -p "$DST"
-          # ximagesrc + videoscale (+ videorate for PULSAR_DAMAGE=1): X11 hosts, which encode in
-          # GStreamer now that the app links no libav.
-          for p in coreelements videoconvert videoscale videorate videotestsrc ximagesrc pipewire \
-            x264 videoparsersbad rtp udp vaapi; do
-            cp "$SRC/libgst$p.so" "$DST/"
-          done
-          cp "$SRC/libgstnvcodec.so" "$DST/" || echo "no nvcodec plugin on $MA"
-          echo "GSTREAMER_PLUGINS_DIR=$DST" >> "$GITHUB_ENV"
-          # libjack is on linuxdeploy's excludelist, yet a bundled library that links it would
-          # keep the app from starting on a host without JACK (libavdevice / libmpv did, while
-          # the app linked them). Pulsar never talks to JACK, so ship it.
-          # (libva stays bundled; main.rs::appimage_host_libs swaps in the host's at start.)
-          JACK="$(readlink -f "/usr/lib/$MA/libjack.so.0")"
-          cat > "$RUNNER_TEMP/appimage.conf.json" <<EOF
-          {"bundle":{"linux":{"appimage":{"bundleMediaFramework":true,"files":{
-            "/usr/bin/gst-launch-1.0":"/usr/bin/gst-launch-1.0",
-            "/usr/bin/gst-inspect-1.0":"/usr/bin/gst-inspect-1.0",
-            "/usr/lib/libjack.so.0":"$JACK"
-          }}}}}
-          EOF
-          cat "$RUNNER_TEMP/appimage.conf.json"
+          bash scripts/gst/stage-appimage.sh "$RUNNER_TEMP/libav" "$RUNNER_TEMP/gst-plugins" \
+            "$RUNNER_TEMP/appimage.conf.json"
+          echo "GSTREAMER_PLUGINS_DIR=$RUNNER_TEMP/gst-plugins" >> "$GITHUB_ENV"
 
-      # Linux x64 DEB dependencies must match the ELF SONAMEs actually linked by
-      # this build (including the separate renderer). Generate them before Tauri
-      # bundles/signs the installers. Preserve the existing AppImage overlay and
-      # leave the ARM/Rockchip packaging path unchanged.
-      - name: Generate Linux x64 DEB runtime dependencies
-        if: matrix.name == 'linux-x64'
+      # .deb / .rpm dependencies must match the ELF SONAMEs actually linked by this build
+      # (including the separate renderer and the plugin above). Generate them before Tauri
+      # bundles/signs the installers, on top of the AppImage overlay. The Rockchip variant is
+      # left out: it brings its own libraries (resources/pulsar-rkmpp).
+      - name: Generate the .deb / .rpm runtime dependencies
+        if: startsWith(matrix.os, 'ubuntu')
         shell: bash
         run: |
-          sudo apt-get install -y dpkg-dev binutils
+          sudo apt-get install -y dpkg-dev binutils jq
           bun run tauri build --no-bundle
-          python3 scripts/deb/runtime-dependencies.py --output "$RUNNER_TEMP/deb-deps.json" \
-            target/release/pulsar src-tauri/resources/pulsar-render
-          jq -s '.[0] * .[1]' "$RUNNER_TEMP/appimage.conf.json" "$RUNNER_TEMP/deb-deps.json" > "$RUNNER_TEMP/linux-bundle.conf.json"
+          python3 scripts/deb/runtime-dependencies.py --output "$RUNNER_TEMP/deps.json" \
+            --libav "$RUNNER_TEMP/libav" target/release/pulsar src-tauri/resources/pulsar-render
+          jq -s '.[0] * .[1]' "$RUNNER_TEMP/appimage.conf.json" "$RUNNER_TEMP/deps.json" > "$RUNNER_TEMP/linux-bundle.conf.json"
           mv "$RUNNER_TEMP/linux-bundle.conf.json" "$RUNNER_TEMP/appimage.conf.json"
 
       # macOS host virtual gamepad (pulsar-core input/mac_hid.rs) needs the RESTRICTED
