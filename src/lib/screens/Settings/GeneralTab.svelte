@@ -9,6 +9,7 @@
 	import { sharedErrorKey, sharedNoAccessKey } from '#lib/sharedMode.js';
 	import { checkNow } from '#lib/updater.js';
 	import { SHORTCUT_KEYS, pushShortcuts } from '#lib/windowShortcuts.js';
+	import HardwareReport from './HardwareReport.svelte';
 	import pkg from '../../../../package.json';
 	import { couchStartSound } from '#lib/screens/Couch/feedback.js';
 
@@ -40,12 +41,17 @@
 	let {
 		config = $bindable(),
 		saveConfig,
-		setAvatar
+		setAvatar,
+		padNav = false
 	}: {
 		config: Config | null;
 		saveConfig: () => void;
 		setAvatar: (mode: string) => void;
+		/** Shown inside the gaming-mode shell: dialogs must work with a controller. */
+		padNav?: boolean;
 	} = $props();
+
+	let hwReport = $state(false);
 
 	// The shipped version comes from the Tauri shell (tauri.conf / Cargo.toml);
 	// the browser mock falls back to package.json's.
@@ -421,6 +427,13 @@
 	</div>
 	<button class="act" onclick={openLogs}>{t('settings.openLogs')}</button>
 </div>
+<div class="srow">
+	<div class="st"><b>{t('settings.hwReport')}</b><span>{t('settings.hwReportDesc')}</span></div>
+	<button class="act" onclick={() => (hwReport = true)}>{t('settings.hwReportCopy')}</button>
+</div>
+{#if hwReport}
+	<HardwareReport onClose={() => (hwReport = false)} {padNav} />
+{/if}
 <div class="srow">
 	<div class="st">
 		<b>{t('settings.version')}</b>

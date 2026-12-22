@@ -3067,14 +3067,16 @@ pub(super) fn make_on_stream(
 			} else {
 				format!("{}fps", fps)
 			};
-			let _ = stats_out.try_send(DataMsg::Stats(format!(
+			let wl_label = format!(
 				"{} · {} · — · {} · {} {}",
 				vcodec_label(gcodec),
 				genc.label(),
 				fps_part,
 				(bitrate as f32 / 1000.0).round() as u32,
 				crate::i18n::wire("stream.mbitTarget")
-			)));
+			);
+			crate::hw_report::journal::note_host_stream(&wl_label, "portal (PipeWire)");
+			let _ = stats_out.try_send(DataMsg::Stats(wl_label));
 			// Per-window capture (the client's "Pencere" pick, or the game this session
 			// launched): Wayland gives no program other programs' windows, so the portal
 			// dialog offers windows only and the person at the host picks one. Scaled into the
@@ -3259,6 +3261,7 @@ pub(super) fn make_on_stream(
 							}
 						}
 						if cap.is_raw_frames() {
+							crate::hw_report::journal::note_host_stream(&sdk_label, "portal (PipeWire)");
 							let _ = stats_task.try_send(DataMsg::Stats(sdk_label));
 						}
 						// Store under the slot lock ONLY while still current: a session
@@ -3954,6 +3957,7 @@ pub(super) fn make_on_stream(
 						// above), never to the ffmpeg CLI absorb, which would keep a dead pipeline.
 						last_ff_req = None;
 						tracing::info!(encoder = ?genc, codec = ?gcodec, started, in_process, "x11 gst encode spawned");
+						crate::hw_report::journal::note_host_stream(&base_label, if kms { "KMS" } else { "ximagesrc" });
 						let _ = stats_out.try_send(DataMsg::Stats(base_label));
 						let _ = stats_out.try_send(DataMsg::DisplayRotation(display_rotation(None)));
 						// No per-process audio loopback on the x11/gst (Linux) path (Windows-only).
@@ -4648,6 +4652,7 @@ pub(super) fn make_on_stream(
 					#[cfg(any(windows, target_os = "macos"))]
 					if let Some(cs) = cap_stats.as_ref().filter(|_| ticks % 60 == 4) {
 						let c = cs.snapshot();
+						crate::hw_report::journal::note_host_stream(&label_enc, c.source);
 						tracing::info!(
 							source = c.source,
 							tick_p50_ms = c.submit_p50_us as f32 / 1000.0,
@@ -4842,6 +4847,7 @@ pub(super) fn make_on_stream(
 					mbit_settle,
 					crate::i18n::wire("stream.mbitTarget")
 				);
+				crate::hw_report::journal::note_host_stream(&new_label, capture_report_name(cap));
 				*label_settle.lock().unwrap() = new_label.clone();
 				let _ = stats_settle.try_send(DataMsg::Stats(new_label));
 			};
@@ -4885,6 +4891,8 @@ pub(super) fn make_on_stream(
 			);
 			true
 		};
+		// The native path names its capture source once it runs (the reporter above).
+		crate::hw_report::journal::note_host_stream(&base_label, if native_started { "" } else { capture_report_name(capture) });
 		let _ = stats_out.try_send(DataMsg::Stats(base_label));
 		// Tell the client our display orientation so it can render the video upright even if
 		// this host's screen is rotated (e.g. a tent-mode laptop). The NATIVE capture path
@@ -4970,6 +4978,17 @@ pub(super) fn make_on_stream(
 					+ if started { "" } else { crate::i18n::wire("host.ffmpegFailed") },
 			},
 		);
+	}
+}
+
+/// The capture method as the hardware report names it.
+fn capture_report_name(c: CaptureMethod) -> &'static str {
+	match c {
+		CaptureMethod::Ddagrab => "ddagrab (ffmpeg)",
+		CaptureMethod::Gdigrab => "gdigrab (ffmpeg)",
+		CaptureMethod::AvFoundation => "avfoundation (ffmpeg)",
+		CaptureMethod::Kmsgrab => "kmsgrab (ffmpeg)",
+		CaptureMethod::X11grab => "x11grab (ffmpeg)",
 	}
 }
 

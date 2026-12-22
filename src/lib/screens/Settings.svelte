@@ -240,7 +240,7 @@
 					{:else if tb.id === 'controllers'}
 						<Controllers />
 					{:else}
-						<GeneralTab bind:config {saveConfig} {setAvatar} />
+						<GeneralTab bind:config {saveConfig} {setAvatar} {padNav} />
 					{/if}
 				</section>
 			{/each}
@@ -263,7 +263,7 @@
 		{:else if tab === 'controllers'}
 			<Controllers />
 		{:else}
-			<GeneralTab bind:config {saveConfig} {setAvatar} />
+			<GeneralTab bind:config {saveConfig} {setAvatar} {padNav} />
 		{/if}
 		{#if saveErr}
 			<div class="saveerr selectable" role="alert">{t('settings.saveFailed')} · {saveErr}</div>

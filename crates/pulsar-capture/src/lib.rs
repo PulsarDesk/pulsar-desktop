@@ -520,12 +520,12 @@ pub(crate) mod dxgi;
 #[cfg(any(windows, target_os = "linux"))]
 mod encode;
 #[cfg(windows)]
-pub use encode::gpu_vendors;
+pub use encode::{gpu_adapters, gpu_vendors, GpuAdapter};
 // The display GPU's hardware encoders through Media Foundation (non-NVIDIA hosts' native path).
 #[cfg(windows)]
 pub use encode::mf_probe::{mf_codecs, mf_hevc_main10, mf_report};
 #[cfg(any(windows, target_os = "linux"))]
-pub use encode::{nvenc_codecs, nvenc_supported};
+pub use encode::{nvenc_codecs, nvenc_error, nvenc_supported};
 // Linux: the NVENC SDK on a CUDA context, fed system-memory NV12 frames (the host's x11grab /
 // PipeWire capture) — the path that heals a client-reported loss with reference-frame
 // invalidation instead of a keyframe.
@@ -537,6 +537,8 @@ pub(crate) use encode::cap_dbg as encode_log;
 // Which full-monitor source (DXGI / WGC) a build uses, and the measurement that picks it.
 #[cfg(windows)]
 mod path;
+#[cfg(windows)]
+pub use path::measured_paths;
 // Process-wide GPU scheduling priority class for the capture/encode work.
 #[cfg(windows)]
 mod gpu_sched;

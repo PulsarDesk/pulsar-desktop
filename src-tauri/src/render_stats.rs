@@ -43,6 +43,7 @@ pub(crate) fn stats_clock_ms() -> u64 {
 
 /// Forget the renderer's decode stats (a new session starts).
 pub(crate) fn clear_decode_stats() {
+	crate::hw_report::journal::note_client_start();
 	DECODE_MS_BITS.store(0, std::sync::atomic::Ordering::Relaxed);
 	DECODED_FPS_BITS.store(0, std::sync::atomic::Ordering::Relaxed);
 	DECODE_AT_MS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -303,6 +304,7 @@ pub(crate) fn start_render_reader(
 				let mut it = rest.split_whitespace();
 				if let Some(name) = it.next() {
 					let hw = it.next().unwrap_or("na").to_string();
+					crate::hw_report::journal::note_client_decoder(name, &hw);
 					let _ = app.emit("play-decoder", (cur_id, name.to_string(), hw));
 				}
 			} else {

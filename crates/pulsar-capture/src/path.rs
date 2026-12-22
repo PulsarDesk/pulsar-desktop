@@ -403,6 +403,38 @@ fn cache_get(key: &str) -> Option<MonSource> {
 	})
 }
 
+/// The cached verdicts for the app's hardware report, oldest first: (GPU pair + mode, winner).
+/// Reads the cache file only; nothing is measured.
+pub fn measured_paths() -> Vec<(String, String)> {
+	cache_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_measured(&t)).unwrap_or_default()
+}
+
+/// `1002:1638@1f0…>249c@20… 1920x1200@120<TAB>wgc<TAB>…` → (`1002:1638 driver 31.0.…>10de:249c
+/// driver 32.0.… 1920x1200@120`, `wgc`). A verdict outlives a driver update, so it names the
+/// drivers it was measured with, written like the version Windows shows.
+fn parse_measured(text: &str) -> Vec<(String, String)> {
+	text.lines()
+		.filter_map(|l| {
+			let mut f = l.split('\t');
+			let (key, winner) = (f.next()?, MonSource::parse(f.next()?)?);
+			let (gpus, mode) = key.split_once(' ')?;
+			let gpus: Vec<String> = gpus
+				.split('>')
+				.map(|g| match g.split_once('@').map(|(id, v)| (id, u64::from_str_radix(v, 16))) {
+					Some((id, Ok(v))) if v != 0 => {
+						format!("{id} driver {}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+					}
+					Some((id, _)) => id.to_string(),
+					None => g.to_string(),
+				})
+				// The second one is always the NVIDIA GPU, stored without its vendor.
+				.map(|g| if g[..g.find(' ').unwrap_or(g.len())].contains(':') { g } else { format!("10de:{g}") })
+				.collect();
+			Some((format!("{} {mode}", gpus.join(">")), winner.name().to_string()))
+		})
+		.collect()
+}
+
 /// Persist a verdict off the capture thread (file I/O never runs on the pacing path).
 pub(crate) fn store_async(key: String, winner: MonSource, results: Vec<(MonSource, Score)>) {
 	let detail = results
@@ -453,6 +485,12 @@ mod tests {
 		let dxgi = Score { p50_us: 3000, p90_us: 3300 };
 		let wgc = Score { p50_us: 3300, p90_us: 3500 };
 		assert_eq!(decide(&[(MonSource::Wgc, wgc), (MonSource::Dxgi, dxgi)]), MonSource::Dxgi);
+	}
+
+	#[test]
+	fn the_report_reads_the_cached_verdicts() {
+		let text = "1002:1638@0>249c@200000000f17ce 1920x1200@120\twgc\twgc tick p50 2.40\nbroken line\n";
+		assert_eq!(parse_measured(text), vec![("1002:1638>10de:249c driver 32.0.15.6094 1920x1200@120".to_string(), "wgc".to_string())]);
 	}
 
 	#[test]

@@ -55,6 +55,7 @@ mod files;
 mod files_window;
 mod fs_browse;
 mod host;
+mod hw_report;
 mod i18n;
 mod instance;
 mod user_host;
@@ -271,6 +272,10 @@ pub fn probe_nvenc_cli() -> i32 {
 			})
 			.collect();
 		println!("nvenc {}", list.join(","));
+		// One line: the parent reads it line by line (`process::spawn_nvenc_probe`).
+		if let Some(e) = pulsar_capture::nvenc_error() {
+			println!("nvenc-error {}", e.split_whitespace().collect::<Vec<_>>().join(" "));
+		}
 	}
 	0
 }
@@ -847,6 +852,8 @@ pub fn run() {
 			local_relay::set_local_relay,
 			local_relay::local_relay_status,
 			open_log_dir,
+			hw_report::hardware_report,
+			hw_report::open_hardware_report_form,
 			set_config,
 			set_language,
 			go_online,

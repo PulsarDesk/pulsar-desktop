@@ -162,9 +162,18 @@ pub fn nvenc_codecs() -> &'static [Codec] {
 		}
 		Err(e) => {
 			cap_dbg(&format!("nvenc_codecs: unsupported ({e})"));
+			let _ = NVENC_ERROR.set(e);
 			Vec::new()
 		}
 	})
+}
+
+static NVENC_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Why [`nvenc_codecs`] found no NVENC, in the driver's words. `None` before it ran or when it
+/// got an answer.
+pub fn nvenc_error() -> Option<&'static str> {
+	NVENC_ERROR.get().map(String::as_str)
 }
 
 /// True when NVENC can encode anything at all on this machine.
@@ -177,6 +186,14 @@ pub fn nvenc_supported() -> bool {
 pub fn gpu_vendors() -> Vec<u32> {
 	d3d::hardware_gpu_vendors()
 }
+
+/// This machine's hardware GPUs (see `d3d::hardware_gpu_adapters`).
+#[cfg(windows)]
+pub fn gpu_adapters() -> Vec<GpuAdapter> {
+	d3d::hardware_gpu_adapters()
+}
+#[cfg(windows)]
+pub use d3d::GpuAdapter;
 
 /// Open one NVENC session on a fresh NVIDIA D3D11 device, enumerate the encode GUIDs it
 /// supports, close it. Err = no usable NVENC (no NVIDIA adapter, no driver DLL, or no

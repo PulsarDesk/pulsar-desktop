@@ -1,0 +1,58 @@
+name: Hardware report
+description: Tell us which video encoders and decoders work on your GPU.
+title: "[Hardware] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. We own only a few GPUs, so reports from other AMD, Intel, NVIDIA, Snapdragon, Apple and RK3588 machines help a lot. A report that everything works is as useful as one that something fails.
+
+        This issue is public. Please read the report before you submit it.
+  - type: textarea
+    id: report
+    attributes:
+      label: Hardware report
+      description: "In Pulsar: Settings, General, Diagnostics, Copy hardware report. Paste it here. If it says \"not probed yet\", wait a moment and copy it again."
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: What was this computer in the session?
+      options:
+        - Host (it was controlled)
+        - Client (it showed the other computer)
+        - Both, in different sessions
+        - I have not tried a session
+    validations:
+      required: true
+  - type: textarea
+    id: worked
+    attributes:
+      label: What worked?
+      description: For example the codec, resolution, frame rate and HDR that ran well.
+    validations:
+      required: true
+  - type: textarea
+    id: failed
+    attributes:
+      label: What did not work?
+      description: What you did, what you expected and what happened. Write "nothing" if all was fine.
+    validations:
+      required: true
+  - type: input
+    id: other-device
+    attributes:
+      label: Client device
+      description: The device you connected from (or, if this computer was the client, the host). Its system, GPU and Pulsar version if you know them.
+      placeholder: Android 15 phone, Snapdragon 8 Gen 3, Pulsar 0.24.0
+    validations:
+      required: false
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Log files can contain names and addresses. Read them before you attach them.
+    validations:
+      required: false

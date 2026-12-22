@@ -860,3 +860,34 @@ Moonlight-model startup probe, re-run every launch, no persistence:
   combos (e.g. rkmpp-HEVC × nvenc on RK3588).
 - `process.rs` keeps a Sunshine-style one-frame `probe_encoder_codec` +
   `resolve_codec_validated` with an unreliable-probe guard for hybrid laptops.
+
+## Hardware report (`src-tauri/src/hw_report.rs`)
+
+Settings → General → Diagnostics → "Copy hardware report" (`HardwareReport.svelte`) copies and shows
+a plain-text summary for the GitHub form `.github/ISSUE_TEMPLATE/hardware-report.yml`.
+
+- **It never probes.** Encoder results come from `hw_report::journal`, which the normal probes in
+  `process.rs` write to (`note_result`, with the first stderr line as the reason); decoders come
+  from `AppState::local_caps`. No result yet → "not probed yet". Media Foundation AV1 stays
+  "not probed" on purpose (it can crash Snapdragon machines). Do not add a probe button for it.
+  Only `PULSAR_MF_AV1=1`, set by hand, makes the app's own startup probe test it.
+- **"failed" means a probe ran and failed.** What never ran (no Intel / NVIDIA GPU, GStreamer
+  element missing) is `Outcome::Skipped`. An NVENC stall during a stream replaces the "ok".
+- Results belong to the driver they ran on: `note_probe_start` keeps the GPU list, and the report
+  says so when it differs. A cached capture verdict is printed with its driver versions.
+- **A new or changed probe must call `journal::note_result(family, backend, codec, &result)`** at
+  the place where the result is known. A family in `LocalCaps::encoders` without a journal entry
+  is printed as "offered without a probe".
+- **Privacy:** every value goes through `hw_report/scrub.rs` (`field` for values the app read,
+  `message` for driver / tool text). `hw_report/system.rs` must not read display names, serials,
+  host or user names. New field → add it to `no_field_of_the_report_leaks_personal_data`.
+- The last session lines are in memory only; a remote host's label is reduced to known codec and
+  encoder names (`journal::parse_label`).
+
+When the bundled ffmpeg goes away (`wip/drop-ffmpeg`), adapt: the backend names (`"ffmpeg"` in
+`probe_encoder_codec` / `validated_codecs`, "(ffmpeg)" in `handlers.rs::capture_report_name`), one
+`note_result` call per native probe (Media Foundation / AMF / QSV, x264 / openh264, VideoToolbox) with
+the backend `native`, the capture texts in `system.rs::capture_line`, the renderer's GStreamer
+decoder probe (it can add a reason to its JSON; today a failed codec has none), and a
+`note_gstreamer` call on X11, which then needs GStreamer too. `HwReport`, the scrubber, the UI and the
+form stay as they are.
