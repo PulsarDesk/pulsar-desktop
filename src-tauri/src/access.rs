@@ -71,18 +71,18 @@ pub(crate) enum Proof {
 }
 
 /// What a session was let in by.
-pub(crate) struct LetIn<'a> {
+pub(crate) struct LetIn {
 	pub via: AuthVia,
 	/// Set for [`AuthVia::Password`].
 	pub proof: Option<Proof>,
 	/// The connect password and the 2FA secret it was checked against.
-	pub connect_password: &'a str,
-	pub totp_secret: &'a str,
+	pub connect_password: String,
+	pub totp_secret: String,
 	/// It rests on a grace, looked up at this count of [`changes`].
 	pub inherited: Option<u64>,
 }
 
-impl LetIn<'_> {
+impl LetIn {
 	/// Would it still be let in by this under the settings of now?
 	fn counts(&self, now: &MutexGuard<'_, Config>) -> bool {
 		if self.inherited.is_some_and(|n| n != changes(now)) {
@@ -100,12 +100,22 @@ impl LetIn<'_> {
 		let totp_on = !now.totp_secret.is_empty();
 		first && (!crate::pairing::needs_totp(self.via, totp_on) || now.totp_secret == self.totp_secret)
 	}
+
+	/// As what its session asks to pair (`pairing::pair_decision`). A password lets it pair
+	/// unasked only while it still counts. After a change it is like a pairing that is not in the
+	/// list any more: the host user is asked, unless the device was paired meanwhile.
+	pub(crate) fn pairs_as(&self, config: &Mutex<Config>) -> AuthVia {
+		if self.via == AuthVia::Password && !self.counts(&config.lock().unwrap()) {
+			return AuthVia::Paired;
+		}
+		self.via
+	}
 }
 
 /// A session passed every check: it comes in, and `grant` gives its device the
 /// pre-authorization. False, without the grant, when the settings changed meanwhile and what let
 /// it in no longer counts.
-pub(crate) fn enter(config: &Mutex<Config>, by: &LetIn<'_>, grant: impl FnOnce()) -> bool {
+pub(crate) fn enter(config: &Mutex<Config>, by: &LetIn, grant: impl FnOnce()) -> bool {
 	let now = config.lock().unwrap();
 	let ok = by.counts(&now);
 	if ok {
@@ -180,7 +190,7 @@ mod tests {
 	fn enters(apply: fn(&Mutex<Config>), via: AuthVia, proof: Option<Proof>, inherited: bool) -> bool {
 		let c = config();
 		let inherited = inherited.then(|| changes(&c.lock().unwrap()));
-		let by = LetIn { via, proof, connect_password: "old", totp_secret: "S", inherited };
+		let by = LetIn { via, proof, connect_password: "old".into(), totp_secret: "S".into(), inherited };
 		apply(&c);
 		let mut granted = false;
 		let entered = enter(&c, &by, || granted = true);
@@ -211,12 +221,34 @@ mod tests {
 		}
 	}
 
+	/// A session that is live during the change goes on, but its old password pairs nothing.
+	#[test]
+	fn a_live_session_pairs_unasked_only_while_its_password_counts() {
+		use crate::pairing::{pair_decision, PairDecision};
+		let _g = test_lock();
+		let one_time = Some(Proof::OneTime(otp_changes()));
+		let by = |via, proof| LetIn { via, proof, connect_password: "old".into(), totp_secret: "S".into(), inherited: None };
+		let c = config();
+		change(&c, |c| c.device_name = "other".into());
+		let (fixed, otp) = (by(AuthVia::Password, Some(Proof::Fixed)), by(AuthVia::Password, one_time));
+		let asks = |by: &LetIn, paired| pair_decision(by.pairs_as(&c), true, paired) == PairDecision::AskOperator;
+		assert!(!asks(&fixed, false) && !asks(&otp, false));
+		change(&c, |c| c.connect_password = "new".into());
+		assert!(asks(&fixed, false) && !asks(&otp, false));
+		assert!(!asks(&fixed, true), "paired meanwhile: only its name is refreshed");
+		otp_replaced(&c.lock().unwrap());
+		assert!(asks(&otp, false));
+		for via in [AuthVia::Unattended, AuthVia::PreAuth, AuthVia::Paired, AuthVia::Operator] {
+			assert_eq!(by(via, None).pairs_as(&c), via);
+		}
+	}
+
 	#[test]
 	fn an_unattended_session_enters_only_while_that_is_on() {
 		let _g = test_lock();
 		let c = config();
 		change(&c, |c| c.unattended_access = true);
-		let by = LetIn { via: AuthVia::Unattended, proof: None, connect_password: "", totp_secret: "S", inherited: None };
+		let by = LetIn { via: AuthVia::Unattended, proof: None, connect_password: String::new(), totp_secret: "S".into(), inherited: None };
 		assert!(enter(&c, &by, || {}));
 		change(&c, |c| c.unattended_access = false);
 		assert!(!enter(&c, &by, || {}));
@@ -227,7 +259,7 @@ mod tests {
 		let _g = test_lock();
 		let c = config();
 		c.lock().unwrap().totp_secret.clear();
-		let by = |via, proof| LetIn { via, proof, connect_password: "old", totp_secret: "", inherited: None };
+		let by = |via, proof| LetIn { via, proof, connect_password: "old".into(), totp_secret: String::new(), inherited: None };
 		change(&c, |c| c.totp_secret = "S".into());
 		assert!(!enter(&c, &by(AuthVia::Password, Some(Proof::Fixed)), || {}));
 		assert!(!enter(&c, &by(AuthVia::Paired, None), || {}));

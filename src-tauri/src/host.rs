@@ -1165,6 +1165,13 @@ pub(crate) async fn bring_online(
 					};
 					(s.view_only(), s.by_hand())
 				};
+				let let_in = crate::access::LetIn {
+					via: auth_via,
+					proof,
+					connect_password: custom_pw,
+					totp_secret,
+					inherited: trusted_since.map(|(_, changes)| changes),
+				};
 				// Same-host co-op: mark this DEVICE authorized so a subsequent same-pubkey
 				// session (2nd pane) skips the OTP + popup. Only on password-gated hosts —
 				// unattended (!require_auth) hosts auto-allow and don't need pre-auth. The
@@ -1173,14 +1180,7 @@ pub(crate) async fn bring_online(
 				// session in no longer counts.
 				let approved = approved && {
 					let (view_only, blocked) = start();
-					let by = crate::access::LetIn {
-						via: auth_via,
-						proof,
-						connect_password: &custom_pw,
-						totp_secret: &totp_secret,
-						inherited: trusted_since.map(|(_, changes)| changes),
-					};
-					let entered = crate::access::enter(&app_h.state::<AppState>().config, &by, || {
+					let entered = crate::access::enter(&app_h.state::<AppState>().config, &let_in, || {
 						if let Some(pk) = peer_pubkey.filter(|_| require_auth) {
 							crate::auth::preauth::add(pk, sid, view_only, blocked);
 						}
@@ -3005,12 +3005,15 @@ pub(crate) async fn bring_online(
 						}
 					}),
 					// Pairing (PairRequest / Unpair): trust this session's key, after the pairing
-					// popup unless this session proved a password (see `pairing`).
+					// popup unless this session proved a password that still counts (see `pairing`).
 					on_pair: Box::new(crate::pairing::make_on_pair(
 						app_h.clone(),
 						peer.clone(),
 						peer_pubkey,
-						auth_via,
+						{
+							let app_h = app_h.clone();
+							move || let_in.pairs_as(&app_h.state::<AppState>().config)
+						},
 						pair_out,
 						pending.clone(),
 						next_req.clone(),

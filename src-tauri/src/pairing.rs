@@ -646,14 +646,14 @@ enum PairState {
 }
 
 /// Build the session's `DataHandlers::on_pair`. `fallback_name` names the device when the
-/// client sent none (its pushed display name, else the peer label). `control`: see
-/// [`pair_decision`].
+/// client sent none (its pushed display name, else the peer label). `via` (now, see
+/// `access::LetIn::pairs_as`) and `control`: see [`pair_decision`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn make_on_pair(
 	app: AppHandle,
 	peer: String,
 	pubkey: Option<[u8; 32]>,
-	via: AuthVia,
+	via: impl Fn() -> AuthVia + Send + 'static,
 	out: tokio::sync::mpsc::Sender<DataMsg>,
 	pending: Arc<Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::auth::AuthDecision>>>>,
 	next_req: Arc<std::sync::atomic::AtomicU64>,
@@ -691,7 +691,7 @@ pub(crate) fn make_on_pair(
 				} else {
 					name
 				};
-				match add_unasked(&app, &key, &name, &peer, via, &control) {
+				match add_unasked(&app, &key, &name, &peer, via(), &control) {
 					true => {
 						*st = PairState::Done(true, String::new());
 						reply(&out, true, "");

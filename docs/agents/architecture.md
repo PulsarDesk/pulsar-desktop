@@ -183,7 +183,8 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   the one-time password (by hand, not its rotation after a use), unattended access or 2FA, every
   90 s pre-auth and 2FA grace ends, also the one of a live session (it goes on, but a second pane or
   a reconnect authenticates again). A session still being let in is refused when what let it in no
-  longer counts (`access::enter`). Paired devices stay. Write these settings only through
+  longer counts (`access::enter`), and a live one no longer pairs without the popup on such a password
+  (`LetIn::pairs_as`). Paired devices stay. Write these settings only through
   `access::change`.
 - **Without control** (`ConnInfo::view_only`: "Allow without control", "Start new connections
   without control", Connections window): the host drops input AND refuses files, clipboard

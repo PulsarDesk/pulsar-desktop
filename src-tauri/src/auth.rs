@@ -550,7 +550,8 @@ pub(crate) mod preauth {
 		FORGOTTEN.lock().unwrap().get(pubkey).is_some_and(|t| *t >= at)
 	}
 
-	/// The owner changed the access settings (`access`). Also the go_online re-run hook: a fresh serve loop has no live sessions, so clear the set
+	/// The owner changed the access settings (`access`).
+	/// Also the go_online re-run hook: a fresh serve loop has no live sessions, so clear the set
 	/// (mirrors `reset_redirect_all`). Prevents a stranded pre-auth entry from a session
 	/// whose teardown was skipped by an abort surviving across reconnects.
 	pub(crate) fn clear_all() {
