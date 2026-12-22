@@ -230,11 +230,26 @@ pub(crate) struct ConnInfo {
 	pub(crate) since_ms: u64,
 	pub(crate) mode: ConnMode,
 	/// "Sadece izleme": the host user revoked this client's CONTROL — its input is
-	/// dropped before injection while the stream keeps running (AnyDesk-style).
+	/// dropped before injection while the stream keeps running (AnyDesk-style). Files, the
+	/// clipboard, game launch and the role swap are refused too (see [`has_control`]).
 	pub(crate) view_only: bool,
+	/// The client's static X25519 public key, so a further session of the same device can
+	/// inherit `view_only` (see `auth::preauth`).
+	pub(crate) peer_key: Option<[u8; 32]>,
 	/// The client lets its pointer be shown with its name on this screen
 	/// (`DataMsg::CursorLabel`; on until it says otherwise). See `remote_cursor`.
 	pub(crate) cursor_label: bool,
+}
+
+/// May session `sid` act on this machine (files, clipboard, launch)? Read per message, so a
+/// change in the Connections window applies at once. A session that is not listed may not.
+pub(crate) fn has_control(active: &Mutex<HashMap<u64, ConnInfo>>, sid: u64) -> bool {
+	active.lock().unwrap().get(&sid).is_some_and(|ci| !ci.view_only)
+}
+
+/// Does the device with this key have a live session without control?
+pub(crate) fn watches_only(active: &Mutex<HashMap<u64, ConnInfo>>, key: &[u8; 32]) -> bool {
+	active.lock().unwrap().values().any(|ci| ci.view_only && ci.peer_key.as_ref() == Some(key))
 }
 
 /// A live stream-reconfiguration command from the session menu. Each one merges into
@@ -485,5 +500,32 @@ impl Default for StreamCfg {
 			hdr_suggest: true,
 			virtual_monitor: false,
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Control is read per session and per call, and an unlisted session has none.
+	#[test]
+	fn control_follows_the_connection_list() {
+		let conn = |view_only, key| ConnInfo {
+			peer: "482 913 056".into(),
+			since_ms: 0,
+			mode: ConnMode::Remote,
+			view_only,
+			peer_key: Some([key; 32]),
+			cursor_label: true,
+		};
+		let active = Mutex::new(HashMap::from([(1, conn(true, 1)), (2, conn(false, 2))]));
+		assert!(!has_control(&active, 1));
+		assert!(has_control(&active, 2));
+		assert!(!has_control(&active, 3));
+		assert!(watches_only(&active, &[1; 32]) && !watches_only(&active, &[2; 32]));
+		active.lock().unwrap().get_mut(&1).unwrap().view_only = false;
+		active.lock().unwrap().get_mut(&2).unwrap().view_only = true;
+		assert!(has_control(&active, 1));
+		assert!(!has_control(&active, 2));
 	}
 }

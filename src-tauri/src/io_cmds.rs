@@ -126,12 +126,13 @@ pub(crate) async fn send_file(
 /// uses, jailed to HOME exactly like the `local_ls` listing the path came from.
 #[tauri::command]
 pub(crate) async fn send_file_path(
+	app: tauri::AppHandle,
 	state: State<'_, AppState>,
 	id: u64,
 	path: String,
 ) -> Result<(), String> {
 	let tx = data_sender(&state, id)?;
-	crate::fs_browse::send_file_at(&tx, &path)
+	crate::fs_browse::send_file_at(&tx, &path, &crate::util::data_dir(&app), &|| true)
 		.await
 		.ok_or_else(|| crate::i18n::t("err.file").to_string())
 }

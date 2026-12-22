@@ -2918,26 +2918,22 @@ pub(super) fn make_on_stream(
 			// Upgrade THIS session's active entry (keyed by sid) with the confirmed mode
 			// (accept-time pre-registered it as Remote as a default; now we know the real
 			// value). Same-host co-op: each session has its own sid key, so this never
-			// touches a sibling pane from the same device. Preserve any view_only flag the
-			// operator may have toggled in the accept-time → first-StartStream window (C9):
-			// do NOT clobber it with false. Same for the client's cursor-label preference,
-			// which it pushes right after the session is up (before StartStream).
-			let (prev_view_only, prev_cursor_label) = active
+			// touches a sibling pane from the same device. Only the mode changes, under one
+			// lock: a view_only flag the operator toggled meanwhile (C9) and the client's
+			// cursor-label preference (pushed before StartStream) stay as they are.
+			active
 				.lock()
 				.unwrap()
-				.get(&sid)
-				.map(|ci| (ci.view_only, ci.cursor_label))
-				.unwrap_or((false, true));
-			active.lock().unwrap().insert(
-				sid,
-				crate::state::ConnInfo {
+				.entry(sid)
+				.and_modify(|ci| ci.mode = mode)
+				.or_insert_with(|| crate::state::ConnInfo {
 					peer: peer.clone(),
 					since_ms,
 					mode,
-					view_only: prev_view_only,
-					cursor_label: prev_cursor_label,
-				},
-			);
+					view_only: true,
+					peer_key: None,
+					cursor_label: true,
+				});
 			// stop_tx is None now in the normal flow (the session was registered under its
 			// own sid at accept time, so there is no collision to defer around). The defensive
 			// re-insert is kept (keyed by sid) for any future caller that passes Some.
@@ -5061,8 +5057,14 @@ mod cli_bitrate_absorb_tests {
 
 /// Build the per-session `on_file` handler: reassemble an inbound file transfer
 /// (Begin → buffer, Chunk → append + detect gaps, End → save) and surface the
-/// result to the host UI.
-pub(super) fn make_on_file(app_h: AppHandle, peer: String, sid: u64) -> impl FnMut(DataMsg) + Send + 'static {
+/// result to the host UI. While `allowed` says no (the client has no control) nothing is
+/// taken, and transfers already under way are dropped.
+pub(super) fn make_on_file(
+	app_h: AppHandle,
+	peer: String,
+	sid: u64,
+	allowed: impl Fn() -> bool + Send + 'static,
+) -> impl FnMut(DataMsg) + Send + 'static {
 	// Reassemble: Begin → state, Chunk → store BY INDEX, End → save.
 	// The session transport is unordered UDP, so chunks can arrive out of order
 	// or duplicated; keying by index (instead of appending in arrival order) lets
@@ -5100,6 +5102,7 @@ pub(super) fn make_on_file(app_h: AppHandle, peer: String, sid: u64) -> impl FnM
 	}
 	let mut xfers: std::collections::HashMap<u32, Reasm> = std::collections::HashMap::new();
 	move |m: DataMsg| match m {
+		_ if !allowed() => xfers.clear(),
 		DataMsg::FileBegin {
 			id,
 			name: n,

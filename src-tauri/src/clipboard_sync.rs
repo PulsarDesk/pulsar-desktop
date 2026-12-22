@@ -67,7 +67,8 @@ pub(crate) fn apply_remote(text: &str) -> bool {
 	}
 }
 
-/// Every open session's side-channel sender: viewed (client) and hosted.
+/// Every open session's side-channel sender: viewed (client) and hosted. A hosted client
+/// without control does not get this machine's clipboard.
 fn senders(state: &AppState) -> Vec<tokio::sync::mpsc::Sender<DataMsg>> {
 	let mut v: Vec<_> = state
 		.plays
@@ -76,13 +77,18 @@ fn senders(state: &AppState) -> Vec<tokio::sync::mpsc::Sender<DataMsg>> {
 		.values()
 		.map(|p| p.data_tx.clone())
 		.collect();
+	let hosted: Vec<_> = state
+		.host_out
+		.lock()
+		.unwrap()
+		.iter()
+		.map(|(sid, (_, tx))| (*sid, tx.clone()))
+		.collect();
 	v.extend(
-		state
-			.host_out
-			.lock()
-			.unwrap()
-			.values()
-			.map(|(_, tx)| tx.clone()),
+		hosted
+			.into_iter()
+			.filter(|(sid, _)| crate::state::has_control(&state.active, *sid))
+			.map(|(_, tx)| tx),
 	);
 	v
 }

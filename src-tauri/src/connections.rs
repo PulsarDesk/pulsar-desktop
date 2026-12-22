@@ -219,7 +219,8 @@ pub(crate) async fn list_connections(state: State<'_, AppState>) -> Result<Vec<C
 }
 
 /// "Sadece izleme" toggle: revoke/restore a connected SESSION's CONTROL — the serve
-/// loop's input handler drops its events while set; the stream keeps running. Keyed by
+/// loop's input handler drops its events while set, and files, clipboard and launch are
+/// refused (`state::has_control`); the stream keeps running. Keyed by
 /// the row's `sid` so one pane of a same-host co-op pair can be view-only-d alone.
 #[tauri::command]
 pub(crate) async fn set_view_only(
@@ -229,6 +230,10 @@ pub(crate) async fn set_view_only(
 ) -> Result<(), String> {
 	if let Some(ci) = state.active.lock().unwrap().get_mut(&sid) {
 		ci.view_only = on;
+		// A follow-up session of this device starts the same way.
+		if let Some(k) = &ci.peer_key {
+			crate::auth::preauth::set_view_only(k, on);
+		}
 	}
 	Ok(())
 }

@@ -1050,11 +1050,18 @@ pub(crate) async fn bring_online(
 				let paired = require_auth
 					&& !preauthorized
 					&& peer_pubkey.as_ref().is_some_and(|k| crate::pairing::is_paired(&app_h, k, peer_pq.as_ref()));
+				// Whom wrong guesses count against: a device this host knows by its key, else
+				// the peer label.
+				let known = peer_pubkey.filter(|k| {
+					paired || crate::pairing::is_known(&app_h, k) || crate::pairing::is_paired(&app_h, k, peer_pq.as_ref())
+				});
+				let src = crate::auth::throttle::Source::new(&peer, known.as_ref());
+				let mut fixed_password = false;
 				let gate = crate::pairing::gate(
 					require_auth,
 					preauthorized,
 					paired,
-					crate::auth::throttle::locked_out(&peer).is_some(),
+					crate::auth::throttle::locked_out(&src).is_some(),
 				);
 				if gate == crate::pairing::Gate::Paired {
 					tracing::info!(%peer, "paired device — skipping password + popup");
@@ -1063,56 +1070,28 @@ pub(crate) async fn bring_online(
 					tracing::warn!(%peer, "auth throttled: rejecting without prompt");
 					false
 				} else if gate == crate::pairing::Gate::Challenge {
-					{
-						let host_pw = password_store.lock().unwrap().clone();
-						let custom_pw = app_h
-							.state::<crate::state::AppState>()
-							.config
-							.lock()
-							.unwrap()
-							.connect_password
-							.clone();
-						let accepted: Vec<String> = [host_pw.clone(), custom_pw.clone()]
-							.into_iter()
-							.filter(|p| !p.is_empty())
-							.collect();
-						// Distinguish the two credentials: the ONE-TIME password (`host_pw`)
-						// is single-use and must be rotated the moment it authenticates a
-						// connection, so the same code never unlocks a second one. The
-						// persistent connect password (Settings → Security) is intentionally
-						// reusable and is NEVER rotated.
-						// For the OTP, use try_consume_otp which atomically matches AND
-						// rotates under one lock, eliminating the read→compare→rotate TOCTOU
-						// race where two concurrent tasks could both match the same live OTP.
-						// PAKE (new clients) or a legacy plaintext compare (old clients):
-						// which credential did the client prove? The OTP is then consumed
-						// against the LIVE store (rotates only if it is still current).
-						let provided_empty = provided.is_empty();
-						let cred = provided.verify(&mut session, &host_pw, &custom_pw).await;
-						let otp_accepted = cred == pulsar_core::service::Credential::OneTime
-							&& crate::commands::try_consume_otp(&app_h, &host_pw);
-						if crate::pairing::password_ok(cred, otp_accepted, !accepted.is_empty()) {
+					let custom_pw = app_h
+						.state::<crate::state::AppState>()
+						.config
+						.lock()
+						.unwrap()
+						.connect_password
+						.clone();
+					// Two credentials: the ONE-TIME password is single-use and rotates the
+					// moment it lets a connection in; the persistent connect password
+					// (Settings → Security) is reusable and never rotates. A wrong up-front
+					// guess is counted (an attacker could send one and go silent), the empty
+					// probe ("I have no password yet") is not.
+					match crate::auth::check_password(&mut session, &app_h, provided, &src, &custom_pw).await {
+						crate::auth::PwCheck::Accepted { fixed } => {
+							fixed_password = fixed;
 							true
-						} else {
-							// Count a NON-EMPTY wrong up-front guess here: otherwise an
-							// attacker who sends one wrong code and then goes silent never
-							// enters the race (it just times out recording nothing), so the
-							// lockout never accumulates — a free uncounted attempt per connect.
-							// An EMPTY provided is the client's automatic "I have no password
-							// yet" probe (the real attempt comes from the password prompt →
-							// race), so it is NOT counted, which also avoids double-counting a
-							// genuine human attempt (client sends empty up-front, then the
-							// typed code in the race).
-							if !provided_empty {
-								crate::auth::throttle::record_failure(&peer);
-								// Count it against the source-independent global limit
-								// too: a relay attacker who registers many ids gets a
-								// fresh per-peer bucket each time, so rotate the OTP
-								// after enough TOTAL wrong guesses regardless of source.
-								if crate::auth::throttle::note_global_failure() {
-									crate::commands::rotate_session_password(&app_h);
-								}
-							}
+						}
+						crate::auth::PwCheck::Locked => {
+							tracing::warn!(%peer, "auth throttled: rejecting without prompt");
+							false
+						}
+						crate::auth::PwCheck::Wrong => {
 							let _ = need_password(&mut session).await;
 							let outcome = crate::auth::race_host_auth(
 								&mut session,
@@ -1120,16 +1099,12 @@ pub(crate) async fn bring_online(
 								&pending,
 								&next_req,
 								&peer,
-								&accepted,
-								&host_pw,
+								&src,
+								&custom_pw,
 								peer_pubkey.as_ref(),
 							)
 							.await;
-							// If the race accepted via the one-time password, rotate it
-							// (single-use) — race_host_auth reports which credential matched.
-							if outcome.matched_one_time {
-								crate::commands::rotate_session_password(&app_h);
-							}
+							fixed_password = outcome.fixed_password;
 							approved_view_only = outcome.view_only;
 							by_operator = outcome.by_operator;
 							outcome.approved
@@ -1150,8 +1125,9 @@ pub(crate) async fn bring_online(
 					_ => crate::pairing::AuthVia::Password,
 				};
 				let totp_secret = app_h.state::<AppState>().config.lock().unwrap().totp_secret.clone();
-				let approved = if approved && crate::pairing::needs_totp(auth_via, !totp_secret.is_empty()) {
-					crate::auth::host_totp(&mut session, &totp_secret, &peer).await
+				let totp = crate::pairing::needs_totp(auth_via, !totp_secret.is_empty());
+				let approved = if approved && totp {
+					crate::auth::host_totp(&mut session, &totp_secret, &peer, &src).await
 				} else {
 					approved
 				};
@@ -1160,15 +1136,30 @@ pub(crate) async fn bring_online(
 						crate::pairing::touch(&app_h, pk, peer_pq.as_ref());
 					}
 				}
+				// Without control from the start: "Allow without control" on the popup, "Start new
+				// connections without control" (Settings → Security), or a follow-up session of a
+				// device that has none now. Not a session this device asked to connect back.
+				let starts_view_only = || {
+					let setting = app_h.state::<AppState>().config.lock().unwrap().start_view_only;
+					let inherited = auth_via == crate::pairing::AuthVia::PreAuth
+						&& peer_pubkey.is_some_and(|k| {
+							crate::auth::preauth::view_only(&k) || crate::state::watches_only(&active, &k)
+						});
+					approved_view_only || (!reverse_back && (setting || inherited))
+				};
 				if approved {
-					crate::auth::throttle::clear(&peer);
+					crate::auth::throttle::clear(&src);
+					// Every factor passed: this device keeps its own guess budget from now on.
+					if let Some(k) = peer_pubkey.as_ref().filter(|_| fixed_password || totp) {
+						crate::pairing::note_known(&app_h, k);
+					}
 					// Same-host co-op: mark this DEVICE authorized so a subsequent same-pubkey
 					// session (2nd pane) skips the OTP + popup. Only on password-gated hosts —
 					// unattended (!require_auth) hosts auto-allow and don't need pre-auth. The
 					// matching `preauth::remove` runs on this session's teardown (both paths).
 					if require_auth {
 						if let Some(pk) = peer_pubkey {
-							crate::auth::preauth::add(pk);
+							crate::auth::preauth::add(pk, starts_view_only());
 						}
 					}
 				}
@@ -1252,6 +1243,8 @@ pub(crate) async fn bring_online(
 				// session is still REGISTERED here (active/incoming/host_out), so any peer
 				// remains listed + kickable the moment the window is open for a real session.
 				let stop_tx_opt: Option<oneshot::Sender<()>> = {
+					// Read again: the host user may have changed it since the approval.
+					let view_only = starts_view_only();
 					active.lock().unwrap().insert(
 						sid,
 						crate::state::ConnInfo {
@@ -1259,11 +1252,8 @@ pub(crate) async fn bring_online(
 							since_ms,
 							// Unknown until StartStream; make_on_stream will overwrite.
 							mode: crate::state::ConnMode::Remote,
-							// "Allow view-only" from the popup starts the session with control
-							// revoked, and so does "New connections start view-only" (Settings →
-							// Security) for any session but the one this device asked to connect back.
-							view_only: approved_view_only
-								|| (!reverse_back && app_h.state::<AppState>().config.lock().unwrap().start_view_only),
+							view_only,
+							peer_key: peer_pubkey,
 							cursor_label: true,
 						},
 					);
@@ -1639,12 +1629,22 @@ pub(crate) async fn bring_online(
 							.collect::<Vec<_>>()
 					}
 				};
+				// Files, the clipboard, launching and the role swap need control, like input does.
+				let allowed = {
+					let active = active.clone();
+					move || crate::state::has_control(&active, sid)
+				};
 				let on_launch = {
+					let allowed = allowed.clone();
 					let games = games.clone();
 					let app_h = app_h.clone();
 					let peer = peer.clone();
 					let launched_hwnd = launched_hwnd.clone();
 					move |id: String| {
+						if !allowed() {
+							tracing::info!(%peer, "launch refused — this client has no control");
+							return;
+						}
 						// Match by id first, then tolerantly by title (case-insensitive) so a
 						// CLI `--app <name>` works. An unmatched app (incl. "Desktop"/"Desktop")
 						// launches nothing — the host still streams the whole desktop.
@@ -2460,9 +2460,13 @@ pub(crate) async fn bring_online(
 				};
 				// Side channels (clipboard / chat / file / mic audio) from this client.
 				let on_clipboard = {
+					let allowed = allowed.clone();
 					let app_h = app_h.clone();
 					let peer = peer.clone();
 					move |text: String| {
+						if !allowed() {
+							return;
+						}
 						// Sync on: it goes straight into the host's clipboard. Off: the old flow
 						// (a "{peer} shared the clipboard" notification with a Copy button).
 						if crate::clipboard_sync::apply_remote(&text) {
@@ -2524,11 +2528,17 @@ pub(crate) async fn bring_online(
 						);
 					}
 				};
-				let on_file = make_on_file(app_h.clone(), peer.clone(), sid);
+				let on_file = make_on_file(app_h.clone(), peer.clone(), sid, allowed.clone());
 				let on_audio = make_on_audio();
 				let on_reverse = {
+					let allowed = allowed.clone();
 					let app_h = app_h.clone();
 					move |id: String| {
+						// We would open a session to that peer, clipboard sync included.
+						if !allowed() {
+							tracing::info!(%id, "reverse request refused — this client has no control");
+							return;
+						}
 						// The controlling peer asked us to reverse roles: surface it so the
 						// host UI can connect back to `id` (it must be online/serving). We become
 						// the client, so Pulsar comes to the front (it may be minimized / in the tray).
@@ -2920,11 +2930,11 @@ pub(crate) async fn bring_online(
 					on_peer_id: Box::new(on_peer_id),
 					on_cursor_label: Box::new(on_cursor_label),
 					// File manager: FsList/FsGet from this client, answered through the
-					// same outbound queue (HOME-jailed; see fs_browse).
+					// same outbound queue (HOME-jailed, needs control; see fs_browse).
 					on_fs: if crate::seat::active() {
 						Box::new(|_: pulsar_core::service::DataMsg| {})
 					} else {
-						Box::new(crate::fs_browse::make_on_fs(fs_out))
+						Box::new(crate::fs_browse::make_on_fs(fs_out, crate::util::data_dir(&app_h), allowed.clone()))
 					},
 					// DualSense passthrough: Ds5Caps / Ds5Feature for the slot's virtual pad.
 					on_ds5: Box::new({

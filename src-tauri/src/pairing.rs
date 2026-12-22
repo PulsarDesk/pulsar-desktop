@@ -270,6 +270,27 @@ pub(crate) fn is_paired(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>) 
 	TrustStore::load(&store_path(app)).is_trusted_pq(key, pq, true)
 }
 
+/// Keys of clients that once proved the connect password or a 2FA code here (same format as
+/// the paired devices). They get NO access from it: only their own guess budget
+/// (`auth::throttle`), so strangers' wrong guesses never lock out the owner's devices.
+fn known_path(app: &AppHandle) -> PathBuf {
+	crate::util::data_dir(app).join("known_clients.json")
+}
+
+pub(crate) fn is_known(app: &AppHandle, key: &[u8; 32]) -> bool {
+	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	TrustStore::load(&known_path(app)).is_trusted(key)
+}
+
+pub(crate) fn note_known(app: &AppHandle, key: &[u8; 32]) {
+	let path = known_path(app);
+	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let mut s = TrustStore::load(&path);
+	s.add(key, "", "", now_ms());
+	s.touch(key, now_ms());
+	s.save(&path);
+}
+
 /// Stamp `last_seen` for a connection the pairing let in.
 pub(crate) fn touch(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>) {
 	let path = store_path(app);
@@ -301,6 +322,11 @@ fn remove(app: &AppHandle, key_hex: &str) -> bool {
 		let removed = s.remove_hex(key_hex);
 		if removed {
 			s.save(&path);
+		}
+		let path = known_path(app);
+		let mut known = TrustStore::load(&path);
+		if known.remove_hex(key_hex) {
+			known.save(&path);
 		}
 		removed
 	};

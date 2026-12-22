@@ -164,6 +164,19 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   `pw = "pair"`). Settings → Güvenlik lists and revokes paired keys; revoking also drops the
   key's 90 s pre-auth grace. The client unpairs locally and, when the host is reachable,
   sends `Unpair`. Decision logic (`gate`, `needs_totp`, `pair_decision`) is unit-tested.
+- **Guess limits** (`auth::throttle`): every password / 2FA guess is charged before it is
+  checked and given back when right. Per source (relay id, IPv4 address, IPv6 /64): 5, then
+  5 min lockout. Over all sources: a budget for the connect password (20) and for the 2FA
+  code (10), +1 every 5 min. Devices that are paired, or proved the connect password / 2FA
+  here before (`known_clients.json`, grants no access), have counters of their own, so
+  others cannot lock them out. The one-time password stays usable when the connect
+  password's budget is empty.
+- **Without control** (`ConnInfo::view_only`: "Allow without control", "Start new connections
+  without control", Connections window): the host drops input AND refuses files, clipboard
+  (both ways), game launch and reverse direction, read per message (`state::has_control`). A
+  follow-up session that skips the password (pre-auth) inherits it. The client's own "Only
+  watch" is separate: it only holds back that client's input.
+- **File manager**: jailed to HOME; Pulsar's own folders are never served (`fs_browse::is_own`).
 
 ## Startup without a window (locked session)
 

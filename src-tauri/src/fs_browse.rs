@@ -6,7 +6,8 @@
 //! Every request path is **relative to the user's HOME** ("" = HOME itself, `/`
 //! separators). It is joined under HOME and canonicalized (which resolves `..`
 //! AND symlinks), then prefix-checked against the canonicalized HOME — so a
-//! symlink pointing outside HOME can't escape the jail either.
+//! symlink pointing outside HOME can't escape the jail either. Pulsar's own folders
+//! (config, identity, logs) are not served at all (`is_own`).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -46,11 +47,31 @@ fn canonical_home() -> Option<PathBuf> {
 	std::fs::canonicalize(home_dir()?).ok()
 }
 
+/// Is the canonical `real` path inside one of Pulsar's own folders? By name it covers the
+/// per-user config / data / cache / log folders of every OS (all called `APP_ID`); `own` (the
+/// data dir in use, canonical too) covers a custom or linked place. Case-blind, like most
+/// file systems here.
+fn is_own(real: &Path, own: &Path) -> bool {
+	let eq = |a: Component, b: Component| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+	if real
+		.components()
+		.any(|c| c.as_os_str().eq_ignore_ascii_case(crate::shared_mode::APP_ID))
+	{
+		return true;
+	}
+	let mut r = real.components();
+	own.components().all(|o| r.next().is_some_and(|c| eq(c, o)))
+}
+
 /// Resolve a HOME-relative request path to a real filesystem path, refusing
 /// anything that escapes HOME. Returns `None` for absolute/rooted requests,
-/// non-existent paths, or any resolution that lands outside the canonical HOME.
-pub(crate) fn resolve_jailed(rel: &str) -> Option<PathBuf> {
-	let home = canonical_home()?;
+/// non-existent paths, any resolution that lands outside the canonical HOME, and
+/// Pulsar's own folders (`own` = the data dir in use, `util::data_dir`).
+pub(crate) fn resolve_jailed(rel: &str, own: &Path) -> Option<PathBuf> {
+	resolve_in(&canonical_home()?, rel, own)
+}
+
+fn resolve_in(home: &Path, rel: &str, own: &Path) -> Option<PathBuf> {
 	// An absolute/rooted request would *replace* the base in `join` — reject it
 	// outright instead of letting it address arbitrary paths.
 	let p = Path::new(rel);
@@ -60,21 +81,33 @@ pub(crate) fn resolve_jailed(rel: &str) -> Option<PathBuf> {
 	{
 		return None;
 	}
+	// Windows: no file name has a ':'; there it only selects an NTFS stream.
+	if cfg!(windows) && rel.contains(':') {
+		return None;
+	}
 	// Canonicalize resolves `..` and symlinks, so the prefix check below is the
 	// actual security boundary (symlink-escape safe).
 	let real = std::fs::canonicalize(home.join(p)).ok()?;
-	real.starts_with(&home).then_some(real)
+	(real.starts_with(home) && !is_own(&real, &canonical_or_same(own))).then_some(real)
+}
+
+fn canonical_or_same(p: &Path) -> PathBuf {
+	std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// List a directory by its HOME-relative path, sorted dirs-first then
 /// alphabetically (case-insensitive). An empty Vec doubles as the REJECT reply:
 /// jailed-out, unreadable, or not-a-directory paths all answer with no entries
 /// so the client always gets a response.
-pub(crate) fn list_dir(rel: &str) -> Vec<FsEntry> {
-	let home = canonical_home();
-	let Some(dir) = resolve_jailed(rel) else {
+pub(crate) fn list_dir(rel: &str, own: &Path) -> Vec<FsEntry> {
+	canonical_home().map(|home| list_in(&home, rel, own)).unwrap_or_default()
+}
+
+fn list_in(home: &Path, rel: &str, own: &Path) -> Vec<FsEntry> {
+	let Some(dir) = resolve_in(home, rel, own) else {
 		return Vec::new();
 	};
+	let own = &canonical_or_same(own);
 	let Ok(rd) = std::fs::read_dir(&dir) else {
 		return Vec::new();
 	};
@@ -90,9 +123,12 @@ pub(crate) fn list_dir(rel: &str) -> Vec<FsEntry> {
 			// its existence/type/size as a real dir/file.
 			let path = e.path();
 			let lmd = std::fs::symlink_metadata(&path).ok()?;
+			if is_own(&path, own) {
+				return None;
+			}
 			let md = if lmd.file_type().is_symlink() {
-				match (home.as_ref(), std::fs::canonicalize(&path).ok()) {
-					(Some(home), Some(target)) if target.starts_with(home) => {
+				match std::fs::canonicalize(&path).ok() {
+					Some(target) if target.starts_with(home) && !is_own(&target, own) => {
 						std::fs::metadata(&path).ok()?
 					}
 					_ => {
@@ -127,53 +163,13 @@ pub(crate) fn list_dir(rel: &str) -> Vec<FsEntry> {
 /// + chunk count) → `CHUNK`-sized `FileChunk`s → `FileEnd` — the same wire flow as the
 /// webview's `send_file`, so the existing reassembly/save path on the receiving
 /// end applies unchanged. `None` = refused (jail) or an I/O error mid-stream.
-pub(crate) async fn send_file_at(tx: &Sender<DataMsg>, rel: &str) -> Option<()> {
-	use tokio::io::AsyncReadExt;
-	let real = resolve_jailed(rel)?;
-	let md = tokio::fs::metadata(&real).await.ok()?;
-	if !md.is_file() {
-		return None;
-	}
-	let name = real.file_name()?.to_string_lossy().into_owned();
-	let size = md.len();
-	let chunks = size.div_ceil(CHUNK as u64) as u32;
-	let id = next_transfer_id();
-	tx.send(DataMsg::FileBegin {
-		id,
-		name,
-		size,
-		chunks,
-	})
-	.await
-	.ok()?;
-	let mut f = tokio::fs::File::open(&real).await.ok()?;
-	let mut buf = vec![0u8; CHUNK];
-	let mut index = 0u32;
-	loop {
-		// Fill a whole chunk (short reads happen mid-file) so the chunk count
-		// announced in FileBegin holds and the receiver's gap check stays valid.
-		let mut filled = 0;
-		while filled < CHUNK {
-			match f.read(&mut buf[filled..]).await {
-				Ok(0) => break,
-				Ok(n) => filled += n,
-				Err(_) => return None,
-			}
-		}
-		if filled == 0 {
-			break;
-		}
-		tx.send(DataMsg::FileChunk {
-			id,
-			index,
-			data: buf[..filled].to_vec(),
-		})
-		.await
-		.ok()?;
-		index += 1;
-	}
-	tx.send(DataMsg::FileEnd { id }).await.ok()?;
-	Some(())
+pub(crate) async fn send_file_at(
+	tx: &Sender<DataMsg>,
+	rel: &str,
+	own: &Path,
+	allowed: &(impl Fn() -> bool + Sync),
+) -> Option<()> {
+	stream_file(tx, &resolve_jailed(rel, own)?, allowed).await
 }
 
 /// Stream a file by its ABSOLUTE path into a session's data queue. This is the
@@ -181,9 +177,16 @@ pub(crate) async fn send_file_at(tx: &Sender<DataMsg>, rel: &str) -> Option<()> 
 /// file through an OS dialog — no HOME-jail check is appropriate there). The wire
 /// format is identical to `send_file_at` so the receiver's reassembly path is
 /// unchanged. `None` = path is not a file or an I/O error occurred mid-stream.
-pub(crate) async fn send_file_abs(
+pub(crate) async fn send_file_abs(tx: &Sender<DataMsg>, abs: &Path) -> Option<()> {
+	stream_file(tx, abs, &|| true).await
+}
+
+/// The chunker behind both. `allowed` is asked before every chunk, so a transfer stops when
+/// the client loses control half way.
+async fn stream_file(
 	tx: &Sender<DataMsg>,
-	abs: &std::path::Path,
+	abs: &Path,
+	allowed: &(impl Fn() -> bool + Sync),
 ) -> Option<()> {
 	use tokio::io::AsyncReadExt;
 	let md = tokio::fs::metadata(abs).await.ok()?;
@@ -216,6 +219,9 @@ pub(crate) async fn send_file_abs(
 		}
 		if filled == 0 {
 			break;
+		}
+		if !allowed() {
+			return None;
 		}
 		tx.send(DataMsg::FileChunk {
 			id,
@@ -275,26 +281,38 @@ fn cap_for_wire(mut entries: Vec<FsEntry>) -> Vec<FsEntry> {
 /// Build the per-session `on_fs` handler (host side): `FsList` answers with the
 /// jailed listing as `FsEntries`, `FsGet` streams the file back — both through
 /// the same outbound queue the serve loop drains. Filesystem work runs off the
-/// serve loop (blocking task / spawned task) so a slow disk can't stall it.
-pub(crate) fn make_on_fs(out_tx: Sender<DataMsg>) -> impl FnMut(DataMsg) + Send + 'static {
+/// serve loop (blocking task / spawned task) so a slow disk can't stall it. While `allowed`
+/// says no (the client has no control) both get the usual refusal reply.
+pub(crate) fn make_on_fs(
+	out_tx: Sender<DataMsg>,
+	own: PathBuf,
+	allowed: impl Fn() -> bool + Clone + Send + Sync + 'static,
+) -> impl FnMut(DataMsg) + Send + 'static {
 	move |m: DataMsg| match m {
 		DataMsg::FsList { path } => {
 			let tx = out_tx.clone();
+			let own = own.clone();
+			let allowed = allowed.clone();
 			tokio::spawn(async move {
 				let entries = tokio::task::spawn_blocking({
 					let path = path.clone();
-					move || cap_for_wire(list_dir(&path))
+					let allowed = allowed.clone();
+					move || if allowed() { cap_for_wire(list_dir(&path, &own)) } else { Vec::new() }
 				})
 				.await
 				.unwrap_or_default();
+				// A slow listing may outlive the permission it started with.
+				let entries = if allowed() { entries } else { Vec::new() };
 				let _ = tx.send(DataMsg::FsEntries { path, entries }).await;
 			});
 		}
 		DataMsg::FsGet { path } => {
 			let tx = out_tx.clone();
+			let own = own.clone();
+			let allowed = allowed.clone();
 			tokio::spawn(async move {
-				if send_file_at(&tx, &path).await.is_none() {
-					// The host refused or failed (jailed path, missing/non-file, I/O
+				if !allowed() || send_file_at(&tx, &path, &own, &allowed).await.is_none() {
+					// The host refused or failed (no control, jailed path, missing/non-file, I/O
 					// error mid-stream).  Send a synthetic FileBegin{chunks:1} +
 					// FileEnd with no intervening chunk so the client's reassembler
 					// sees expected=Some(1) but 0 chunks → complete=false →
@@ -332,8 +350,119 @@ pub(crate) fn make_on_fs(out_tx: Sender<DataMsg>) -> impl FnMut(DataMsg) + Send 
 /// shape and the same HOME jail as the remote side, so the two panes behave
 /// identically.
 #[tauri::command]
-pub(crate) async fn local_ls(path: String) -> Result<Vec<FsEntry>, String> {
-	tokio::task::spawn_blocking(move || list_dir(&path))
+pub(crate) async fn local_ls(app: tauri::AppHandle, path: String) -> Result<Vec<FsEntry>, String> {
+	let own = crate::util::data_dir(&app);
+	tokio::task::spawn_blocking(move || list_dir(&path, &own))
 		.await
 		.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::sync::atomic::{AtomicBool, Ordering};
+	use std::sync::Arc;
+
+	/// A fresh fake HOME with a document, a per-user config folder and a data folder elsewhere.
+	fn home(name: &str) -> (PathBuf, PathBuf) {
+		let home = std::env::temp_dir().join(format!("pulsar-fs-{name}-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&home);
+		for d in ["docs", ".config/dev.pulsar.app", "custom/data"] {
+			std::fs::create_dir_all(home.join(d)).unwrap();
+		}
+		for f in ["docs/a.txt", ".config/dev.pulsar.app/config.json", "custom/data/identity.key", "custom/b.txt"] {
+			std::fs::write(home.join(f), b"x").unwrap();
+		}
+		let home = std::fs::canonicalize(home).unwrap();
+		let own = home.join("custom").join("data");
+		(home, own)
+	}
+
+	fn names(v: Vec<FsEntry>) -> Vec<String> {
+		v.into_iter().map(|e| e.name).collect()
+	}
+
+	#[test]
+	fn own_folders_are_not_served() {
+		let (home, own) = home("own");
+		assert!(resolve_in(&home, "docs/a.txt", &own).is_some());
+		assert!(resolve_in(&home, "custom/b.txt", &own).is_some());
+		for p in [
+			".config/dev.pulsar.app",
+			".config/dev.pulsar.app/config.json",
+			"docs/../.config/dev.pulsar.app/config.json",
+			"custom/data",
+			"custom/data/identity.key",
+		] {
+			assert!(resolve_in(&home, p, &own).is_none(), "{p}");
+			assert!(list_in(&home, p, &own).is_empty(), "{p}");
+		}
+		assert!(names(list_in(&home, ".config", &own)).is_empty());
+		assert_eq!(names(list_in(&home, "custom", &own)), ["b.txt"]);
+		assert!(is_own(Path::new("/home/a/DEV.Pulsar.App/config.json"), &own));
+		// A data folder that does not exist blocks nothing.
+		assert!(resolve_in(&home, "docs/a.txt", &home.join("none")).is_some());
+		let _ = std::fs::remove_dir_all(&home);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn links_to_own_folders_are_not_served() {
+		use std::os::unix::fs::symlink;
+		let (home, own) = home("links");
+		symlink(&own, home.join("docs/l")).unwrap();
+		symlink(own.join("identity.key"), home.join("docs/k")).unwrap();
+		assert!(resolve_in(&home, "docs/l/identity.key", &own).is_none());
+		assert!(resolve_in(&home, "docs/k", &own).is_none());
+		assert!(list_in(&home, "docs/l", &own).is_empty());
+		// The data dir itself given as a link.
+		symlink(&own, home.join("link")).unwrap();
+		assert!(resolve_in(&home, "custom/data/identity.key", &home.join("link")).is_none());
+		let _ = std::fs::remove_dir_all(&home);
+	}
+
+	/// Without control both requests get the refusal reply; with it back they work again.
+	#[tokio::test]
+	async fn requests_need_control() {
+		let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+		let on = Arc::new(AtomicBool::new(false));
+		let on_ = on.clone();
+		let mut fs = make_on_fs(tx, PathBuf::from("/nonexistent"), move || on_.load(Ordering::SeqCst));
+		fs(DataMsg::FsList { path: String::new() });
+		let Some(DataMsg::FsEntries { entries, .. }) = rx.recv().await else { panic!("no reply") };
+		assert!(entries.is_empty());
+		// A file that could be served, when this HOME has one.
+		let real = list_dir("", Path::new("/nonexistent")).into_iter().find(|e| !e.dir && e.size > 0);
+		fs(DataMsg::FsGet { path: real.map_or("x".into(), |e| e.name) });
+		assert!(matches!(rx.recv().await, Some(DataMsg::FileBegin { size: 0, chunks: 1, .. })));
+		assert!(matches!(rx.recv().await, Some(DataMsg::FileEnd { .. })));
+		on.store(true, Ordering::SeqCst);
+		let want = list_dir("", Path::new("/nonexistent")).len();
+		fs(DataMsg::FsList { path: String::new() });
+		let Some(DataMsg::FsEntries { entries, .. }) = rx.recv().await else { panic!("no reply") };
+		assert_eq!(entries.is_empty(), want == 0);
+	}
+
+	/// Losing control stops a transfer that is under way.
+	#[tokio::test]
+	async fn a_transfer_stops_when_control_is_taken() {
+		let (home, _) = home("stop");
+		let f = home.join("big");
+		std::fs::write(&f, vec![1u8; CHUNK * 50]).unwrap();
+		let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+		let asked = std::sync::atomic::AtomicU32::new(0);
+		let sent = stream_file(&tx, &f, &|| asked.fetch_add(1, Ordering::SeqCst) < 3).await;
+		assert!(sent.is_none());
+		drop(tx);
+		let mut chunks = 0;
+		while let Some(m) = rx.recv().await {
+			match m {
+				DataMsg::FileChunk { .. } => chunks += 1,
+				DataMsg::FileEnd { .. } => panic!("the transfer finished"),
+				_ => {}
+			}
+		}
+		assert_eq!(chunks, 3);
+		let _ = std::fs::remove_dir_all(&home);
+	}
 }

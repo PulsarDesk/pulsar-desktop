@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 
 use pulsar_core::service::{
 	need_password, need_totp, recv_client_auth, recv_host_auth, recv_totp, send_auth, send_totp,
-	ClientAuth, Credential, HostAuth, TotpReply,
+	AuthAttempt, ClientAuth, Credential, HostAuth, TotpReply,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
 
+use self::throttle::Secret;
 use crate::events::{AuthPrompt, SessionEvent};
 use crate::state::AppState;
 
@@ -36,11 +37,101 @@ pub(crate) fn secret_eq(a: &str, b: &str) -> bool {
 /// Allow/Deny popup are remotely triggerable, so a hostile peer could spam
 /// attempts or popups. After [`MAX_FAILURES`] wrong passwords the peer is locked
 /// out for [`LOCKOUT`]: further sessions are rejected *without* opening a popup.
-/// Keyed by the peer label (relay id or socket addr) — process-lifetime map, tiny.
+///
+/// Every guess is charged BEFORE it is checked and given back when it was right, so
+/// sessions opened in parallel share one allowance and a client that goes silent has paid.
+/// Counted twice: per [`Source`] ([`begin`]), and per secret across all sources ([`take`]).
 pub(crate) mod throttle {
 	use std::collections::HashMap;
 	use std::sync::{LazyLock, Mutex};
 	use std::time::{Duration, Instant};
+
+	/// The lasting secrets a client can guess at. Each has its own [`take`] budget. (The
+	/// one-time password is long and rotates, see [`note_global_failure`].)
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	pub(crate) enum Secret {
+		/// The connect password (Settings → Security).
+		Password,
+		/// The 2FA code.
+		Totp,
+	}
+
+	impl Secret {
+		/// Wrong guesses all strangers together get before the budget is empty.
+		fn burst(self) -> u32 {
+			match self {
+				Secret::Password => 20,
+				Secret::Totp => 10,
+			}
+		}
+	}
+
+	/// One more guess per this long once a budget is empty: 288 a day. For a 2FA code (three
+	/// of a million are valid at a time) that is under 0.1 % a day, and when an attack stops
+	/// the next guess is at most this far away.
+	const REFILL: Duration = Duration::from_secs(300);
+
+	/// Whom a guess is counted against.
+	#[derive(Clone, Debug)]
+	pub(crate) struct Source {
+		id: String,
+		known: bool,
+	}
+
+	impl Source {
+		/// `known_key`: the client's static key when this host knows the device (paired, or it
+		/// proved the connect password / 2FA before). Such a device has counters of its own, so
+		/// strangers can neither use up its guesses nor lock it out by sharing its address.
+		pub(crate) fn new(peer: &str, known_key: Option<&[u8; 32]>) -> Self {
+			match known_key {
+				Some(k) => Source { id: format!("key {}", crate::pairing::key_hex(k)), known: true },
+				None => Source { id: key(peer), known: false },
+			}
+		}
+	}
+
+	/// What is left of a budget, and when it last grew.
+	struct Budget {
+		left: u32,
+		at: Instant,
+	}
+
+	/// Per secret: one budget for all strangers (`""`), one per known device. An attacker
+	/// gets new relay ids and addresses for free; neither gives a fresh budget.
+	static BUDGETS: LazyLock<Mutex<HashMap<(Secret, String), Budget>>> =
+		LazyLock::new(|| Mutex::new(HashMap::new()));
+
+	fn budget_key(secret: Secret, src: &Source) -> (Secret, String) {
+		(secret, if src.known { src.id.clone() } else { String::new() })
+	}
+
+	/// Pay for one guess at `secret`; false = nothing left, the guess must not be checked.
+	pub(crate) fn take(secret: Secret, src: &Source) -> bool {
+		take_at(secret, src, Instant::now())
+	}
+
+	pub(super) fn take_at(secret: Secret, src: &Source, now: Instant) -> bool {
+		let mut g = BUDGETS.lock().unwrap();
+		let b = g
+			.entry(budget_key(secret, src))
+			.or_insert(Budget { left: secret.burst(), at: now });
+		let steps = (now.saturating_duration_since(b.at).as_secs() / REFILL.as_secs()) as u32;
+		b.left = b.left.saturating_add(steps).min(secret.burst());
+		b.at = if b.left == secret.burst() { now } else { b.at + REFILL * steps };
+		if b.left == 0 {
+			tracing::warn!(?secret, "auth throttle: too many wrong guesses overall — not checking this one");
+			return false;
+		}
+		b.left -= 1;
+		true
+	}
+
+	/// The guess was right: give it back.
+	pub(crate) fn give_back(secret: Secret, src: &Source) {
+		if let Some(b) = BUDGETS.lock().unwrap().get_mut(&budget_key(secret, src)) {
+			b.left = (b.left + 1).min(secret.burst());
+		}
+	}
 
 	const MAX_FAILURES: u32 = 5;
 	const LOCKOUT: Duration = Duration::from_secs(300);
@@ -100,18 +191,25 @@ pub(crate) mod throttle {
 	/// (the ephemeral port looks like just another hextet), so an IPv6 attacker
 	/// never accumulated failures → no lockout. Anything that isn't a real
 	/// socket address (a bare hostname, a relay id) is keyed verbatim.
+	///
+	/// IPv6 is keyed by its /64: one machine can use every address in it.
 	fn key(peer: &str) -> String {
-		if let Ok(sa) = peer.parse::<std::net::SocketAddr>() {
-			return sa.ip().to_string();
+		let Ok(sa) = peer.parse::<std::net::SocketAddr>() else {
+			return peer.to_string();
+		};
+		match sa.ip().to_canonical() {
+			std::net::IpAddr::V4(ip) => ip.to_string(),
+			std::net::IpAddr::V6(ip) => {
+				let s = ip.segments();
+				format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+			}
 		}
-		peer.to_string()
 	}
 
 	/// Remaining lockout, if the peer is currently locked out.
-	pub(crate) fn locked_out(peer: &str) -> Option<Duration> {
-		let peer = key(peer);
+	pub(crate) fn locked_out(src: &Source) -> Option<Duration> {
 		let g = ATTEMPTS.lock().unwrap();
-		let (n, at) = g.get(&peer)?;
+		let (n, at) = g.get(&src.id)?;
 		if *n >= MAX_FAILURES {
 			let end = *at + LOCKOUT;
 			let now = Instant::now();
@@ -122,12 +220,14 @@ pub(crate) mod throttle {
 		None
 	}
 
-	/// Record a wrong-password attempt; returns true when the peer just crossed
-	/// into lockout (callers should stop prompting and deny).
-	pub(crate) fn record_failure(peer: &str) -> bool {
-		let peer = key(peer);
+	/// Start one guess: charge it to `src`. False when `src` is locked out (the guess must
+	/// not be checked). A right guess is given back with [`refund`].
+	pub(crate) fn begin(src: &Source) -> bool {
 		let mut g = ATTEMPTS.lock().unwrap();
-		let e = g.entry(peer).or_insert((0, Instant::now()));
+		if g.len() > 1024 {
+			g.retain(|_, (_, at)| at.elapsed() <= WINDOW);
+		}
+		let e = g.entry(src.id.clone()).or_insert((0, Instant::now()));
 		// Reset the counter if the failure window has expired OR if a previous
 		// lockout has fully elapsed.  Without the second condition a user who
 		// retries exactly once after the 300 s lockout expires — while still
@@ -137,13 +237,21 @@ pub(crate) mod throttle {
 		if e.1.elapsed() > WINDOW || lockout_served {
 			*e = (0, Instant::now());
 		}
+		if e.0 >= MAX_FAILURES {
+			return false;
+		}
 		e.0 += 1;
 		e.1 = Instant::now();
 		if e.0 >= MAX_FAILURES {
-			tracing::warn!(failures = e.0, "auth throttle: peer locked out");
-			true
-		} else {
-			false
+			tracing::warn!(attempts = e.0, "auth throttle: peer locked out unless this guess is right");
+		}
+		true
+	}
+
+	/// The guess [`begin`] charged was right.
+	pub(crate) fn refund(src: &Source) {
+		if let Some(e) = ATTEMPTS.lock().unwrap().get_mut(&src.id) {
+			e.0 = e.0.saturating_sub(1);
 		}
 	}
 
@@ -154,7 +262,7 @@ pub(crate) mod throttle {
 	/// rotation needs a fresh batch of failures).
 	///
 	/// This defeats the relay-id rotation that sidesteps the per-peer
-	/// [`record_failure`] lockout: no matter how many ids an attacker cycles, the
+	/// [`begin`] lockout: no matter how many ids an attacker cycles, the
 	/// OTP they are guessing changes after [`GLOBAL_MAX_FAILURES`] total wrong
 	/// attempts.
 	///
@@ -206,8 +314,8 @@ pub(crate) mod throttle {
 	/// the counter at zero indefinitely, completely disarming the OTP-rotation guard.
 	/// The only intended reset is the 600 s WINDOW elapsed check inside
 	/// [`note_global_failure`]: after that quiet period the counter expires naturally.
-	pub(crate) fn clear(peer: &str) {
-		ATTEMPTS.lock().unwrap().remove(&key(peer));
+	pub(crate) fn clear(src: &Source) {
+		ATTEMPTS.lock().unwrap().remove(&src.id);
 	}
 
 	/// Reset the global failure counter to a clean state (count=0, no prior rotation).
@@ -216,6 +324,59 @@ pub(crate) mod throttle {
 	pub(crate) fn reset_global_for_test() {
 		*GLOBAL_FAILURES.lock().unwrap() = (0, Instant::now(), None);
 	}
+}
+
+/// The result of [`check_password`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PwCheck {
+	/// Right; `fixed` = it was the connect password (else the one-time password, now used up).
+	Accepted { fixed: bool },
+	Wrong,
+	/// This source is locked out: nothing was checked.
+	Locked,
+}
+
+/// Host: check one password attempt against the live one-time password and the connect
+/// password `fixed`, within the [`throttle`] limits. The empty probe ("I have no password
+/// yet") is `Wrong` and costs nothing.
+///
+/// With the connect password's overall budget used up only the one-time password is
+/// checked, so a guest holding a code still gets in; the client sees a wrong password.
+pub(crate) async fn check_password(
+	session: &mut pulsar_core::Session,
+	app: &AppHandle,
+	attempt: AuthAttempt,
+	src: &throttle::Source,
+	fixed: &str,
+) -> PwCheck {
+	if attempt.is_empty() {
+		return PwCheck::Wrong;
+	}
+	if !throttle::begin(src) {
+		return PwCheck::Locked;
+	}
+	let paid = !fixed.is_empty() && throttle::take(Secret::Password, src);
+	let fixed = if paid { fixed } else { "" };
+	// The LIVE one-time password (it may have rotated since the connection began): PAKE for
+	// new clients, plaintext compare for old ones. It is then consumed atomically
+	// (try_consume_otp matches AND rotates in one critical section), so two concurrent
+	// attempts can never both use the same code.
+	let otp = crate::commands::current_otp(app);
+	let cred = attempt.verify(session, &otp, fixed).await;
+	let otp_used = cred == Credential::OneTime && crate::commands::try_consume_otp(app, &otp);
+	if crate::pairing::password_ok(cred, otp_used, !otp.is_empty() || paid) {
+		throttle::refund(src);
+		if paid {
+			throttle::give_back(Secret::Password, src);
+		}
+		return PwCheck::Accepted { fixed: cred == Credential::Fixed };
+	}
+	// Also count it against the source-independent limit of the one-time password: rotate it
+	// after enough TOTAL wrong guesses, whatever ids they came from.
+	if throttle::note_global_failure() {
+		crate::commands::rotate_session_password(app);
+	}
+	PwCheck::Wrong
 }
 
 /// Same-host co-op pre-authorization: once a DEVICE has an authorized live session,
@@ -243,7 +404,8 @@ pub(crate) mod preauth {
 	/// closes (refcount → 0) BEFORE the user picks a game and the LAUNCH opens a second session —
 	/// so the launch would re-prompt for the OTP even though the same device just authed. Remember
 	/// the device for a short window so the connect→fetch→launch flow auths only ONCE.
-	static RECENT: LazyLock<Mutex<HashMap<[u8; 32], Instant>>> =
+	/// The flag: that device may only watch, and so may a follow-up session ([`view_only`]).
+	static RECENT: LazyLock<Mutex<HashMap<[u8; 32], (Instant, bool)>>> =
 		LazyLock::new(|| Mutex::new(HashMap::new()));
 
 	/// How long a successful auth pre-authorizes the SAME device for a follow-up connection.
@@ -261,15 +423,28 @@ pub(crate) mod preauth {
 			.lock()
 			.unwrap()
 			.get(pubkey)
-			.is_some_and(|t| t.elapsed() < RECENT_TTL)
+			.is_some_and(|(t, _)| t.elapsed() < RECENT_TTL)
+	}
+
+	/// Was the device last let in (or put back) without control? The pre-authorization of a
+	/// follow-up session must not hand out more than the host user gave.
+	pub(crate) fn view_only(pubkey: &[u8; 32]) -> bool {
+		RECENT.lock().unwrap().get(pubkey).is_some_and(|(_, v)| *v)
+	}
+
+	/// The host user took control from this device, or gave it.
+	pub(crate) fn set_view_only(pubkey: &[u8; 32], on: bool) {
+		if let Some(e) = RECENT.lock().unwrap().get_mut(pubkey) {
+			e.1 = on;
+		}
 	}
 
 	/// Record that a session for this device became authorized (increment its refcount + stamp
 	/// the recent-auth time so a follow-up connect within [`RECENT_TTL`] skips re-auth).
 	/// Call once per accepted session, AFTER approval.
-	pub(crate) fn add(pubkey: [u8; 32]) {
+	pub(crate) fn add(pubkey: [u8; 32], view_only: bool) {
 		*PREAUTHED.lock().unwrap().entry(pubkey).or_insert(0) += 1;
-		RECENT.lock().unwrap().insert(pubkey, Instant::now());
+		RECENT.lock().unwrap().insert(pubkey, (Instant::now(), view_only));
 	}
 
 	/// Drop one authorized session for this device (decrement; remove the entry at 0).
@@ -504,13 +679,12 @@ pub(crate) async fn respond_request(
 	Ok(())
 }
 
-/// Result of [`race_host_auth`]: whether the connection was approved, and (when
-/// approved by a password) whether that password was the single-use ONE-TIME
-/// password — the caller rotates the OTP in that case, but never for the
-/// reusable persistent connect password or a passwordless Allow.
+/// Result of [`race_host_auth`]: whether the connection was approved, and how.
 pub(crate) struct RaceOutcome {
 	pub approved: bool,
-	pub matched_one_time: bool,
+	/// The connect password let it in (not the one-time password, which is already used up
+	/// and rotated here, nor a passwordless Allow).
+	pub fixed_password: bool,
 	/// The operator picked "Allow view-only" — the session is accepted but starts
 	/// with control revoked. False for every non-popup path (password, auto-allow).
 	pub view_only: bool,
@@ -522,16 +696,15 @@ pub(crate) struct RaceOutcome {
 /// Host: open the Allow/Deny popup AND, at the same time, race it against a correct
 /// password arriving over the session. Accept on whichever lands first — so the
 /// host can approve passwordlessly while the client is still being asked for one.
-/// `one_time_pw` is the rotating session password (may be empty); a password match
-/// against it sets [`RaceOutcome::matched_one_time`] so the caller can rotate it.
+/// `custom_pw` is the persistent connect password (Settings → Security; may be empty).
 pub(crate) async fn race_host_auth(
 	session: &mut pulsar_core::Session,
 	app: &AppHandle,
 	pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<AuthDecision>>>>,
 	next_req: &Arc<AtomicU64>,
 	peer: &str,
-	accepted_pws: &[String],
-	one_time_pw: &str,
+	src: &throttle::Source,
+	custom_pw: &str,
 	peer_key: Option<&[u8; 32]>,
 ) -> RaceOutcome {
 	// Cap concurrent popups: an id-cycling attacker opens a fresh connection on
@@ -544,7 +717,7 @@ pub(crate) async fn race_host_auth(
 			limit = MAX_CONCURRENT_POPUPS,
 			"auth: concurrent popup cap reached — denying without opening a new window"
 		);
-		return RaceOutcome { approved: false, matched_one_time: false, view_only: false, by_operator: false };
+		return RaceOutcome { approved: false, fixed_password: false, view_only: false, by_operator: false };
 	}
 
 	let id = next_req.fetch_add(1, Ordering::SeqCst);
@@ -582,8 +755,7 @@ pub(crate) async fn race_host_auth(
 	let absolute_deadline = tokio::time::sleep(MAX_TOTAL);
 	tokio::pin!(absolute_deadline);
 
-	// (approved, matched_one_time): a passwordless Allow never rotates the OTP, a
-	// password match reports whether it was the single-use OTP vs the reusable one.
+	// (approved, fixed_password, view_only, by_operator)
 	let result: (bool, bool, bool, bool) = loop {
 		tokio::select! {
 			biased;
@@ -610,54 +782,14 @@ pub(crate) async fn race_host_auth(
 						idle_deadline.as_mut().reset(tokio::time::Instant::now() + IDLE);
 						// Either the rotating one-time password or the persistent
 						// connect password (Settings → Security) unlocks the session.
-						// Reusable persistent connect password (Settings → Security):
-						// a snapshot compare is fine since it is NEVER rotated. Exclude
-						// the OTP snapshot (`one_time_pw`) here — the OTP is consumed
-						// atomically below against the LIVE store.
-						let custom = accepted_pws
-							.iter()
-							.find(|a| !a.is_empty() && a.as_str() != one_time_pw)
-							.cloned()
-							.unwrap_or_default();
-						// Verify against the LIVE one-time password (it may have rotated
-						// since the race started) — PAKE for new clients, plaintext compare
-						// for old ones.
-						let live_otp = crate::commands::current_otp(app);
-						let empty = attempt.is_empty();
-						match attempt.verify(session, &live_otp, &custom).await {
-							Credential::Fixed => break (true, false, false, false),
-							// One-time password: consume atomically against the LIVE store
-							// (try_consume_otp matches AND rotates in one critical section),
-							// so two concurrent race tasks can never both consume the same
-							// code. It rotates internally → matched_one_time=false so the
-							// caller does NOT rotate again.
-							Credential::OneTime if crate::commands::try_consume_otp(app, &live_otp) => {
-								break (true, false, false, false);
+						// The connect password is a snapshot: it is never rotated.
+						match check_password(session, app, attempt, src, custom_pw).await {
+							PwCheck::Accepted { fixed } => break (true, fixed, false, false),
+							PwCheck::Locked => break (false, false, false, false),
+							PwCheck::Wrong if throttle::locked_out(src).is_some() => {
+								break (false, false, false, false);
 							}
-							_ => {}
-						}
-						// Wrong: only count non-empty submissions. An empty pw is the
-						// client's automatic "I have no password yet" probe — the same
-						// no-op the up-front path skips (host.rs). Counting it would
-						// let any peer drive per-peer + global throttle counters for
-						// free by spamming empty Auth frames, and would burn a
-						// legitimate user's attempt for accidentally submitting an empty
-						// field (asymmetric with the deliberate up-front empty-skip).
-						let locked = if !empty {
-							let locked = throttle::record_failure(peer);
-							// Also count it against the source-independent global limit:
-							// a relay attacker who cycles ids gets a fresh per-peer bucket
-							// each time, so the per-peer lockout alone can't stop sustained
-							// guessing — rotate the OTP after enough TOTAL wrong guesses.
-							if throttle::note_global_failure() {
-								crate::commands::rotate_session_password(app);
-							}
-							locked
-						} else {
-							false
-						};
-						if locked {
-							break (false, false, false, false);
+							PwCheck::Wrong => {}
 						}
 						let _ = need_password(session).await; // wrong → ask client to retry
 					}
@@ -680,7 +812,7 @@ pub(crate) async fn race_host_auth(
 	close_approval_window(app, id);
 	RaceOutcome {
 		approved: result.0,
-		matched_one_time: result.1,
+		fixed_password: result.1,
 		view_only: result.2,
 		by_operator: result.3,
 	}
@@ -895,10 +1027,15 @@ const TOTP_MAX_TRIES: u32 = 5;
 
 /// Host: the second factor. Called when a connection passed the password (or unattended
 /// access let it in) and this host has a 2FA secret. Asks the client for the current
-/// authenticator code and checks it; wrong codes count against the same per-peer throttle
-/// as wrong passwords. A client too old to answer is refused (it would otherwise wait on
+/// authenticator code and checks it; wrong codes count against the same per-source throttle
+/// as wrong passwords, and against the 2FA budget of all sources. A client too old to answer is refused (it would otherwise wait on
 /// a message it cannot read). Returns whether the code was right.
-pub(crate) async fn host_totp(session: &mut pulsar_core::Session, secret: &str, peer: &str) -> bool {
+pub(crate) async fn host_totp(
+	session: &mut pulsar_core::Session,
+	secret: &str,
+	peer: &str,
+	src: &throttle::Source,
+) -> bool {
 	if !session.peer_supports_totp().await {
 		tracing::info!(%peer, "2FA: client too old to answer the TOTP challenge — rejecting");
 		return false;
@@ -916,15 +1053,17 @@ pub(crate) async fn host_totp(session: &mut pulsar_core::Session, secret: &str, 
 		};
 		match reply {
 			TotpReply::Code(code) => {
-				if throttle::locked_out(peer).is_some() {
-					tracing::warn!(%peer, "2FA: peer throttled — rejecting");
+				// Before looking at the code: the answer is the same for a right one.
+				if !throttle::begin(src) || !throttle::take(Secret::Totp, src) {
+					tracing::warn!(%peer, "2FA: throttled — rejecting");
 					return false;
 				}
 				if pulsar_core::totp::code_valid_now(secret, &code) {
 					tracing::info!(%peer, "2FA: code accepted");
+					throttle::refund(src);
+					throttle::give_back(Secret::Totp, src);
 					return true;
 				}
-				throttle::record_failure(peer);
 				wrong += 1;
 				tracing::info!(%peer, wrong, "2FA: wrong code");
 				if wrong >= TOTP_MAX_TRIES {
@@ -954,8 +1093,9 @@ const PROMPT_PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(3
 /// Unit tests for the throttle module.
 #[cfg(test)]
 mod tests {
-	use super::throttle;
+	use super::throttle::{self, Secret, Source};
 	use std::sync::Mutex;
+	use std::time::{Duration, Instant};
 
 	/// Serializes the two global-counter tests so they don't race on
 	/// `GLOBAL_FAILURES` (a process-global static).  Per-peer tests do not need
@@ -981,7 +1121,7 @@ mod tests {
 		for i in 0..19u32 {
 			// Simulate a legitimate user getting approved between every two guesses.
 			if i % 2 == 0 {
-				throttle::clear(&format!("legit-peer-{i}"));
+				throttle::clear(&Source::new(&format!("legit-peer-{i}"), None));
 			}
 			// Wrong guess from an attacker cycling ids.
 			if throttle::note_global_failure() {
@@ -1028,16 +1168,100 @@ mod tests {
 	/// attempt counter (this is the intended behaviour — not a regression).
 	#[test]
 	fn clear_resets_per_peer_counter() {
-		let peer = "per-peer-clear-test";
+		let peer = &Source::new("per-peer-clear-test", None);
 		// Record some failures for the peer.
-		throttle::record_failure(peer);
-		throttle::record_failure(peer);
+		assert!(throttle::begin(peer));
+		assert!(throttle::begin(peer));
 		// Should not be locked out yet (threshold is 5).
 		assert!(throttle::locked_out(peer).is_none());
 		// Clearing removes the entry.
 		throttle::clear(peer);
 		// After clear, locked_out returns None (no entry).
 		assert!(throttle::locked_out(peer).is_none());
+	}
+
+	/// Attempts are charged when they start: sessions opened together share the allowance,
+	/// and a right one is given back.
+	#[test]
+	fn parallel_attempts_share_one_allowance() {
+		let src = &Source::new("parallel-attempts-test", None);
+		let started = (0..20).filter(|_| throttle::begin(src)).count();
+		assert_eq!(started, 5);
+		assert!(throttle::locked_out(src).is_some());
+		throttle::refund(src);
+		assert!(throttle::locked_out(src).is_none());
+		assert!(throttle::begin(src));
+	}
+
+	/// A new port or another address of the same IPv6 /64 is the same source.
+	#[test]
+	fn sources_group_addresses() {
+		let begin = |p: &str| throttle::begin(&Source::new(p, None));
+		for i in 0..5 {
+			assert!(begin(&format!("[2001:db8:1:2::{i}]:900{i}")));
+			assert!(begin(&format!("203.0.113.7:900{i}")));
+		}
+		assert!(!begin("[2001:db8:1:2:ffff::1]:9000"));
+		assert!(begin("[2001:db8:1:3::1]:9000"));
+		assert!(!begin("[::ffff:203.0.113.7]:9000"));
+		assert!(begin("203.0.113.8:9000"));
+	}
+
+	/// New relay ids do not give fresh guesses, a known device keeps its own, and an empty
+	/// budget grows back (never a permanent lockout). The only test on the strangers' budget.
+	#[test]
+	fn strangers_share_a_budget_and_known_devices_do_not() {
+		let now = Instant::now();
+		let owner = &Source::new("482 913 056", Some(&[7; 32]));
+		for (secret, burst) in [(Secret::Totp, 10), (Secret::Password, 20)] {
+			let stranger = |i: u32, at| throttle::take_at(secret, &Source::new(&format!("id {i}"), None), at);
+			assert_eq!((0..1000).filter(|i| stranger(*i, now)).count(), burst);
+			assert!(throttle::take_at(secret, owner, now));
+			throttle::give_back(secret, owner);
+			// One more per 5 minutes, up to the burst again.
+			assert!(!stranger(1, now + Duration::from_secs(299)));
+			assert!(stranger(2, now + Duration::from_secs(300)));
+			assert!(!stranger(3, now + Duration::from_secs(599)));
+			assert!(stranger(4, now + Duration::from_secs(600)));
+			let later = now + Duration::from_secs(86_400);
+			assert_eq!((0..1000).filter(|i| stranger(*i, later)).count(), burst);
+			// The known device's budget is bounded too.
+			assert_eq!((0..1000).filter(|_| throttle::take_at(secret, owner, now)).count(), burst);
+		}
+		// A right guess is given back.
+		let guest = &Source::new("guest", Some(&[8; 32]));
+		for _ in 0..50 {
+			assert!(throttle::take_at(Secret::Totp, guest, now));
+			throttle::give_back(Secret::Totp, guest);
+		}
+	}
+
+	/// A known device's lockout does not depend on what others do under its address.
+	#[test]
+	fn known_device_is_not_locked_out_by_its_address() {
+		let peer = "198.51.100.4:9000";
+		for _ in 0..5 {
+			throttle::begin(&Source::new(peer, None));
+		}
+		assert!(throttle::locked_out(&Source::new(peer, None)).is_some());
+		assert!(throttle::begin(&Source::new(peer, Some(&[9; 32]))));
+	}
+
+	/// A follow-up session of a device let in without control starts without control.
+	#[test]
+	fn preauth_remembers_view_only() {
+		use super::preauth;
+		let key = [42; 32];
+		preauth::add(key, true);
+		assert!(preauth::is_authorized(&key) && preauth::view_only(&key));
+		preauth::remove(&key);
+		assert!(preauth::is_authorized(&key) && preauth::view_only(&key));
+		preauth::set_view_only(&key, false);
+		assert!(!preauth::view_only(&key));
+		preauth::set_view_only(&key, true);
+		assert!(preauth::view_only(&key));
+		preauth::forget_recent(&key);
+		assert!(!preauth::is_authorized(&key));
 	}
 }
 
