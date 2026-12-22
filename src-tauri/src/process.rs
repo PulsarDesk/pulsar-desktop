@@ -330,33 +330,52 @@ pub fn probe_ddagrab_zerocopy(ffmpeg: &str) -> bool {
 /// Run a one-frame probe command, treating "still running after 15s" as a failure:
 /// a probe ffmpeg that crashed into a (suppressed) WER report or wedged a broken
 /// driver would otherwise block startup caps probing forever.
-fn probe_ok(mut cmd: std::process::Command) -> bool {
-	let Ok(mut child) = cmd.spawn() else {
-		return false;
-	};
+fn probe_ok(cmd: std::process::Command) -> bool {
+	probe_run(cmd, Some(std::time::Duration::from_secs(15))).is_ok()
+}
+
+/// [`probe_ok`] with the reason of a failure, for the hardware report: the first line the
+/// probe wrote to stderr (when `cmd` pipes it), else how it ended. `limit: None` = wait as long
+/// as the probe runs.
+fn probe_run(mut cmd: std::process::Command, limit: Option<std::time::Duration>) -> Result<(), String> {
+	let mut child = cmd.spawn().map_err(|e| format!("did not start: {}", e.kind()))?;
+	// Read on its own thread, so a talkative probe never blocks on a full pipe. Never joined: a
+	// child stuck in a driver (or a helper it left behind) can hold the pipe open.
+	let (tx, rx) = std::sync::mpsc::channel();
+	if let Some(mut pipe) = child.stderr.take() {
+		std::thread::spawn(move || {
+			let mut text = Vec::new();
+			let _ = std::io::Read::read_to_end(&mut pipe, &mut text);
+			let _ = tx.send(String::from_utf8_lossy(&text).into_owned());
+		});
+	}
 	// Assign the probe child to the Windows Job Object so it dies with Pulsar on
 	// abnormal exit (crash / taskkill), honouring job.rs's "assign every spawned
 	// child" invariant.  spawn_tracked / spawn_encode_with_fallback already do this;
 	// probes previously did not, leaving an orphaned ffmpeg.exe on abnormal exit.
 	#[cfg(windows)]
 	crate::job::assign(&child);
-	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+	let started = std::time::Instant::now();
 	loop {
 		match child.try_wait() {
-			Ok(Some(st)) => return st.success(),
+			Ok(Some(st)) if st.success() => return Ok(()),
+			Ok(Some(st)) => {
+				let text = rx.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or_default();
+				return Err(crate::hw_report::journal::why(&text).unwrap_or_else(|| format!("ended with {st}")));
+			}
 			Ok(None) => {
-				if std::time::Instant::now() >= deadline {
+				if let Some(limit) = limit.filter(|l| started.elapsed() >= *l) {
 					let _ = child.kill();
 					// Reap it elsewhere: a probe stuck in a driver can't die until the call
 					// returns, and waiting here would hold the whole caps probe again.
 					std::thread::spawn(move || {
 						let _ = child.wait();
 					});
-					return false;
+					return Err(format!("no answer within {} s (GPU driver busy?)", limit.as_secs()));
 				}
 				std::thread::sleep(std::time::Duration::from_millis(50));
 			}
-			Err(_) => return false,
+			Err(e) => return Err(format!("could not be watched: {}", e.kind())),
 		}
 	}
 }
@@ -479,15 +498,23 @@ fn gst_probe(enc: pipeline::gst::GstEncoder, codec: VCodec) -> Option<GstStack> 
 	if let Some(&hit) = cache.lock().unwrap().get(&(enc, codec)) {
 		return hit;
 	}
-	let probe = |inspect: std::process::Command, launch: std::process::Command| {
-		enc.element(codec).is_some_and(|el| {
-			gst_element_exists(inspect, el)
-				&& gst::encoder_fragment(enc, codec, 4000, 30)
-					.is_some_and(|frag| probe_gst_pipeline(launch, &gst::probe_pipeline(&frag)))
-		})
+	// Each stack's result goes to the hardware report too, with the reason of a failure.
+	let probe = |stack: &str, inspect: std::process::Command, launch: std::process::Command| {
+		let run = || {
+			let el = enc.element(codec).ok_or("no element for this codec")?;
+			if !gst_element_exists(inspect, el) {
+				return Err("GStreamer element not installed".to_string());
+			}
+			let frag = gst::encoder_fragment(enc, codec, 4000, 30).ok_or("no pipeline for this codec")?;
+			probe_gst_pipeline(launch, &gst::probe_pipeline(&frag))
+		};
+		let res = run();
+		crate::hw_report::journal::note_result(gst_report_family(enc), &format!("GStreamer {stack}"), codec.wire_id(), &res);
+		res.is_ok()
 	};
 	let system = || {
 		probe(
+			"system",
 			system_gst_tool("gst-inspect-1.0"),
 			system_gst_tool(gst_launch_bin()),
 		)
@@ -497,7 +524,7 @@ fn gst_probe(enc: pipeline::gst::GstEncoder, codec: VCodec) -> Option<GstStack> 
 		bundled_gst_tool("gst-launch-1.0"),
 	) {
 		(Some(inspect), Some(launch)) => {
-			if probe(inspect, launch) {
+			if probe("bundled", inspect, launch) {
 				Some(GstStack::Default)
 			} else if system() {
 				Some(GstStack::System)
@@ -510,6 +537,18 @@ fn gst_probe(enc: pipeline::gst::GstEncoder, codec: VCodec) -> Option<GstStack> 
 	tracing::info!(?enc, ?codec, ?res, "gst encoder probe");
 	cache.lock().unwrap().insert((enc, codec), res);
 	res
+}
+
+/// The family as the hardware report names it: the wire id, and for VA-API which of the two
+/// plugins (they share the id but fail for different reasons).
+#[cfg(target_os = "linux")]
+fn gst_report_family(enc: pipeline::gst::GstEncoder) -> &'static str {
+	use pipeline::gst::GstEncoder;
+	match enc {
+		GstEncoder::Va => "vaapi, va plugin",
+		GstEncoder::Vaapi => "vaapi, vaapi plugin",
+		other => other.wire_id(),
+	}
 }
 
 /// Pick a (family, codec) from the validated gst set: an explicit wire-id request
@@ -577,12 +616,16 @@ pub fn kms_encode_ok(enc: pipeline::gst::GstEncoder, codec: VCodec) -> bool {
 	if let Some(&hit) = cache.lock().unwrap().get(&(enc, codec)) {
 		return hit;
 	}
-	let ok = pipeline::gst::encoder_fragment(enc, codec, 4000, 30).is_some_and(|frag| {
-		probe_gst_pipeline(
-			system_gst_tool(gst_launch_bin()),
-			&pipeline::gst::kms_probe_pipeline(&frag),
-		)
-	});
+	let res = pipeline::gst::encoder_fragment(enc, codec, 4000, 30)
+		.ok_or_else(|| "no pipeline for this codec".to_string())
+		.and_then(|frag| {
+			probe_gst_pipeline(
+				system_gst_tool(gst_launch_bin()),
+				&pipeline::gst::kms_probe_pipeline(&frag),
+			)
+		});
+	crate::hw_report::journal::note_result(gst_report_family(enc), "GStreamer KMS zero-copy", codec.wire_id(), &res);
+	let ok = res.is_ok();
 	tracing::info!(?enc, ?codec, ok, "kms zero-copy probe");
 	cache.lock().unwrap().insert((enc, codec), ok);
 	ok
@@ -635,13 +678,15 @@ fn gst_tool(name: &str) -> std::process::Command {
 
 #[cfg(target_os = "linux")]
 fn gst_available() -> bool {
-	gst_tool("gst-launch-1.0")
+	let version = gst_tool("gst-launch-1.0")
 		.arg("--version")
-		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::null())
-		.status()
-		.map(|st| st.success())
-		.unwrap_or(false)
+		.output()
+		.ok()
+		.filter(|o| o.status.success())
+		.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+	crate::hw_report::journal::note_gstreamer(version.as_deref(), bundled_gst_tool("gst-launch-1.0").is_some());
+	version.is_some()
 }
 
 #[cfg(target_os = "linux")]
@@ -659,11 +704,11 @@ fn gst_element_exists(mut inspect: std::process::Command, element: &str) -> bool
 }
 
 #[cfg(target_os = "linux")]
-fn probe_gst_pipeline(mut cmd: std::process::Command, pipeline: &str) -> bool {
+fn probe_gst_pipeline(mut cmd: std::process::Command, pipeline: &str) -> Result<(), String> {
 	cmd.arg("-q").args(pipeline.split_whitespace());
 	cmd.stdout(std::process::Stdio::null());
-	cmd.stderr(std::process::Stdio::null());
-	cmd.status().map(|st| st.success()).unwrap_or(false)
+	cmd.stderr(std::process::Stdio::piped());
+	probe_run(cmd, None)
 }
 
 /// Sunshine-style runtime VALIDATION of one encoder+codec: actually encode a single
@@ -687,17 +732,23 @@ fn probe_encoder_codec(
 	if let Some(&hit) = cache.lock().unwrap().get(&key) {
 		return hit;
 	}
-	let ok = match pipeline::probe_command(encoder, codec, vaapi_device) {
+	let res = match pipeline::probe_command(encoder, codec, vaapi_device) {
 		Some((_, args)) => {
 			let mut cmd = std::process::Command::new(ffmpeg);
 			cmd.args(&args);
 			no_window(&mut cmd);
 			cmd.stdout(std::process::Stdio::null());
-			cmd.stderr(std::process::Stdio::null());
-			probe_ok(cmd)
+			cmd.stderr(std::process::Stdio::piped());
+			probe_run(cmd, Some(std::time::Duration::from_secs(15)))
 		}
-		None => false,
+		None => Err("no encoder for this codec".into()),
 	};
+	let backend = match key.2.rsplit('/').next() {
+		Some(node) if !node.is_empty() => format!("ffmpeg, {node}"),
+		_ => "ffmpeg".to_string(),
+	};
+	crate::hw_report::journal::note_result(encoder_wire_id(encoder), &backend, codec.wire_id(), &res);
+	let ok = res.is_ok();
 	cache.lock().unwrap().insert(key, ok);
 	ok
 }
@@ -754,6 +805,10 @@ pub fn validated_codecs(ffmpeg: &str, encoder: HwEncoder, vaapi_device: &str) ->
 	#[cfg(windows)]
 	if encoder == HwEncoder::Qsv && !pulsar_capture::gpu_vendors().contains(&VENDOR_INTEL) {
 		tracing::debug!("encoder probe: qsv skipped — no Intel GPU");
+		for c in encoder.all_codecs() {
+			let why = crate::hw_report::Outcome::Skipped("no Intel GPU".into());
+			crate::hw_report::journal::note(encoder_wire_id(encoder), "ffmpeg", c.wire_id(), why);
+		}
 		return Vec::new();
 	}
 	let listed = encoder.available_codecs(&encoders_text(ffmpeg));
@@ -764,10 +819,15 @@ pub fn validated_codecs(ffmpeg: &str, encoder: HwEncoder, vaapi_device: &str) ->
 		// intervals < 4 ms, 18 % > 29 ms at 1080p60, measured 2026-11-15) and no AV1 session
 		// ran on it yet. H.264 / HEVC are. `PULSAR_MF_AV1=1` offers it.
 		.filter(|&c| {
-			!(cfg!(windows)
+			let off = cfg!(windows)
 				&& encoder == HwEncoder::MediaFoundation
 				&& c == VCodec::Av1
-				&& std::env::var("PULSAR_MF_AV1").map(|v| v != "1").unwrap_or(true))
+				&& std::env::var("PULSAR_MF_AV1").map(|v| v != "1").unwrap_or(true);
+			if off {
+				let why = crate::hw_report::Outcome::Skipped("Pulsar does not use it, and testing it can crash some PCs".into());
+				crate::hw_report::journal::note(encoder_wire_id(encoder), "ffmpeg", c.wire_id(), why);
+			}
+			!off
 		})
 		.filter(|&c| probe_encoder_codec(ffmpeg, encoder, c, vaapi_device))
 		.collect()
@@ -876,6 +936,21 @@ mod nv {
 		}
 	}
 
+	/// The probe's answer for the hardware report: a codec that is not in `codecs` failed, for
+	/// `error` or because this GPU does not have it.
+	pub(super) fn report(codecs: &[pulsar_capture::Codec], error: Option<&str>) {
+		use pulsar_capture::Codec::{Av1, H264, H265};
+		let why = match error {
+			Some(e) => e,
+			None if codecs.is_empty() => "NVENC reported no codec",
+			None => "not supported by this GPU",
+		};
+		for c in [H264, H265, Av1] {
+			let res = if codecs.contains(&c) { Ok(()) } else { Err(why.to_string()) };
+			crate::hw_report::journal::note_result("nvenc", "NVENC SDK", name(c), &res);
+		}
+	}
+
 	/// `h264,h265` → codecs (unknown names dropped).
 	pub(super) fn parse(list: &str) -> Vec<pulsar_capture::Codec> {
 		list.split(',')
@@ -947,8 +1022,10 @@ pub fn nvenc_report_stall(why: &str) -> bool {
 #[cfg(windows)]
 fn spawn_nvenc_probe(t0: std::time::Instant, retry: u32) -> std::sync::mpsc::Receiver<Vec<pulsar_capture::Codec>> {
 	tracing::info!("encoder probe: nvenc (child process) started");
-	let parse = |out: &str| -> Vec<pulsar_capture::Codec> {
-		out.lines().find_map(|l| l.strip_prefix("nvenc ")).map(nv::parse).unwrap_or_default()
+	// (codecs, why there are none)
+	let parse = |out: &str| -> (Vec<pulsar_capture::Codec>, Option<String>) {
+		let codecs = out.lines().find_map(|l| l.strip_prefix("nvenc ")).map(nv::parse).unwrap_or_default();
+		(codecs, out.lines().find_map(|l| l.strip_prefix("nvenc-error ")).map(str::to_string))
 	};
 	let (tx, rx) = std::sync::mpsc::channel();
 	let spawned = std::env::current_exe().and_then(|exe| {
@@ -971,10 +1048,11 @@ fn spawn_nvenc_probe(t0: std::time::Instant, retry: u32) -> std::sync::mpsc::Rec
 		crate::job::assign(c);
 	}
 	std::thread::spawn(move || {
-		let codecs = match child {
+		let (codecs, error) = match child {
 			Some(c) => c.wait_with_output().map(|o| parse(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default(),
-			None => pulsar_capture::nvenc_codecs().to_vec(),
+			None => (pulsar_capture::nvenc_codecs().to_vec(), pulsar_capture::nvenc_error().map(str::to_string)),
 		};
+		nv::report(&codecs, error.as_deref());
 		let took = t0.elapsed();
 		let late = took > nv::DEADLINE;
 		tracing::info!(ms = took.as_millis() as u64, ?codecs, late, "encoder probe: nvenc done");
@@ -1027,6 +1105,7 @@ pub fn nvenc_codecs_isolated() -> Vec<pulsar_capture::Codec> {
 				ms = nv::DEADLINE.as_millis() as u64,
 				"encoder probe: nvenc did not answer in time (driver busy?) — unavailable until it does"
 			);
+			nv::report(&[], Some(&format!("the NVIDIA driver did not answer within {} s", nv::DEADLINE.as_secs())));
 			Vec::new()
 		}
 	}
@@ -2186,6 +2265,43 @@ fn window_number(w: &tauri::WebviewWindow) -> Option<u64> {
 		rx.recv_timeout(std::time::Duration::from_secs(2)).ok()?
 	};
 	(n > 0).then_some(n as u64)
+}
+
+/// Shell one-liners stand in for ffmpeg / gst-launch: no encoder runs here.
+#[cfg(test)]
+mod probe_run_tests {
+	use super::probe_run;
+	use std::process::{Command, Stdio};
+	use std::time::{Duration, Instant};
+
+	fn shell(windows: &str, unix: &str) -> Command {
+		let mut c = if cfg!(windows) { Command::new("cmd") } else { Command::new("sh") };
+		c.args(if cfg!(windows) { ["/C", windows] } else { ["-c", unix] });
+		c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+		c
+	}
+
+	#[test]
+	fn a_failed_probe_gives_its_first_error_line() {
+		let c = shell("echo no such encoder 1>&2 & echo more 1>&2 & exit 1", "echo no such encoder >&2; echo more >&2; exit 1");
+		assert_eq!(probe_run(c, Some(Duration::from_secs(15))).unwrap_err().trim(), "no such encoder");
+	}
+
+	#[test]
+	fn a_working_probe_and_a_silent_failure() {
+		// Warnings do not make a probe fail.
+		assert_eq!(probe_run(shell("echo hm 1>&2 & exit 0", "echo hm >&2"), None), Ok(()));
+		assert!(probe_run(shell("exit 3", "exit 3"), None).unwrap_err().contains('3'));
+		assert!(probe_run(Command::new("pulsar-no-such-tool"), None).unwrap_err().starts_with("did not start"));
+	}
+
+	#[test]
+	fn a_stuck_probe_is_left_after_the_limit() {
+		let started = Instant::now();
+		let c = shell("ping -n 6 127.0.0.1", "sleep 5");
+		assert!(probe_run(c, Some(Duration::from_secs(1))).unwrap_err().starts_with("no answer within 1 s"));
+		assert!(started.elapsed() < Duration::from_secs(4));
+	}
 }
 
 #[cfg(test)]

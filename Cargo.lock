@@ -5360,6 +5360,7 @@ dependencies = [
  "pulsar-prio",
  "pulsar-relay",
  "pulsar-sysagent",
+ "regex",
  "rfd",
  "sdl3-sys",
  "serde",

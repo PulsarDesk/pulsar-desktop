@@ -34,6 +34,9 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
+# hw_report/scrub.rs: takes names, paths and addresses out of the hardware report (already in
+# the tree through tauri).
+regex = "1"
 # Local wall-clock time for the replay clip / screenshot file names (replay.rs). Already in the
 # lock (tauri / iana-time-zone pull it in); `clock` = `Local::now()`.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

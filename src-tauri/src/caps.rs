@@ -339,17 +339,30 @@ fn probe_decoders(app: &AppHandle, platform: &str) -> Vec<DecoderCap> {
 				// Bounded: a renderer probe that hangs (a wedged decoder init) must not hold the
 				// whole caps probe forever.
 				let out = output_within(cmd, std::time::Duration::from_secs(15));
-				let Ok(out) = out else {
-					// Renderer missing: software ffmpeg decode still exists inside it when
-					// present; report nothing rather than guessing.
-					return probe_unavailable(platform);
+				let out = match out {
+					Ok(out) => out,
+					Err(e) => {
+						let why = match e.kind() {
+							std::io::ErrorKind::TimedOut => "no answer within 15 s (GPU driver busy?)".to_string(),
+							k => format!("the renderer did not start: {k}"),
+						};
+						crate::hw_report::journal::note_decoder_probe(Some(why));
+						// Renderer missing: software ffmpeg decode still exists inside it when
+						// present; report nothing rather than guessing.
+						return probe_unavailable(platform);
+					}
 				};
+				if !out.status.success() {
+					tracing::warn!(status = %out.status, "caps probe: renderer probe ended with an error");
+				}
 				String::from_utf8_lossy(&out.stdout).into_owned()
 			}
 		};
 		let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+			crate::hw_report::journal::note_decoder_probe(Some("the renderer gave no readable answer".into()));
 			return probe_unavailable(platform);
 		};
+		crate::hw_report::journal::note_decoder_probe(None);
 		parsed
 			.as_array()
 			.map(|arr| {

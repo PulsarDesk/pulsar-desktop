@@ -824,15 +824,15 @@ pub(crate) mod other {
 }
 
 #[cfg(windows)]
-mod winreg {
+pub(crate) mod winreg {
 	use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 	use windows_sys::Win32::System::Registry::{
 		RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-		KEY_READ, RRF_RT_REG_SZ,
+		KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 	};
 
 	#[derive(Clone)]
-	pub(super) enum Hive {
+	pub(crate) enum Hive {
 		User,
 		Machine,
 	}
@@ -847,7 +847,7 @@ mod winreg {
 	}
 
 	/// A REG_SZ value, or None.
-	pub(super) fn string(h: Hive, key: &str, value: &str) -> Option<String> {
+	pub(crate) fn string(h: Hive, key: &str, value: &str) -> Option<String> {
 		let (k, v) = (wide(key), wide(value));
 		let mut buf = vec![0u16; 1024];
 		let mut len = (buf.len() * 2) as u32;
@@ -862,8 +862,19 @@ mod winreg {
 		Some(String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').to_string())
 	}
 
+	/// A REG_DWORD value, or None.
+	pub(crate) fn dword(h: Hive, key: &str, value: &str) -> Option<u32> {
+		let (k, v) = (wide(key), wide(value));
+		let (mut n, mut len) = (0u32, 4u32);
+		// SAFETY: valid NUL-terminated strings; `n` holds `len` bytes.
+		let r = unsafe {
+			RegGetValueW(root(h), k.as_ptr(), v.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut n as *mut u32).cast(), &mut len)
+		};
+		(r == ERROR_SUCCESS).then_some(n)
+	}
+
 	/// The names of a key's subkeys.
-	pub(super) fn subkeys(h: Hive, key: &str) -> Vec<String> {
+	pub(crate) fn subkeys(h: Hive, key: &str) -> Vec<String> {
 		let k = wide(key);
 		let mut hk: HKEY = std::ptr::null_mut();
 		// SAFETY: valid NUL-terminated path; `hk` is closed below.

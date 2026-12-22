@@ -900,6 +900,7 @@ pub(super) async fn hold_session(
 								let _ = app_ev.emit("chat-msg", DataPayload { peer: id.to_string(), text });
 							}
 							DataMsg::Stats(label) => {
+								crate::hw_report::journal::note_client_host(&label);
 								// Mirror the host's ACTIVE encode summary into the native
 								// overlay ("hostenc <label>" stdin line) so it can show what's
 								// really in use under the selectors.
