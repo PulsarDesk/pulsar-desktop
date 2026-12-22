@@ -188,10 +188,11 @@ const BOTH: [Codec; 2] = [Codec::H264, Codec::H265];
 #[test]
 fn a_missing_description_is_written() {
 	for codec in BOTH {
-		// No video signal type; AMD's H.264 (the range only); AMD's HEVC (the transfer only).
+		// No video signal type; the range only; the transfer only; AMD's H.264 (the reserved 0 twice).
 		expect(codec, &[U(0, 1)], Some(&signal(5, 0, Some([1, 1, 1]))));
 		expect(codec, &signal(5, 0, None), Some(&signal(5, 0, Some([1, 1, 1]))));
 		expect(codec, &signal(5, 0, Some([2, 1, 2])), Some(&signal(5, 0, Some([1, 1, 1]))));
+		expect(codec, &signal(0, 0, Some([0, 0, 2])), Some(&signal(0, 0, Some([1, 1, 1]))));
 		// What is there stays: the format, the range, the transfer.
 		expect(codec, &signal(1, 1, Some([1, 13, 2])), Some(&signal(1, 1, Some([1, 13, 1]))));
 	}
@@ -228,6 +229,7 @@ fn a_named_colour_stays_byte_identical() {
 			[2, 2, 6],    // a BT.601 matrix
 			[12, 13, 2],  // Display P3
 			[1, 13, 0],   // RGB
+			[0, 0, 0],    // RGB
 		] {
 			expect(codec, &signal(5, 0, Some(colours)), None);
 		}
@@ -263,6 +265,14 @@ fn a_frame_without_parameter_sets_is_not_searched() {
 	assert_eq!(complete_sdr_colour(Codec::H264, slice.clone()), slice);
 }
 
+/// `PULSAR_TEST_KEEP=<folder>`: the encoder tests put a keyframe there as the encoder made it, before
+/// the colour is completed. `amd-mf.*` and `ms-software.h264` of pulsar-render's testdata were made so.
+pub(crate) fn keep_keyframe(encoder: &str, codec: Codec, au: &[u8]) {
+	let Ok(dir) = std::env::var("PULSAR_TEST_KEEP") else { return };
+	let ext = if codec == Codec::H264 { "h264" } else { "h265" };
+	std::fs::write(std::path::Path::new(&dir).join(format!("{encoder}.{ext}")), au).unwrap();
+}
+
 /// Real encoders' SPSs: read to the end, completed once, nothing else moved.
 #[test]
 fn real_streams_are_completed() {
@@ -277,6 +287,10 @@ fn real_streams_are_completed() {
 		(Codec::H264, &include_bytes!("../../../pulsar-render/testdata/test-444.h264")[..]),
 		(Codec::H265, &include_bytes!("../../../pulsar-render/testdata/test.h265")[..]),
 		(Codec::H265, &include_bytes!("../../../pulsar-render/testdata/test-444.h265")[..]),
+		// Keyframes of real Media Foundation encoders: AMD's hardware one, Microsoft's software one.
+		(Codec::H264, &include_bytes!("../../../pulsar-render/testdata/amd-mf.h264")[..]),
+		(Codec::H265, &include_bytes!("../../../pulsar-render/testdata/amd-mf.h265")[..]),
+		(Codec::H264, &include_bytes!("../../../pulsar-render/testdata/ms-software.h264")[..]),
 		// The clips of the still-picture tests.
 		(Codec::H264, &include_bytes!("../../../../src-tauri/src/video_still/fixtures/sdr.h264")[..]),
 		(Codec::H265, &include_bytes!("../../../../src-tauri/src/video_still/fixtures/sdr.hevc")[..]),
@@ -290,7 +304,7 @@ fn real_streams_are_completed() {
 		println!("{codec:?}: {was:?}");
 		let out = complete_sdr_colour(codec, stream.to_vec());
 		let (is, new, to) = colour(&out);
-		assert!(is.description.is_some_and(|d| !d.contains(&UNSPECIFIED)), "{is:?}");
+		assert!(is.description.is_some_and(|d| d[0] == BT709 && !d.contains(&UNSPECIFIED) && d[2] == BT709), "{is:?}");
 		assert_eq!(out[..at.start], stream[..at.start]);
 		assert_eq!(out[to.end..], stream[at.end..], "the rest of the stream");
 		if was.no_vui.is_none() {

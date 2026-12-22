@@ -1,8 +1,8 @@
 //! Completes the colour description of an SDR H.264 / HEVC stream: BT.709, limited range.
 //!
 //! Some hardware encoders take Pulsar's colour attributes and leave them out of the bitstream:
-//! AMD's Media Foundation encoder writes the range but no matrix, Microsoft's software encoder
-//! writes nothing. Pulsar's own renderer and the PS5 app take BT.709 anyway; a phone's decoder
+//! AMD's Media Foundation encoder writes the range but no matrix (and the reserved 0 for primaries
+//! and transfer), Microsoft's software encoder writes nothing. Pulsar's own renderer and the PS5 app take BT.709 anyway; a phone's decoder
 //! may guess, and for a small picture the usual guess is BT.601, which shifts every colour. So
 //! the host writes the missing fields into the SPS (its VUI, H.264 E.1.1 / HEVC E.2.1) on
 //! keyframes, the only place parameter sets are sent.
@@ -18,6 +18,8 @@ use crate::Codec;
 const UNSPECIFIED: u32 = 2;
 /// BT.709 for each of them.
 const BT709: u32 = 1;
+/// Reserved for primaries and transfer; AMD's encoder writes it there. (As a matrix it means RGB.)
+const RESERVED: u32 = 0;
 /// SMPTE 170M and sRGB: transfers an SDR BT.709 stream may name instead.
 const SDR_TRANSFERS: [u32; 2] = [6, 13];
 
@@ -98,7 +100,12 @@ struct Colour {
 fn complete_sps(codec: Codec, nal: &[u8]) -> Option<Vec<u8>> {
 	let rbsp = unescape(nal);
 	let c = parse(codec, &rbsp)?;
-	let [primaries, transfer, matrix] = c.description.unwrap_or([UNSPECIFIED; 3]);
+	let [mut primaries, mut transfer, matrix] = c.description.unwrap_or([UNSPECIFIED; 3]);
+	for v in [&mut primaries, &mut transfer] {
+		if *v == RESERVED {
+			*v = UNSPECIFIED;
+		}
+	}
 	let sdr = [primaries, matrix].iter().all(|v| [BT709, UNSPECIFIED].contains(v))
 		&& ([BT709, UNSPECIFIED].contains(&transfer) || SDR_TRANSFERS.contains(&transfer));
 	let complete = ![primaries, transfer, matrix].contains(&UNSPECIFIED);
@@ -467,4 +474,4 @@ fn escape(rbsp: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

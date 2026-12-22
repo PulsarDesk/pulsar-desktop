@@ -17,7 +17,8 @@
 //! 3. Stereo.
 //!
 //! `PULSAR_SURROUND_CAPTURE=process|endpoint` takes only that one, `=0` sends stereo.
-//! Written without a multichannel output at hand: not run on hardware yet.
+//! Measured on Windows 11 with the Steam virtual speakers in 5.1 and 7.1 (one tone per channel, client
+//! side included). Real multichannel speakers, and a DualSense as the default output, are untested.
 
 use std::cell::Cell;
 use std::io::Write;
