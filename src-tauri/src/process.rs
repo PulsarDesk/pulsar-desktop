@@ -693,7 +693,7 @@ pub fn validated_gst_encoders() -> Vec<GstFamily> {
 	let mut out: Vec<(GstEncoder, Vec<(VCodec, GstStack)>)> = Vec::new();
 	for enc in GstEncoder::PRIORITY {
 		let twin = out.iter().position(|(e, _)| e.wire_id() == enc.wire_id());
-		if twin.is_some_and(|i| out[i].1.iter().all(|(_, s)| *s == GstStack::Default)) {
+		if twin.is_some_and(|i| [VCodec::H264, VCodec::H265].iter().all(|c| out[i].1.contains(&(*c, GstStack::Default)))) {
 			continue;
 		}
 		let codecs: Vec<_> = enc
@@ -715,13 +715,13 @@ pub fn validated_gst_encoders() -> Vec<GstFamily> {
 pub type GstFamily = (pipeline::gst::GstEncoder, Vec<VCodec>);
 
 /// Whether a family later in the priority order replaces the one before it with the same wire
-/// id: in an AppImage the `va` plugin may only work on the system's GStreamer, i.e. as a child
-/// that takes no live bitrate or keyframe request, while the bundled `vaapi` plugin runs
-/// in-process. The later one has to cover every codec of the first.
+/// id: it runs a codec in-process that the first one lacks or only has on the system's GStreamer
+/// (in an AppImage: a child that takes no live bitrate or keyframe request). The later one has to
+/// cover every codec of the first except AV1, which no automatic pick uses.
 #[cfg(target_os = "linux")]
 fn gst_twin_wins(first: &[(VCodec, GstStack)], later: &[(VCodec, GstStack)]) -> bool {
-	first.iter().all(|(_, s)| *s == GstStack::System)
-		&& first.iter().all(|(c, _)| later.contains(&(*c, GstStack::Default)))
+	let covers = first.iter().all(|(c, _)| *c == VCodec::Av1 || later.contains(&(*c, GstStack::Default)));
+	covers && later.iter().any(|l| l.1 == GstStack::Default && !first.contains(l))
 }
 
 /// Families whose AV1 encoder failed to start a stream in this process: AV1 is no longer offered
@@ -2846,6 +2846,10 @@ mod pick_gst_tests {
 		assert!(!gst_twin_wins(&va, &[(C::H264, In)]), "HEVC would be lost");
 		assert!(!gst_twin_wins(&va, &[(C::H264, In), (C::H265, Sys)]));
 		assert!(!gst_twin_wins(&[(C::H264, In)], &[(C::H264, In)]));
+		// `va` encodes H.264 only, `vaapi` HEVC too: hardware HEVC stays.
+		assert!(gst_twin_wins(&[(C::H264, In)], &[(C::H264, In), (C::H265, In)]));
+		assert!(gst_twin_wins(&[(C::H264, In), (C::Av1, In)], &[(C::H264, In), (C::H265, In)]));
+		assert!(!gst_twin_wins(&[(C::H264, In), (C::H265, In)], &[(C::H265, In)]));
 	}
 
 	#[test]
