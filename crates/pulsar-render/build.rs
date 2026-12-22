@@ -6,6 +6,9 @@
 //! replaces, `AVCodec::pix_fmts`, was removed in ffmpeg 9.0 — so pick the API by
 //! the detected version instead of hard-coding either.
 fn main() {
+	// Windows: no VCRUNTIME140.dll import, like pulsar.exe (tauri-build does the same there). A
+	// clean Windows has no such DLL, and no driver installer brings it along any more.
+	static_vcruntime::metabuild();
 	println!("cargo:rustc-check-cfg=cfg(ffmpeg_supported_config)");
 	println!("cargo:rerun-if-env-changed=DEP_FFMPEG_FFMPEG_7_1");
 	if std::env::var_os("DEP_FFMPEG_FFMPEG_7_1").is_some_and(|v| v == "true") {

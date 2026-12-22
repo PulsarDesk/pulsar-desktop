@@ -10,6 +10,8 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+	// Windows: must start on a PC without the Visual C++ runtime (no VCRUNTIME140.dll import).
+	static_vcruntime::metabuild();
 	println!("cargo:rerun-if-env-changed=PULSAR_SETUP_PAYLOAD");
 	let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("payload.zip");
 	match env::var("PULSAR_SETUP_PAYLOAD") {
