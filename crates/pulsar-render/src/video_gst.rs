@@ -12,9 +12,14 @@
 //! The libav pass's stream rules are kept: wait for the first keyframe, loss hold, the
 //! decoder-stall IDR request, the zero-output fallback to the next validated candidate, a
 //! 4:4:4 keyframe → the software decoder (and back), the decoder reopen after a GL context
-//! loss, and the switch timeout. Differences: a pipeline rebuild (fallback, reopen, zero-copy
-//! failure) starts a fresh decoder, so it waits for a keyframe and asks the host for one; there
-//! is no libavformat demux (`PULSAR_LINUX_DEMUX=ffmpeg`), the app always names the Unix socket.
+//! loss, and the switch timeout. Differences:
+//!
+//! - A pipeline rebuild (fallback, reopen, zero-copy failure, a decoder that reported an error)
+//!   starts a fresh decoder, so it waits for a keyframe and asks the host for one.
+//! - Access units stay in our own queue while the decoder is busy (`Pipe::busy`): `appsrc` would
+//!   take them all and hide the backlog from the queue's bound.
+//! - There is no libavformat demux (`PULSAR_LINUX_DEMUX=ffmpeg`), the app always names the Unix
+//!   socket.
 
 use super::*;
 use crate::avshim as ff;
@@ -30,12 +35,12 @@ use std::sync::Arc;
 struct Out {
 	/// Pictures this pipeline produced.
 	frames: AtomicU64,
-	/// When the last one came (mono ms).
-	last_ms: AtomicU64,
 	/// Push instants by pts, for the decode-time tile.
 	pushed: Mutex<VecDeque<(u64, std::time::Instant)>>,
 	/// A sample that could not become a frame (e.g. an unimportable dmabuf layout).
 	bad: AtomicBool,
+	/// The decode loop moved on to another pipeline: whatever this one still produces is stale.
+	retired: AtomicBool,
 }
 
 struct Running {
@@ -43,6 +48,19 @@ struct Running {
 	out: Arc<Out>,
 	dmabuf: bool,
 	gen: u64,
+}
+
+impl Running {
+	fn frames(&self) -> u64 {
+		self.out.frames.load(Ordering::Relaxed)
+	}
+
+	/// Stop a pipeline whose decoder may hang, without waiting for it: `set_state(Null)` joins the
+	/// streaming thread, and a wedged driver would take the decode loop down with it.
+	fn abandon(self) {
+		self.out.retired.store(true, Ordering::Relaxed);
+		let _ = std::thread::Builder::new().name("pulsar-dec-stop".into()).spawn(move || drop(self));
+	}
 }
 
 fn announce(sel: &Selected, dmabuf: bool) {
@@ -77,8 +95,12 @@ fn start(codec: Codec, sel: &Selected, dmabuf: bool) -> Option<Running> {
 		gst_app::AppSinkCallbacks::builder()
 			.new_sample(move |sink| {
 				let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+				if o.retired.load(Ordering::Relaxed) {
+					return Err(gst::FlowError::Eos);
+				}
 				let incaps = dec.upgrade().and_then(|d| decode_input_caps(&d));
-				let mut f = match decode::frame_from_sample(&sample, decode::colour_of(incaps.as_deref())) {
+				let colour = decode::colour_of_sample(incaps.as_deref(), sample.caps());
+				let mut f = match decode::frame_from_sample(&sample, colour) {
 					Ok(f) => f,
 					Err(e) => {
 						if !o.bad.swap(true, Ordering::Relaxed) {
@@ -127,8 +149,9 @@ fn decode_input_caps(dec: &gst::Element) -> Option<gst::Caps> {
 /// Bookkeeping per decoded picture: counters, the decode-time EMA (push → picture), the
 /// source-rate EMA the pacer reads, the decoder generation tag.
 fn publish(o: &Out, sample: &gst::Sample, f: &mut ff::AVFrame, gen: u64, last_pub: &mut std::time::Instant) {
-	o.frames.fetch_add(1, Ordering::Relaxed);
-	o.last_ms.store(mono_ms(), Ordering::Relaxed);
+	if o.frames.fetch_add(1, Ordering::Relaxed) == 0 {
+		clear_no_decoder();
+	}
 	f.opaque = gen as usize as *mut c_void;
 	if let Some(pts) = sample.buffer().and_then(|b| b.pts()) {
 		let pts = pts.nseconds();
@@ -197,26 +220,134 @@ fn zc_failed_before(sel: &Selected) -> bool {
 	ZC_BROKEN.lock().unwrap().contains(&sel.key())
 }
 
+/// Restarts of one decoder that keeps failing before the walk moves on to the next candidate…
+const MAX_RESTARTS: u32 = 3;
+/// …counted anew once it has run this many pictures without an error.
+const HEALTHY_FRAMES: u64 = 300;
+/// A decoder that takes no input and gives no picture for this long is stuck.
+const STUCK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The decoder in use and what the fallback walk knows.
+struct Dec {
+	codec: Codec,
+	sel: Selected,
+	cur: Running,
+	/// Candidates that do not work on this stream (`Selected::key`).
+	skip: Vec<String>,
+	/// The last decoder that gave a picture of this stream.
+	good: Option<Selected>,
+	restarts: u32,
+	/// Access units fed to `cur`.
+	fed: u32,
+	/// `cur.frames()` at the last look.
+	seen: u64,
+}
+
+impl Dec {
+	fn open(codec: Codec) -> Option<Dec> {
+		let mut skip = Vec::new();
+		let (sel, cur) = open_next(codec, &mut skip)?;
+		Some(Dec { codec, sel, cur, skip, good: None, restarts: 0, fed: 0, seen: 0 })
+	}
+
+	/// Put `cur` in the place of the running pipeline, which is stopped without waiting.
+	fn replace(&mut self, sel: Selected, cur: Running) {
+		self.sel = sel;
+		std::mem::replace(&mut self.cur, cur).abandon();
+		self.fed = 0;
+		self.seen = 0;
+	}
+
+	/// The same decoder in a fresh pipeline. The old one is stopped first: a V4L2 decoder opens
+	/// its device once.
+	fn restart(&mut self, dmabuf: bool) -> bool {
+		self.cur.out.retired.store(true, Ordering::Relaxed);
+		let _ = self.cur.pipe.pipeline.set_state(gst::State::Null);
+		match start(self.codec, &self.sel, dmabuf) {
+			Some(r) => {
+				self.replace(self.sel.clone(), r);
+				true
+			}
+			None => false,
+		}
+	}
+
+	/// The current decoder failed (`stuck`: it hangs, so it must not be waited for). One that
+	/// works on this stream is restarted a few times — a damaged access unit makes some decoders
+	/// (libde265) end the pipeline — else the next validated candidate takes over, else the last
+	/// one that did give pictures. False = nothing decodes this stream.
+	fn recover(&mut self, stuck: bool) -> bool {
+		if self.cur.frames() >= HEALTHY_FRAMES {
+			self.restarts = 0;
+		}
+		if !stuck && self.cur.frames() > 0 && self.restarts < MAX_RESTARTS {
+			self.restarts += 1;
+			if self.restart(self.cur.dmabuf) {
+				return true;
+			}
+		}
+		self.next_candidate() || {
+			let Some(g) = self.good.clone() else { return false };
+			std::thread::sleep(std::time::Duration::from_millis(500));
+			match start(self.codec, &g, g.zero_copy && !zc_failed_before(&g)) {
+				Some(r) => {
+					self.replace(g, r);
+					true
+				}
+				None => false,
+			}
+		}
+	}
+
+	fn next_candidate(&mut self) -> bool {
+		self.skip.push(self.sel.key());
+		match open_next(self.codec, &mut self.skip) {
+			Some((s, r)) => {
+				self.replace(s, r);
+				self.restarts = 0;
+				true
+			}
+			None => false,
+		}
+	}
+}
+
+/// 90 kHz RTP timestamps as a strictly increasing pts: a host that restarts its encoder may jump
+/// back, and `GstVideoDecoder` reorders or drops pictures whose time runs backwards.
+#[derive(Default)]
+struct PtsClock {
+	last: Option<u32>,
+	ticks: u64,
+}
+
+impl PtsClock {
+	fn next_ns(&mut self, ts: u32) -> u64 {
+		if let Some(prev) = self.last {
+			let d = ts.wrapping_sub(prev) as i32;
+			self.ticks += d.max(1) as u64;
+		}
+		self.last = Some(ts);
+		self.ticks.saturating_mul(100_000) / 9
+	}
+}
+
 fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
-	let mut skip: Vec<String> = Vec::new();
 	if std::env::var_os("PULSAR_YUV444").is_some() {
 		let _ = decode::yuv444_decoder(codec);
 	}
 	let mut hw_before_444: Option<Selected> = None;
-	let Some((mut sel, mut cur)) = open_next(codec, &mut skip) else {
-		eprintln!("pulsar-render: no decoder validated for this codec");
+	let Some(mut d) = Dec::open(codec) else {
+		report_no_decoder(codec);
 		return;
 	};
 	let mut seen_key = false;
-	let mut au_since_open: u32 = 0;
-	let mut fallback_exhausted = false;
+	let mut exhausted = false;
 	let mut fed_since_out: u32 = 0;
-	let mut last_out_seen: u64 = 0;
 	let mut last_out_ms: u64 = 0;
 	let mut dec_stall = crate::stream::recovery::DecodeStall::default();
-	// 90 kHz RTP timestamps unwrapped to a monotonic pts.
-	let mut pts90: i64 = 0;
-	let mut last_ts: Option<u32> = None;
+	let mut clock = PtsClock::default();
+	// Since when the decoder has taken no input, and its picture count then.
+	let mut busy: Option<(std::time::Instant, u64)> = None;
 	// A rebuilt pipeline starts without references: re-sync on a keyframe, asked for at once.
 	let resync = |seen_key: &mut bool| {
 		*seen_key = false;
@@ -224,44 +355,67 @@ fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
 	};
 	while !STOP.load(Ordering::Relaxed) && !REOPEN.load(Ordering::Relaxed) {
 		// GL context loss: a fresh decoder (its device may have died with the GPU).
-		if DECODER_RESET.swap(false, Ordering::Relaxed) && sel.tier != Tier::Software {
-			eprintln!("pulsar-render: reopening decoder {} after GL context loss", sel.name);
-			let dmabuf = cur.dmabuf;
-			drop(cur);
-			cur = match start(codec, &sel, dmabuf) {
-				Some(r) => r,
-				None => {
-					skip.push(sel.key());
-					match open_next(codec, &mut skip) {
-						Some((s, r)) => {
-							sel = s;
-							r
-						}
-						None => {
-							eprintln!("pulsar-render: every decoder candidate failed after GL context loss");
-							return;
-						}
-					}
-				}
-			};
-			au_since_open = 0;
-			last_out_seen = 0;
-			fallback_exhausted = false;
+		if DECODER_RESET.swap(false, Ordering::Relaxed) && d.sel.tier != Tier::Software {
+			eprintln!("pulsar-render: reopening decoder {} after GL context loss", d.sel.name);
+			if !d.restart(d.cur.dmabuf) && !d.next_candidate() {
+				report_no_decoder(codec);
+				return;
+			}
+			(exhausted, busy) = (false, None);
 			resync(&mut seen_key);
 		}
-		// The presenter could not import this decoder's dmabufs: the same decoder with
-		// system-memory output from now on.
-		if cur.dmabuf && ZC_FAILED_GEN.load(Ordering::Relaxed) == cur.gen {
-			eprintln!("pulsar-render: {} dmabuf import failed — system-memory output", sel.name);
-			ZC_BROKEN.lock().unwrap().push(sel.key());
-			drop(cur);
-			match start(codec, &sel, false) {
-				Some(r) => cur = r,
-				None => return,
+		// The presenter could not import this decoder's dmabufs (or they have a layout no import
+		// path takes): the same decoder with system-memory output from now on.
+		let unusable = d.cur.frames() == 0 && d.cur.out.bad.load(Ordering::Relaxed);
+		if d.cur.dmabuf && (unusable || ZC_FAILED_GEN.load(Ordering::Relaxed) == d.cur.gen) {
+			eprintln!("pulsar-render: {} dmabuf import failed — system-memory output", d.sel.name);
+			ZC_BROKEN.lock().unwrap().push(d.sel.key());
+			if !d.restart(false) && !d.next_candidate() {
+				report_no_decoder(codec);
+				return;
 			}
-			au_since_open = 0;
-			last_out_seen = 0;
+			busy = None;
 			resync(&mut seen_key);
+			continue;
+		}
+		// A decoder that failed, hangs, or gives nothing on this stream.
+		let mut failed: Option<(String, bool)> = None;
+		if let Some(e) = d.cur.pipe.error() {
+			failed = Some((format!("failed: {e}"), false));
+		} else if unusable {
+			failed = Some(("gives pictures that cannot be shown".into(), false));
+		} else if d.cur.pipe.busy() {
+			let frames = d.cur.frames();
+			let since = match busy {
+				Some((t, n)) if n == frames => t,
+				_ => busy.insert((std::time::Instant::now(), frames)).0,
+			};
+			if since.elapsed() < STUCK {
+				std::thread::sleep(std::time::Duration::from_micros(500));
+				continue;
+			}
+			failed = Some(("is stuck".into(), true));
+		} else if d.fed >= 120 && d.cur.frames() == 0 && !exhausted {
+			// ZERO-OUTPUT FALLBACK (as libav): ~2 s of access units and not one picture.
+			eprintln!("pulsar-render: decoder {} gave zero output — trying the next candidate", d.sel.name);
+			if d.next_candidate() {
+				resync(&mut seen_key);
+			} else {
+				// Keep feeding it: a later keyframe may still work (the message goes away then).
+				report_no_decoder(codec);
+				exhausted = true;
+			}
+			continue;
+		}
+		busy = None;
+		if let Some((why, stuck)) = failed {
+			eprintln!("pulsar-render: decoder {} {why}", d.sel.name);
+			if !d.recover(stuck) {
+				report_no_decoder(codec);
+				return;
+			}
+			resync(&mut seen_key);
+			continue;
 		}
 		let au = {
 			let mut g = q.q.lock().unwrap();
@@ -281,10 +435,7 @@ fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
 			}
 			continue;
 		};
-		if let Some(prev) = last_ts {
-			pts90 += au.pts_90k.wrapping_sub(prev) as i32 as i64;
-		}
-		last_ts = Some(au.pts_90k);
+		let pts_ns = clock.next_ns(au.pts_90k);
 		if !seen_key {
 			if !au.key {
 				continue;
@@ -299,8 +450,8 @@ fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
 				Codec::H264 | Codec::H265 => crate::stream::chroma::au_chroma_format(codec, &au.data),
 				Codec::Av1 => None,
 			};
-			let next = if chroma == Some(3) && sel.tier != Tier::Software {
-				decode::yuv444_decoder(codec).map(|s| (s, Some(sel.clone()), "4:4:4 stream — decoding in software"))
+			let next = if chroma == Some(3) && d.sel.tier != Tier::Software {
+				decode::yuv444_decoder(codec).map(|s| (s, Some(d.sel.clone()), "4:4:4 stream — decoding in software"))
 			} else if chroma.is_some_and(|c| c != 3) && hw_before_444.is_some() {
 				hw_before_444.clone().map(|s| (s, None, "4:2:0 stream again — back to the hardware decoder"))
 			} else {
@@ -310,11 +461,8 @@ fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
 				let dmabuf = nsel.zero_copy && !zc_failed_before(&nsel);
 				if let Some(r) = start(codec, &nsel, dmabuf) {
 					eprintln!("pulsar-render: {why} ({})", nsel.name);
-					cur = r;
-					sel = nsel;
+					d.replace(nsel, r);
 					hw_before_444 = before;
-					au_since_open = 0;
-					last_out_seen = 0;
 				} else {
 					hw_before_444 = None;
 				}
@@ -325,24 +473,30 @@ fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
 			}
 		}
 		VBYTES.fetch_add(au.data.len() as u64, Ordering::Relaxed);
-		au_since_open = au_since_open.saturating_add(1);
+		d.fed = d.fed.saturating_add(1);
 		fed_since_out = fed_since_out.saturating_add(1);
-		let pts_ns = (pts90.max(0) as u64).saturating_mul(100_000) / 9;
 		{
-			let mut p = cur.out.pushed.lock().unwrap();
+			let mut p = d.cur.out.pushed.lock().unwrap();
 			p.push_back((pts_ns, std::time::Instant::now()));
 			while p.len() > 64 {
 				p.pop_front();
 			}
 		}
-		let pushed = cur.pipe.push(au.data, pts_ns, au.key);
-		let err = cur.pipe.error();
-		if let Some(e) = &err {
-			eprintln!("pulsar-render: decoder {} error: {e}", sel.name);
+		if !d.cur.pipe.push(au.data, pts_ns, au.key) {
+			// The pipeline ended. Its error is usually on the bus (read above on the next pass);
+			// without one (an EOS from inside) this is all there is to go by.
+			let e = d.cur.pipe.error().unwrap_or_else(|| "takes no more input".into());
+			eprintln!("pulsar-render: decoder {} failed: {e}", d.sel.name);
+			if !d.recover(false) {
+				report_no_decoder(codec);
+				return;
+			}
+			resync(&mut seen_key);
+			continue;
 		}
 		// Pictures since the previous AU (a hardware decoder returns them asynchronously).
-		let produced = cur.out.frames.load(Ordering::Relaxed);
-		let got = produced != last_out_seen;
+		let produced = d.cur.frames();
+		let got = produced != d.seen;
 		if got {
 			let now = mono_ms();
 			// Fed a few AUs (not just one slow frame) and nothing came out for 0.5 s.
@@ -352,37 +506,12 @@ fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
 					now - last_out_ms
 				);
 			}
-			last_out_ms = now;
-			last_out_seen = produced;
-			fed_since_out = 0;
-		}
-		// ZERO-OUTPUT FALLBACK (as libav): ~2 s of AUs and not one picture, or the pipeline
-		// failed outright → the next validated candidate, re-synced on a keyframe.
-		let dead = !pushed || err.is_some();
-		if (dead || (au_since_open >= 120 && cur.out.frames.load(Ordering::Relaxed) == 0)) && !fallback_exhausted {
-			skip.push(sel.key());
-			eprintln!(
-				"pulsar-render: decoder {} {} — trying the next candidate",
-				sel.name,
-				if dead { "failed" } else { "gave zero output" }
-			);
-			match open_next(codec, &mut skip) {
-				Some((s, r)) => {
-					sel = s;
-					cur = r;
-					au_since_open = 0;
-					last_out_seen = 0;
-					resync(&mut seen_key);
-				}
-				None => {
-					eprintln!("pulsar-render: every decoder candidate failed on this stream");
-					fallback_exhausted = true;
-					if dead {
-						return;
-					}
-				}
+			if d.seen == 0 {
+				d.good = Some(d.sel.clone());
 			}
-			continue;
+			last_out_ms = now;
+			d.seen = produced;
+			fed_since_out = 0;
 		}
 		// Stall safety net (Windows / macOS / libav): AUs in, no picture out → ask for a keyframe.
 		if dec_stall.on_decode(mono_ms(), got) {
@@ -427,6 +556,83 @@ mod tests {
 			let mut f = f;
 			ff::av_frame_free(&mut f);
 		}
-		assert_eq!(run.out.frames.load(Ordering::Relaxed), 1);
+		assert!(run.frames() >= 1); // (the file holds more than one picture)
+	}
+
+	#[test]
+	fn pts_never_runs_backwards() {
+		let mut c = PtsClock::default();
+		assert_eq!(c.next_ns(u32::MAX - 1499), 0);
+		assert_eq!(c.next_ns(1), 1501 * 100_000 / 9); // across the 32-bit wrap
+		let a = c.next_ns(3001);
+		let b = c.next_ns(10); // the host restarted its encoder: the time jumps back
+		assert!(b > a);
+		assert!(c.next_ns(10) > b, "a repeated timestamp still advances");
+	}
+
+	/// The whole decode loop at 60 fps on a bench stream (`PULSAR_DECODE_SESSION=<file>`, see
+	/// `gst_probe.rs` `bench_software_decoders`; run it with `PULSAR_HW_DECODE=0`), with damaged
+	/// access units on the way and a host that answers a keyframe request by starting over. The
+	/// picture must come back every time. Does nothing without the variable.
+	#[test]
+	fn a_damaged_stream_recovers() {
+		let Some(path) = std::env::var_os("PULSAR_DECODE_SESSION").map(std::path::PathBuf::from) else { return };
+		assert!(std::env::var("PULSAR_HW_DECODE").is_ok_and(|v| v == "0"), "software decoders only");
+		let codec = decode::tests::bench_codec(&path.file_name().unwrap().to_string_lossy());
+		let aus = decode::tests::bench_stream(&path);
+		let q = Arc::new(AuQueue { q: Mutex::new(VecDeque::new()), cv: std::sync::Condvar::new() });
+		let q2 = q.clone();
+		let t = std::thread::spawn(move || run(codec, &q2, &CString::new("none").unwrap()));
+		let (mut at, mut keys, mut shown, mut last_shown, mut worst) = (0usize, 0u32, 0u64, 0usize, 0usize);
+		let mut idr_in: Option<u32> = None;
+		const N: usize = 900;
+		for n in 0..N {
+			// The answer to a keyframe request comes a round trip later.
+			if idr_in.is_none() && rtp::NEED_IDR.swap(false, Ordering::Relaxed) && n > 0 {
+				idr_in = Some(5);
+			}
+			if let Some(k) = idr_in.as_mut() {
+				*k -= 1;
+				if *k == 0 {
+					(at, idr_in) = (0, None);
+					keys += 1;
+				}
+			}
+			let (key, mut data) = aus[at % aus.len()].clone();
+			at += 1;
+			// Every 150th access unit: garbage in the slice data; every 200th: cut short.
+			if !key && n % 150 == 149 {
+				let l = data.len();
+				data[l / 3..l / 2].iter_mut().enumerate().for_each(|(i, b)| *b = (i * 37 + n) as u8 | 1);
+			} else if !key && n % 200 == 199 {
+				data.truncate(data.len() / 2);
+			}
+			q.q.lock().unwrap().push_back(crate::stream::AccessUnit { data, pts_90k: n as u32 * 1500, key, conceal: false });
+			q.cv.notify_one();
+			std::thread::sleep(std::time::Duration::from_micros(16_667));
+			let had = shown;
+			while let Some(f) = MBX.lock().unwrap().pop_front() {
+				let mut f = f.0;
+				unsafe { ff::av_frame_free(&mut f) };
+				shown += 1;
+			}
+			if shown > had {
+				if had > 0 {
+					worst = worst.max(n - last_shown);
+				}
+				last_shown = n;
+			}
+		}
+		let label = DEC_LABEL.lock().unwrap().clone();
+		println!(
+			"session {label}: {shown}/{N} pictures, {keys} keyframes asked, longest gap {} ms, last {} ms ago, decode {:.1} ms, waiting {}",
+			worst * 1000 / 60,
+			(N - last_shown) * 1000 / 60,
+			DEC_US.load(Ordering::Relaxed) as f64 / 1000.0,
+			q.q.lock().unwrap().len()
+		);
+		STOP.store(true, Ordering::Relaxed);
+		t.join().unwrap();
+		assert!(last_shown + 60 > N, "the picture did not come back");
 	}
 }

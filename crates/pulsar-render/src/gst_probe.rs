@@ -17,12 +17,13 @@
 //! 4. VA on any other node, V4L2 (stateless / stateful, SoC boards with a mainline kernel):
 //!    system-memory output.
 //! 5. Software: gst-libav (`avdec_*`, the system's libavcodec behind GStreamer's stable ABI),
-//!    openh264 / libde265, dav1d (`dav1ddec`) and libaom for AV1.
+//!    openh264 / libde265, dav1d (`dav1ddec`) and libaom for AV1 (gst-libav has no AV1).
+//!
+//! `PULSAR_HW_DECODE=0` keeps only the software ones (and never asks EGL for the display GPU).
 //!
 //! The decoder's output is either `video/x-raw(memory:DMABuf)` (NV12 / P010, zero-copy
-//! candidates only) or system-memory NV12 / I420 / Y42B / Y444 (10-bit formats are shifted to
-//! 8 bits, as libav's `ten_bit_to_8`), turned into the presenter's frame shapes by
-//! [`frame_from_sample`] (`avshim.rs`).
+//! candidates only) or system-memory NV12 / I420 / Y42B / Y444 / P010 / 10-bit I420, turned
+//! into the presenter's frame shapes by [`frame_from_sample`] (`avshim.rs`).
 
 #![allow(dead_code)]
 
@@ -189,6 +190,9 @@ fn va_factories(codec: Codec) -> Vec<String> {
 
 /// The candidates for `codec`, best first (see the module doc).
 fn candidates(codec: Codec) -> Vec<Selected> {
+	if std::env::var("PULSAR_HW_DECODE").is_ok_and(|v| v == "0") {
+		return software_candidates(codec);
+	}
 	let t = token(codec);
 	let mut out: Vec<Selected> = Vec::new();
 	let zc_allowed = std::env::var("PULSAR_ZEROCOPY").map_or(true, |v| v != "0");
@@ -232,17 +236,22 @@ fn candidates(codec: Codec) -> Vec<Selected> {
 		}
 	}
 	// 5. Software.
-	let sw: &[&str] = match codec {
+	out.extend(software_candidates(codec));
+	out
+}
+
+/// The software decoders of `codec` this system has, best first.
+fn software_candidates(codec: Codec) -> Vec<Selected> {
+	let names: &[&str] = match codec {
 		Codec::H264 => &["avdec_h264", "openh264dec"],
 		Codec::H265 => &["avdec_h265", "libde265dec"],
-		Codec::Av1 => &["dav1ddec", "avdec_av1", "av1dec"],
+		Codec::Av1 => &["dav1ddec", "av1dec"],
 	};
-	for n in sw {
-		if has(n) {
-			out.push(Selected { name: n.to_string(), tier: Tier::Software, node: None, zero_copy: false });
-		}
-	}
-	out
+	names
+		.iter()
+		.filter(|n| has(n))
+		.map(|n| Selected { name: n.to_string(), tier: Tier::Software, node: None, zero_copy: false })
+		.collect()
 }
 
 /// The access units of a canned fixture: an Annex-B keyframe is one AU; an IVF file is split
@@ -319,11 +328,49 @@ impl Pipe {
 		self.src.push_buffer(b).is_ok()
 	}
 
-	/// The caps the decoder takes its input with — the parser's, which carry the stream's
-	/// colour description from the VUI / sequence header when it has one.
-	pub fn input_caps(&self) -> Option<gst::Caps> {
-		self.dec.static_pad("sink")?.current_caps()
+	/// True while an access unit pushed earlier still waits in front of the decoder. `appsrc`
+	/// queues without a bound, so a decoder slower than the stream would pile up latency there,
+	/// out of reach of the backlog rule of the decode loop's own queue.
+	pub fn busy(&self) -> bool {
+		self.src.current_level_bytes() > 0
 	}
+}
+
+/// Buffers the presenter side can hold at once (its queue, the frame on screen, the one being
+/// queued): a decoder with a fixed-size pool must allocate that many on top of its own.
+const HELD_BUFFERS: u32 = 6;
+
+/// Answer the decoder's ALLOCATION query for the appsink. `GstVideoMeta` is what
+/// [`frame_from_sample`] reads strides and offsets from: without it in the answer the VA
+/// decoders refuse to negotiate dmabufs at all, and the others copy each picture into tightly
+/// packed planes first.
+fn answer_allocation(sink: &gst_app::AppSink) {
+	let Some(pad) = sink.static_pad("sink") else { return };
+	pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+		if let Some(q) = info.query_mut() {
+			if let gst::QueryViewMut::Allocation(a) = q.view_mut() {
+				a.add_allocation_meta::<gst_video::VideoMeta>(None);
+				let size = a.get().0.and_then(|c| gst_video::VideoInfo::from_caps(c).ok()).map_or(0, |i| i.size());
+				a.add_allocation_pool(None::<&gst::BufferPool>, size as u32, HELD_BUFFERS, 0);
+				return gst::PadProbeReturn::Handled;
+			}
+		}
+		gst::PadProbeReturn::Ok
+	});
+}
+
+/// A decoder that lost its reference asks upstream for a key unit (openh264, the VA / V4L2 base
+/// classes); `appsrc` ignores that. Hand it to the host through the renderer's IDR request.
+fn forward_key_unit_requests(src: &gst_app::AppSrc) {
+	let Some(pad) = src.static_pad("src") else { return };
+	pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
+		if let Some(gst::PadProbeData::Event(e)) = &info.data {
+			if gst_video::UpstreamForceKeyUnitEvent::parse(e).is_ok() {
+				crate::stream::rtp::NEED_IDR.store(true, std::sync::atomic::Ordering::Relaxed);
+			}
+		}
+		gst::PadProbeReturn::Ok
+	});
 }
 
 /// Build and start a pipeline for `sel`. `dmabuf` = offer zero-copy output caps first;
@@ -346,11 +393,31 @@ pub fn build(codec: Codec, sel: &Selected, dmabuf: bool, threads: Option<u32>) -
 	} else {
 		SYSMEM_CAPS.parse().map_err(|e| format!("caps: {e}"))?
 	};
-	let sink = gst_app::AppSink::builder().caps(&caps).sync(false).max_buffers(4).drop(false).build();
+	// No `last-sample`: it would keep one more decoder surface away from the decoder's pool.
+	let sink = gst_app::AppSink::builder()
+		.caps(&caps)
+		.sync(false)
+		.enable_last_sample(false)
+		.max_buffers(4)
+		.drop(false)
+		.build();
+	answer_allocation(&sink);
+	forward_key_unit_requests(&src);
 	let parse = gst::ElementFactory::make(parser(codec)).build().ok();
+	// libde265dec feeds a byte stream to the library without marking where an access unit ends, so
+	// each picture waits for the next one's start code; length-prefixed NAL units go in whole.
+	let whole_nals = (sel.name == "libde265dec" && parse.is_some())
+		.then(|| gst::ElementFactory::make("capsfilter").build().ok())
+		.flatten();
+	if let Some(f) = &whole_nals {
+		f.set_property_from_str("caps", "video/x-h265,stream-format=hvc1,alignment=au");
+	}
 	let mut chain: Vec<&gst::Element> = vec![src.upcast_ref()];
 	if let Some(p) = &parse {
 		chain.push(p);
+	}
+	if let Some(f) = &whole_nals {
+		chain.push(f);
 	}
 	chain.push(&dec);
 	chain.push(sink.upcast_ref());
@@ -365,7 +432,7 @@ pub fn build(codec: Codec, sel: &Selected, dmabuf: bool, threads: Option<u32>) -
 
 /// Low-latency settings per decoder family: slice threads only for libavcodec (frame
 /// threading adds a frame of delay per thread — `video.rs` `open_decoder` does the same),
-/// dav1d without frame delay.
+/// dav1d without frame delay and with its in-loop filters, libde265 without its worker threads.
 fn tune_decoder(dec: &gst::Element, sel: &Selected, threads: Option<u32>) {
 	let set_str = |k: &str, v: &str| {
 		if dec.find_property(k).is_some() {
@@ -378,8 +445,17 @@ fn tune_decoder(dec: &gst::Element, sel: &Selected, threads: Option<u32>) {
 			set_str("max-threads", &n.to_string());
 		}
 	}
+	if sel.name == "libde265dec" {
+		// Its worker threads corrupt the heap on a stream with wavefront rows (libde265 1.0.16:
+		// about one run in five aborted, 2026-12-22), and add nothing on one without.
+		set_str("max-threads", "1");
+	}
 	if sel.name == "dav1ddec" {
 		set_str("max-frame-delay", "1");
+		// Off by default in the element (gst-plugins-rs 0.15), yet part of AV1 decoding: without
+		// them every picture is slightly wrong and the error grows until the next keyframe.
+		set_str("inloop-filters", "deblock+cdef+restoration");
+		set_str("apply-grain", "true");
 		if let Some(n) = threads {
 			set_str("n-threads", &n.to_string());
 		}
@@ -441,6 +517,25 @@ pub fn colour_of(caps: Option<&gst::CapsRef>) -> (ff::AVColorSpace, ff::AVColorR
 	(spc, range, trc, pri)
 }
 
+/// The colour of a decoded sample: the stream's own description from the decoder's input caps
+/// ([`colour_of`]). Without a parser element (or with an old one that drops it) those have
+/// none; an HDR transfer in the OUTPUT caps then still counts, because no decoder makes one up —
+/// an HDR10 picture must not be drawn with the SDR program.
+pub fn colour_of_sample(
+	input: Option<&gst::CapsRef>,
+	output: Option<&gst::CapsRef>,
+) -> (ff::AVColorSpace, ff::AVColorRange, ff::AVColorTransferCharacteristic, ff::AVColorPrimaries) {
+	use ff::AVColorTransferCharacteristic::*;
+	let c = colour_of(input);
+	if c.2 == AVCOL_TRC_UNSPECIFIED {
+		let o = colour_of(output);
+		if matches!(o.2, AVCOL_TRC_SMPTE2084 | AVCOL_TRC_ARIB_STD_B67) {
+			return o;
+		}
+	}
+	c
+}
+
 /// `NV12:0x0100000000000002` → ("NV12", modifier); no modifier = linear (DMA_DRM rule).
 fn parse_drm_format(s: &str) -> (String, u64) {
 	match s.split_once(':') {
@@ -454,7 +549,7 @@ fn parse_drm_format(s: &str) -> (String, u64) {
 
 /// A decoded sample as a presenter frame (`avshim::AVFrame`): a dmabuf sample becomes a
 /// two-layer DRM_PRIME descriptor (R8 + GR88, or R16 + GR1616 for P010), a system-memory
-/// one points at its mapped planes (10-bit repacked to 8). `colour` = [`colour_of`].
+/// one points at its mapped planes. `colour` = [`colour_of_sample`].
 pub fn frame_from_sample(
 	sample: &gst::Sample,
 	colour: (ff::AVColorSpace, ff::AVColorRange, ff::AVColorTransferCharacteristic, ff::AVColorPrimaries),
@@ -542,55 +637,22 @@ pub fn frame_from_sample(
 	f.height = h as c_int;
 	use gst_video::VideoFormat as V;
 	use ff::AVPixelFormat::*;
-	let direct = match info.format() {
-		V::Nv12 => Some((AV_PIX_FMT_NV12, 2)),
-		V::I420 => Some((AV_PIX_FMT_YUV420P, 3)),
-		V::Y42b => Some((AV_PIX_FMT_YUV422P, 3)),
-		V::Y444 => Some((AV_PIX_FMT_YUV444P, 3)),
-		_ => None,
-	};
-	if let Some((fmt, planes)) = direct {
-		for p in 0..planes {
-			f.data[p] = frame.plane_data(p as u32).map_err(|e| e.to_string())?.as_ptr() as *mut u8;
-			f.linesize[p] = frame.plane_stride()[p];
-		}
-		f.format = fmt as c_int;
-		f.keep = Some(Arc::new(Hold(frame)));
-		return Ok(f);
-	}
-	// 10-bit (an HDR10 stream): the top 8 bits, the PQ tag kept — what libav's `ten_bit_to_8`
-	// does for the GL upload path.
-	let (out_fmt, planes, shift) = match info.format() {
-		V::P01010le => (AV_PIX_FMT_NV12, 2usize, 8u32),
-		V::I42010le => (AV_PIX_FMT_YUV420P, 3, 2),
+	let (fmt, planes) = match info.format() {
+		V::Nv12 => (AV_PIX_FMT_NV12, 2),
+		V::I420 => (AV_PIX_FMT_YUV420P, 3),
+		V::Y42b => (AV_PIX_FMT_YUV422P, 3),
+		V::Y444 => (AV_PIX_FMT_YUV444P, 3),
+		// 10-bit (an HDR10 stream): uploaded with all its bits (`video.rs` `FRAG_10BIT`).
+		V::P01010le => (AV_PIX_FMT_P010LE, 2),
+		V::I42010le => (AV_PIX_FMT_YUV420P10LE, 3),
 		other => return Err(format!("decoder output {other:?} is not displayable")),
 	};
-	let (cw, ch) = ((w + 1) / 2, (h + 1) / 2);
-	let mut out: Vec<Vec<u8>> = Vec::with_capacity(planes);
 	for p in 0..planes {
-		let (sw, sh) = match (p, planes) {
-			(0, _) => (w, h),
-			(_, 3) => (cw, ch),
-			_ => (cw * 2, ch),
-		};
-		let src = frame.plane_data(p as u32).map_err(|e| e.to_string())?;
-		let stride = frame.plane_stride()[p] as usize;
-		let mut dst = vec![0u8; sw * sh];
-		for y in 0..sh {
-			let row = &src[y * stride..];
-			for x in 0..sw {
-				let v = u16::from_le_bytes([row[2 * x], row[2 * x + 1]]);
-				dst[y * sw + x] = (v >> shift).min(255) as u8;
-			}
-		}
-		f.linesize[p] = sw as c_int;
-		out.push(dst);
+		f.data[p] = frame.plane_data(p as u32).map_err(|e| e.to_string())?.as_ptr() as *mut u8;
+		f.linesize[p] = frame.plane_stride()[p];
 	}
-	for (p, plane) in out.iter_mut().enumerate() {
-		f.data[p] = plane.as_mut_ptr();
-	}
-	f.format = out_fmt as c_int;
-	f.keep = Some(Arc::new(Hold(out)));
+	f.format = fmt as c_int;
+	f.keep = Some(Arc::new(Hold(frame)));
 	Ok(f)
 }
 
@@ -607,8 +669,11 @@ fn validate(codec: Codec, sel: &Selected, aus: &[Vec<u8>]) -> bool {
 			return false;
 		}
 	};
-	for (i, au) in aus.iter().enumerate() {
-		if !pipe.push(au.clone(), i as u64 * 33_333_333, i == 0) {
+	// openh264dec holds each picture of a non-baseline stream until the next one arrives and loses
+	// the last one at the end of the stream, so one keyframe alone would give nothing.
+	let rounds = if sel.name == "openh264dec" { 2 } else { 1 };
+	for (i, au) in std::iter::repeat_n(aus, rounds).flatten().enumerate() {
+		if !pipe.push(au.clone(), i as u64 * 33_333_333, i % aus.len() == 0) {
 			return false;
 		}
 	}
@@ -650,9 +715,17 @@ pub fn select_skipping(codec: Codec, skip: &[String]) -> Option<Probed> {
 		if skip.contains(&cand.key()) {
 			continue;
 		}
+		let mut cand = cand;
 		if !validate(codec, &cand, &base) {
-			eprintln!("pulsar-render: decoder {} failed validation", cand.name);
-			continue;
+			// A zero-copy candidate gets a second try with system-memory output before the
+			// walk leaves its (hardware) decoder.
+			let sysmem = Selected { zero_copy: false, ..cand.clone() };
+			if !cand.zero_copy || !validate(codec, &sysmem, &base) {
+				eprintln!("pulsar-render: decoder {} failed validation", cand.name);
+				continue;
+			}
+			eprintln!("pulsar-render: decoder {} works without zero-copy only", cand.name);
+			cand = sysmem;
 		}
 		eprintln!(
 			"pulsar-render: selected decoder {} ({}{}{})",
@@ -815,7 +888,7 @@ pub fn probe_json() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
 	use super::*;
 
 	#[test]
@@ -848,7 +921,7 @@ mod tests {
 	}
 
 	/// System-memory decoder output maps to the presenter's planar / NV12 shapes; a 10-bit one
-	/// is shifted to 8 bits with the PQ tag kept (the HDR10 tone-map path).
+	/// keeps its depth and the PQ tag (the HDR10 tone-map path).
 	#[test]
 	fn sysmem_samples_become_presenter_frames() {
 		if !init() || gst::ElementFactory::find("videotestsrc").is_none() {
@@ -865,8 +938,8 @@ mod tests {
 			("NV12", ff::AVPixelFormat::AV_PIX_FMT_NV12, 2),
 			("I420", ff::AVPixelFormat::AV_PIX_FMT_YUV420P, 3),
 			("Y444", ff::AVPixelFormat::AV_PIX_FMT_YUV444P, 3),
-			("P010_10LE", ff::AVPixelFormat::AV_PIX_FMT_NV12, 2),
-			("I420_10LE", ff::AVPixelFormat::AV_PIX_FMT_YUV420P, 3),
+			("P010_10LE", ff::AVPixelFormat::AV_PIX_FMT_P010LE, 2),
+			("I420_10LE", ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE, 3),
 		] {
 			if fmt.contains("10") && gst::ElementFactory::find("videoconvert").is_none() {
 				continue;
@@ -885,6 +958,18 @@ mod tests {
 				let _ = *f.data[0].add((f.linesize[0] as usize) * 35 + 63);
 			}
 		}
+	}
+
+	#[test]
+	fn hdr_survives_a_parser_that_reports_no_colour() {
+		use ff::AVColorTransferCharacteristic::*;
+		assert!(init());
+		let none: gst::Caps = "video/x-h265".parse().unwrap();
+		let pq: gst::Caps = "video/x-raw,format=I420_10LE,colorimetry=bt2100-pq".parse().unwrap();
+		let sdr: gst::Caps = "video/x-raw,format=I420,colorimetry=bt709".parse().unwrap();
+		assert_eq!(colour_of_sample(Some(&none), Some(&pq)).2, AVCOL_TRC_SMPTE2084);
+		// An SDR guess in the output caps does not count as the stream's own description.
+		assert_eq!(colour_of_sample(Some(&none), Some(&sdr)).2, AVCOL_TRC_UNSPECIFIED);
 	}
 
 	#[test]
@@ -916,6 +1001,171 @@ mod tests {
 			let p = select(codec);
 			eprintln!("{codec:?}: {:?}", p.as_ref().map(|p| &p.sel.name));
 			assert!(p.is_some(), "{codec:?}: a decoder exists but none validated");
+		}
+	}
+
+	/// FNV-1a over the visible pixels of a system-memory frame, so decoders can be compared.
+	fn picture_hash(f: &ff::AVFrame, mut h: u64) -> u64 {
+		use ff::AVPixelFormat::*;
+		let (w, hgt) = (f.width as usize, f.height as usize);
+		let (cw, ch) = ((w + 1) / 2, (hgt + 1) / 2);
+		let is = |x: ff::AVPixelFormat| f.format == x as c_int;
+		let planes: Vec<(usize, usize)> = if is(AV_PIX_FMT_YUV444P) {
+			vec![(w, hgt); 3]
+		} else if is(AV_PIX_FMT_YUV420P10LE) {
+			vec![(w * 2, hgt), (cw * 2, ch), (cw * 2, ch)]
+		} else if is(AV_PIX_FMT_YUV420P) {
+			vec![(w, hgt), (cw, ch), (cw, ch)]
+		} else {
+			return h;
+		};
+		for (p, (bytes, rows)) in planes.into_iter().enumerate() {
+			for y in 0..rows {
+				let row = unsafe { std::slice::from_raw_parts(f.data[p].add(y * f.linesize[p] as usize), bytes) };
+				for c in row.chunks(8) {
+					let mut b = [0u8; 8];
+					b[..c.len()].copy_from_slice(c);
+					h = (h ^ u64::from_le_bytes(b)).wrapping_mul(0x0000_0100_0000_01b3);
+				}
+			}
+		}
+		h
+	}
+
+	/// The access units of a bench stream (see `bench_software_decoders`): (keyframe, bytes).
+	pub fn bench_stream(path: &std::path::Path) -> Vec<(bool, Vec<u8>)> {
+		let bytes = std::fs::read(path).unwrap();
+		let (mut i, mut aus) = (32usize, Vec::new());
+		while i + 12 <= bytes.len() {
+			let n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+			aus.push((bytes[i + 4] == 1, bytes[i + 12..i + 12 + n].to_vec()));
+			i += 12 + n;
+		}
+		aus
+	}
+
+	pub fn bench_codec(file_name: &str) -> Codec {
+		match file_name.split('-').next().unwrap() {
+			"h264" => Codec::H264,
+			"h265" => Codec::H265,
+			_ => Codec::Av1,
+		}
+	}
+
+	/// Compare the software decoders on longer streams: `PULSAR_DECODE_BENCH=<dir>` with files
+	/// `<h264|h265|av1>-<name>.ivf` (one access unit per IVF frame, pts 1 = keyframe). Prints per
+	/// stream and decoder: the output format, a hash of all pictures, how many pictures the output
+	/// lags behind the input, the speed, and what a loss of 3 access units does. Never touches a
+	/// GPU (only the software candidates); does nothing without the variable.
+	#[test]
+	fn bench_software_decoders() {
+		let Some(dir) = std::env::var_os("PULSAR_DECODE_BENCH") else { return };
+		if !init() {
+			return;
+		}
+		let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+		files.sort();
+		for path in files.iter().filter(|p| p.extension().is_some_and(|e| e == "ivf")) {
+			let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+			let codec = bench_codec(&name);
+			let aus = bench_stream(path);
+			let only = std::env::var("PULSAR_DECODE_ONLY").ok();
+			for sel in software_candidates(codec) {
+				if only.as_ref().is_some_and(|o| *o != sel.name) {
+					continue;
+				}
+				let head = format!("{name:<22} {:<12}", sel.name);
+				// 1. One access unit at a time: the lag, the pixels.
+				let pipe = match build(codec, &sel, false, None) {
+					Ok(p) => p,
+					Err(e) => {
+						println!("{head} NO: {e}");
+						continue;
+					}
+				};
+				let (mut got, mut hash, mut lag, mut what) = (0usize, 0xcbf2_9ce4_8422_2325u64, 0usize, String::new());
+				for (k, (key, au)) in aus.iter().enumerate().take(120) {
+					pipe.push(au.clone(), k as u64 * 16_666_667, *key);
+					let wait = if got == k { 500 } else { 30 };
+					while let Some(s) = pipe.sink.try_pull_sample(gst::ClockTime::from_mseconds(if got > k { 0 } else { wait })) {
+						let incaps = pipe.dec.static_pad("sink").and_then(|p| p.current_caps());
+						match frame_from_sample(&s, colour_of_sample(incaps.as_deref(), s.caps())) {
+							Ok(f) => {
+								hash = picture_hash(&f, hash);
+								what = format!("{}x{} fmt {} trc {:?} spc {:?} {:?}", f.width, f.height, f.format, f.color_trc as i32, f.colorspace as i32, f.color_range as i32);
+							}
+							Err(e) => what = e,
+						}
+						got += 1;
+						if got > k {
+							break;
+						}
+					}
+					lag = lag.max(k + 1 - got.min(k + 1));
+					if got == 0 && k >= 20 {
+						break;
+					}
+				}
+				let err = pipe.error();
+				if got == 0 {
+					println!("{head} NO PICTURE {}", err.unwrap_or_default());
+					continue;
+				}
+				// (`lag` counts pictures; a decoder may also hand out old ones one for one.)
+				println!("{head} {got}/{} pictures, lag {lag}, {what}, hash {hash:016x} {}", aus.len().min(120), err.unwrap_or_default());
+				drop(pipe);
+				// 2. Speed: as fast as it takes them.
+				let pipe = build(codec, &sel, false, None).unwrap();
+				let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+				let n2 = n.clone();
+				pipe.sink.set_callbacks(
+					gst_app::AppSinkCallbacks::builder()
+						.new_sample(move |s| {
+							let _ = s.pull_sample();
+							n2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+							Ok(gst::FlowSuccess::Ok)
+						})
+						.build(),
+				);
+				let t0 = Instant::now();
+				for (k, (key, au)) in aus.iter().enumerate() {
+					while pipe.busy() && t0.elapsed() < Duration::from_secs(60) {
+						std::thread::sleep(Duration::from_micros(200));
+					}
+					pipe.push(au.clone(), k as u64 * 16_666_667, *key);
+				}
+				let _ = pipe.src.end_of_stream();
+				while !pipe.sink.is_eos() && t0.elapsed() < Duration::from_secs(60) && pipe.error().is_none() {
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				let done = n.load(std::sync::atomic::Ordering::Relaxed);
+				println!("{head} {done} pictures, {:.0} fps", done as f64 / t0.elapsed().as_secs_f64());
+				drop(pipe);
+				// 3. Three access units lost in the middle.
+				let pipe = build(codec, &sel, false, None).unwrap();
+				crate::stream::rtp::NEED_IDR.store(false, std::sync::atomic::Ordering::Relaxed);
+				let (mut after, mut trail, mut last) = (0usize, String::new(), 0u64);
+				for (k, (key, au)) in aus.iter().enumerate().take(90) {
+					if (30..33).contains(&k) {
+						continue;
+					}
+					pipe.push(au.clone(), k as u64 * 16_666_667, *key);
+					let mut n = 0;
+					while let Some(s) = pipe.sink.try_pull_sample(gst::ClockTime::from_mseconds(if n == 0 { 60 } else { 0 })) {
+						n += 1;
+						last = s.buffer().and_then(|b| b.pts()).map_or(0, |t| (t.nseconds() + 1000) / 16_666_667);
+					}
+					if k >= 33 {
+						after += n;
+						trail.push(char::from_digit(n as u32, 36).unwrap_or('+'));
+					}
+				}
+				println!(
+					"{head} loss: {after}/57 pictures after it ({trail}), picture {last} last of 89, key unit asked: {}, {}",
+					crate::stream::rtp::NEED_IDR.load(std::sync::atomic::Ordering::Relaxed),
+					pipe.error().map_or("no error".into(), |e| format!("ERROR {e}"))
+				);
+			}
 		}
 	}
 }
