@@ -38,7 +38,11 @@
 //! stream's types; that path is **UNTESTED on AMD and Intel hardware**. The encoder MFT is the
 //! one of the capture adapter's LUID (`mf_probe::mft_for_gpu`).
 //!
-//! Knobs: `PULSAR_MF_LTR=0` (no LTR recovery), `PULSAR_MF_QVS=0..100` (QualityVsSpeed),
+//! Another GPU: when the monitor's GPU does not encode the codec, the encoder runs on a D3D11 device
+//! of its own on the GPU that does (`new_other_gpu`), and every frame crosses over system memory
+//! (`d3d::CrossAdapterBridge`, as NVENC's hybrid path). SDR only. **UNTESTED on hardware.**
+//!
+//! Knobs: `PULSAR_MF_LTR=0` (no LTR recovery), `=1` (H.264 LTR recovery on AMD / Intel too, untested), `PULSAR_MF_QVS=0..100` (QualityVsSpeed),
 //! `PULSAR_MF_FLUSH=0` (no flush after the colour conversion), `PULSAR_MF_AV1=1|0` (see above),
 //! `PULSAR_MF_SYSMEM=1` (force the system-memory input), `PULSAR_MF_SURFACES=1..8`,
 //! `PULSAR_MF_RC=n` (rate-control mode, default CBR), `PULSAR_MF_VBV_FRAMES=n`,
@@ -331,6 +335,8 @@ pub struct MfEncoder {
 	context: ID3D11DeviceContext,
 	/// BGRA → NV12 (`None` for an HDR10 build, which has `hdr_conv`).
 	nv12_conv: Option<Nv12Converter>,
+	/// The capture runs on another GPU: its frames come over this copy (+ the captured size).
+	bridge: Option<(super::d3d::CrossAdapterBridge, u32, u32)>,
 	/// Flush the capture context after the conversion (`PULSAR_MF_FLUSH=0` = off).
 	flush: bool,
 	surfaces: Vec<(ID3D11Texture2D, Option<ID3D11VideoProcessorOutputView>)>,
@@ -360,6 +366,64 @@ impl MfEncoder {
 	/// none (or no async hardware one), or is NVIDIA's (NVENC's job) — the caller tries another
 	/// path.
 	pub unsafe fn new(
+		device: &ID3D11Device,
+		context: &ID3D11DeviceContext,
+		p: &super::EncParams,
+	) -> Result<Self, String> {
+		let first = match Self::tagged(device, context, p) {
+			Err(e) if e.contains("SetOutputType") || e.contains("SetInputType") || e.contains("STREAM") => e,
+			r => return r,
+		};
+		// The encoder refused the stream's types: perhaps only its size (there is no query for the
+		// largest one). The conversion scales.
+		for (width, height) in super::limits::smaller_sizes(p.width, p.height) {
+			cap_dbg(&format!("mf: {}x{} refused ({first}); trying {width}x{height}", p.width, p.height));
+			if let Ok(enc) = Self::tagged(device, context, &super::EncParams { width, height, ..p.clone() }) {
+				return Ok(enc);
+			}
+		}
+		Err(first)
+	}
+
+	/// The same on another GPU than the capture's (`device`): the first one that opens an encoder
+	/// for `p.codec`. SDR only: the copy between the GPUs is 8-bit.
+	pub unsafe fn new_other_gpu(
+		device: &ID3D11Device,
+		context: &ID3D11DeviceContext,
+		p: &super::EncParams,
+	) -> Result<Self, String> {
+		if p.hdr.is_some() {
+			return Err("mf: HDR — the capture is on another GPU (the copy is 8-bit)".into());
+		}
+		let mut last = format!("mf: no other GPU here encodes {:?}", p.codec);
+		for gpu in mf_probe::other_gpus(p.codec, mf_probe::device_gpu(device)) {
+			let built = (|| -> Result<Self, String> {
+				let (dev, ctx) = super::d3d::create_device_on(gpu.luid)?;
+				let (w, h) = if p.capture_width >= 2 && p.capture_height >= 2 {
+					(p.capture_width & !1, p.capture_height & !1)
+				} else {
+					(p.width.max(2) & !1, p.height.max(2) & !1)
+				};
+				let bridge = super::d3d::CrossAdapterBridge::create(device, context, &dev, w, h)?;
+				let mut enc = Self::new(&dev, &ctx, p)?;
+				enc.bridge = Some((bridge, w, h));
+				Ok(enc)
+			})();
+			match built {
+				Ok(enc) => {
+					cap_dbg(&format!("mf: encoding on another GPU (vendor 0x{:04X}), frames copied over system memory", gpu.vendor));
+					return Ok(enc);
+				}
+				Err(e) => {
+					cap_dbg(&format!("mf: other GPU vendor 0x{:04X}: {e}", gpu.vendor));
+					last = e;
+				}
+			}
+		}
+		Err(last)
+	}
+
+	unsafe fn tagged(
 		device: &ID3D11Device,
 		context: &ID3D11DeviceContext,
 		p: &super::EncParams,
@@ -472,8 +536,7 @@ impl MfEncoder {
 		// on the Qualcomm MFT; the client asks for a keyframe when its repair fails.)
 		let ltr_wanted = p.rfi
 			&& !hdr
-			&& p.codec != Codec::Av1
-			&& std::env::var("PULSAR_MF_LTR").map(|v| v != "0").unwrap_or(true);
+			&& mf_probe::mf_ltr_allowed(vendor, p.codec);
 		let ltr_ok = ltr_wanted
 			&& codec_api.IsSupported(&CODECAPI_AVEncVideoLTRBufferControl).is_ok()
 			&& codec_api.IsSupported(&CODECAPI_AVEncVideoUseLTRFrame).is_ok()
@@ -583,6 +646,7 @@ impl MfEncoder {
 			device: device.clone(),
 			context: context.clone(),
 			nv12_conv,
+			bridge: None,
 			flush: std::env::var("PULSAR_MF_FLUSH").map(|v| v != "0").unwrap_or(true),
 			surfaces,
 			hdr_conv,
@@ -620,6 +684,16 @@ impl MfEncoder {
 	/// An HDR10 build (FP16 scRGB in, P010 PQ HEVC Main10 out).
 	pub fn is_hdr(&self) -> bool {
 		!self.hdr_conv.is_empty()
+	}
+
+	/// The picture size in the stream.
+	pub(crate) fn size(&self) -> (u32, u32) {
+		(self.width, self.height)
+	}
+
+	/// The capture runs on another GPU: every frame crosses over system memory.
+	pub(crate) fn other_gpu(&self) -> bool {
+		self.bridge.is_some()
 	}
 
 	pub fn name(&self) -> &str {
@@ -712,9 +786,13 @@ impl MfEncoder {
 			let ctx = self.context.clone();
 			self.hdr_conv[surface].run(&ctx, frame.texture)?;
 		} else {
+			let src = match self.bridge.as_ref() {
+				Some((b, w, h)) => b.hop(frame.texture, &self.context, *w, *h)?,
+				None => frame.texture,
+			};
 			let conv = self.nv12_conv.as_mut().ok_or("mf: no NV12 converter")?;
 			let (dst, view) = &mut self.surfaces[surface];
-			conv.blt(frame.texture, dst, view)?;
+			conv.blt(src, dst, view)?;
 		}
 		// Send the conversion to the GPU now: recorded commands otherwise wait in this context's
 		// buffer until something else flushes it, and the encoder reads the surface from its own

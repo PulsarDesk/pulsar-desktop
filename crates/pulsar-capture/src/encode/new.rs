@@ -148,11 +148,6 @@ impl Encoder {
 			return Err("HDR: this GPU cannot render into P010".into());
 		}
 
-		// -- 1. ID3D11VideoProcessor for BGRA→NV12 (one GPU Blt/frame) on the NVENC device.
-		//    (Built for HDR too — unused there, but it keeps the struct one shape.)
-		let (vp_enum, vproc) = build_video_processor(&vdevice, cap_w, cap_h, w, h)?;
-		super::d3d::set_sdr_colour_spaces(&vcontext, &vproc); // BT.709 limited (the VUI's)
-
 		// -- 2. OUR own input texture (Sunshine single-texture model) is allocated on the NVENC
 		//    device at step 9, once `configure` has said whether this stream is 4:4:4 (its
 		//    format follows; HDR10 is a P010 surface). NVENC has no hwframe pool — we Blt into it
@@ -209,6 +204,19 @@ impl Encoder {
 			destroy: fns.nvEncDestroyEncoder,
 			enc,
 		};
+
+		// -- 5b. A picture larger than this GPU encodes in this codec (H.264 ends at 4096 on most)
+		//    is scaled down by the colour conversion instead of failing the session.
+		let (want_w, want_h) = (w, h);
+		let (w, h) = super::nvsession::size_limits(&fns, enc, p.codec).fit(w, h);
+		if (w, h) != (want_w, want_h) {
+			cap_dbg(&format!("nvenc: {want_w}x{want_h} is past this GPU's {:?} encoder — {w}x{h}", p.codec));
+		}
+
+		// -- 1. ID3D11VideoProcessor for BGRA→NV12 (one GPU Blt/frame) on the NVENC device.
+		//    (Built for HDR too — unused there, but it keeps the struct one shape.)
+		let (vp_enum, vproc) = build_video_processor(&vdevice, cap_w, cap_h, w, h)?;
+		super::d3d::set_sdr_colour_spaces(&vcontext, &vproc); // BT.709 limited (the VUI's)
 
 		// -- 6.-8. Preset baseline, low-latency config, RFI/intra-refresh, init (shared with the
 		//    Linux CUDA encoder: `nvsession::configure`). ---------------------------------

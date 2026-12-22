@@ -307,6 +307,16 @@ fn display_gpus(gpus: &[Gpu]) -> Vec<Gpu> {
 	}
 }
 
+/// [`display_gpus`], or every non-NVIDIA GPU when none of those encodes anything.
+fn reported_gpus(all: &[(Gpu, Vec<Codec>)]) -> Vec<Gpu> {
+	let gpus: Vec<Gpu> = all.iter().map(|(g, _)| *g).collect();
+	let shown = display_gpus(&gpus);
+	if all.iter().any(|(g, cs)| !cs.is_empty() && shown.contains(g)) {
+		return shown;
+	}
+	gpus.into_iter().filter(|g| g.vendor != VENDOR_NVIDIA).collect()
+}
+
 /// The codecs a non-NVIDIA display GPU of this machine encodes through Media Foundation
 /// (H.264 / HEVC / AV1; NVIDIA's own MFT is left to NVENC): the union of [`mf_vendor_codecs`].
 /// For one monitor's GPU ask [`mf_codecs_for_output`]. Cached for the process.
@@ -321,20 +331,59 @@ pub fn mf_codecs() -> &'static [Codec] {
 	})
 }
 
+/// The GPU that drives monitor `output_idx`.
+fn output_gpu(output_idx: u32) -> Option<Gpu> {
+	unsafe {
+		CreateDXGIFactory1::<IDXGIFactory1>()
+			.ok()
+			.and_then(|f| crate::dxgi::CaptureDevice::find_output(&f, output_idx).ok())
+			.and_then(|(a, _, _)| a.cast::<IDXGIAdapter>().ok())
+			.and_then(|a| gpu_of(&a))
+	}
+}
+
+/// The GPUs of `all` that encode `codec` and are other silicon than `capture` (the monitor's GPU;
+/// `None` = unknown). The same silicon listed twice (a virtual display) is not another GPU.
+fn others<'a>(all: &'a [(Gpu, Vec<Codec>)], capture: Option<Gpu>, codec: Codec) -> impl Iterator<Item = &'a Gpu> {
+	all.iter()
+		.filter(move |(g, cs)| cs.contains(&codec) && capture.is_none_or(|c| (c.vendor, c.device) != (g.vendor, g.device)))
+		.map(|(g, _)| g)
+}
+
+/// The codecs a `NativeEncoder::MediaFoundationOther` capture of monitor `output_idx` can stream:
+/// those of the PC's other non-NVIDIA GPUs, whether they drive a monitor or not. `None` = a window
+/// (its capture GPU is known only once it runs): what any GPU encodes, on a PC with two or more.
+/// Empty on a PC with one GPU.
+pub fn mf_codecs_other_gpu(output_idx: Option<u32>) -> Vec<Codec> {
+	let all = gpu_codecs();
+	let capture = output_idx.and_then(output_gpu);
+	if capture.is_none() && all.len() < 2 {
+		return Vec::new();
+	}
+	[Codec::H264, Codec::H265, Codec::Av1].into_iter().filter(|c| others(all, capture, *c).next().is_some()).collect()
+}
+
+/// The GPUs to try for `codec` when `capture` cannot encode it, with their present LUIDs.
+pub(crate) unsafe fn other_gpus(codec: Codec, capture: Option<Gpu>) -> Vec<Gpu> {
+	let now = hardware_gpus();
+	others(gpu_codecs(), capture, codec)
+		.filter_map(|g| now.iter().find(|n| (n.vendor, n.device) == (g.vendor, g.device)).copied())
+		.collect()
+}
+
+/// Whether the Media Foundation encoder of a GPU of `vendor` heals a reported loss with long-term
+/// references in this build and with this `PULSAR_MF_LTR` setting (`ltr::allowed`).
+pub fn mf_ltr_allowed(vendor: u32, codec: Codec) -> bool {
+	super::ltr::allowed(vendor, codec, std::env::var("PULSAR_MF_LTR").ok().as_deref())
+}
+
 /// The codecs the GPU that drives monitor `output_idx` (`list_displays` order) encodes through
 /// Media Foundation: exactly what a `NativeEncoder::MediaFoundation` capture of that monitor can
 /// stream. Empty for a monitor on an NVIDIA GPU or on no GPU (Microsoft Basic Render); an index
 /// out of range answers for the first monitor, as the capture does. The GPUs are probed once
 /// per process, the monitor is looked up on every call (no device is created).
 pub fn mf_codecs_for_output(output_idx: u32) -> Vec<Codec> {
-	let gpu = unsafe {
-		CreateDXGIFactory1::<IDXGIFactory1>()
-			.ok()
-			.and_then(|f| crate::dxgi::CaptureDevice::find_output(&f, output_idx).ok())
-			.and_then(|(a, _, _)| a.cast::<IDXGIAdapter>().ok())
-			.and_then(|a| gpu_of(&a))
-	};
-	let Some(gpu) = gpu else { return Vec::new() };
+	let Some(gpu) = output_gpu(output_idx) else { return Vec::new() };
 	let all = gpu_codecs();
 	all.iter()
 		.find(|(g, _)| g.luid == gpu.luid)
@@ -347,7 +396,8 @@ pub fn mf_codecs_for_output(output_idx: u32) -> Vec<Codec> {
 /// Per vendor of a display GPU (DXGI vendor id: `0x1002` AMD, `0x8086` Intel, `0x4D4F4351`
 /// Qualcomm, …; NVIDIA left out — NVENC serves it), the codecs its Media Foundation encoder
 /// takes. A GPU without a monitor is left out when another non-NVIDIA one has one, so a hybrid
-/// PC does not report codecs its capture GPU lacks. AV1 follows [`av1_allowed`].
+/// PC does not report codecs its capture GPU lacks — unless the GPUs with a monitor encode nothing:
+/// then the others do it over a copy (`NativeEncoder::MediaFoundationOther`). AV1 follows [`av1_allowed`].
 /// This is the host's encode-caps probe for the MF family (it replaced the ffmpeg one-frame
 /// `h264_mf` / `*_amf` / `*_qsv` probes). Cached for the process.
 pub fn mf_vendor_codecs() -> &'static [(u32, Vec<Codec>)] {
@@ -355,9 +405,8 @@ pub fn mf_vendor_codecs() -> &'static [(u32, Vec<Codec>)] {
 	static CACHE: OnceLock<Vec<(u32, Vec<Codec>)>> = OnceLock::new();
 	CACHE.get_or_init(|| {
 		let all = gpu_codecs();
-		let gpus: Vec<Gpu> = all.iter().map(|(g, _)| *g).collect();
 		let mut out: Vec<(u32, Vec<Codec>)> = Vec::new();
-		for gpu in display_gpus(&gpus) {
+		for gpu in reported_gpus(all) {
 			let codecs = all.iter().find(|(g, _)| g.luid == gpu.luid).map(|(_, c)| c.as_slice()).unwrap_or(&[]);
 			match out.iter_mut().find(|(v, _)| *v == gpu.vendor) {
 				Some((_, have)) => {
@@ -720,6 +769,25 @@ mod tests {
 		// The same silicon listed twice is no second GPU.
 		let twin = Gpu { luid: 99, ..igpu };
 		assert_eq!(pick(Some(&[]), &["VEN_1002"], &igpu, &[igpu, twin]), Some(Pick::Any(0)));
+	}
+
+	#[test]
+	fn another_gpu_encodes_when_the_monitors_gpu_cannot() {
+		let hevc = vec![Codec::H264, Codec::H265];
+		let (rx, igpu, nv) = (gpu(VENDOR_AMD, 1, true), gpu(VENDOR_INTEL, 2, false), gpu(VENDOR_NVIDIA, 3, true));
+		// A display GPU without an encoder: the iGPU is reported and used.
+		let all = [(rx, vec![]), (igpu, hevc.clone())];
+		assert_eq!(reported_gpus(&all), vec![rx, igpu]);
+		assert_eq!(others(&all, Some(rx), Codec::H265).collect::<Vec<_>>(), vec![&igpu]);
+		assert_eq!(others(&all, Some(rx), Codec::Av1).count(), 0);
+		assert_eq!(others(&all, Some(igpu), Codec::H265).count(), 0);
+		// It encodes something itself: the iGPU's codecs are not reported.
+		let all = [(rx, vec![Codec::H264]), (igpu, hevc.clone())];
+		assert_eq!(reported_gpus(&all), vec![rx]);
+		// A monitor on an NVIDIA GPU, or on none (Basic Render).
+		let all = [(nv, vec![]), (igpu, hevc)];
+		assert_eq!(others(&all, Some(nv), Codec::H264).collect::<Vec<_>>(), vec![&igpu]);
+		assert_eq!(others(&all, None, Codec::H264).collect::<Vec<_>>(), vec![&igpu]);
 	}
 
 	#[test]
