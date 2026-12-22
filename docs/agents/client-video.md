@@ -25,7 +25,40 @@ reaches the webview. Don't resurrect a webview video path.
   `cargo build -p pulsar-render` there has no rkmpp decoder.
 
 `pulsar --selftest` FAILS when H.264 has no working decoder (every OS); the platform smoke and
-the AppImage smoke test stop the release on it.
+the AppImage smoke test stop the release on it. The AppImage smoke test wants H.265 and AV1 too.
+
+- `PULSAR_HW_DECODE=0`: software decoders only; the GPU is not probed.
+- No decoder for the stream's codec: the video window names the codec (en, tr, zh) and the
+  renderer prints `vidsink-nodec <h264|h265|av1>`.
+- Software-decoded 10-bit pictures stay 10-bit up to the shader; HDR is tone-mapped (the window
+  surface is 8-bit SDR).
+
+### Software decoders in the Linux packages (2026-12-22, not yet built by CI)
+
+| Package | H.264 | HEVC | AV1 |
+| --- | --- | --- | --- |
+| AppImage (bundled, GStreamer 1.20) | ours, then openh264 | ours, then libde265 | libaom |
+| .deb (x64 and arm64) | plugins-bad (openh264) | plugins-bad (libde265) | plugins-bad (libaom) |
+| .rpm (Fedora, openSUSE) | recommended openh264 plugin | none in the distributions' own repositories | plugins-bad (libaom) |
+| opi5 .deb | the PPA's libavcodec | same | same |
+
+- **Ours** = `libgstpulsarlibav.so` (about 2.4 MB arm64, 3.1 MB x64), built by
+  `scripts/gst/build-gst-libav.sh`: gst-libav 1.20 with only FFmpeg 6.1's H.264 and HEVC
+  decoders, linked statically. Same element names as gst-libav (`avdec_h264`, `avdec_h265`),
+  including 10-bit and 4:4:4; its output was byte-identical to Ubuntu's gst-libav on the test
+  streams. It loads into newer GStreamer versions (tried on 1.28).
+- **.deb / .rpm** carry the same file in `/usr/lib/Pulsar/resources/gst-plugins/`, a private folder
+  GStreamer does not search. **Nothing loads it from there yet:** the renderer has to call
+  `gst::Registry::get().scan_path(<exe dir>/gst-plugins)` after `gst::init` when `avdec_h265` is
+  missing. Until then a stock Fedora / openSUSE has no software HEVC at all.
+- **libde265** decodes 8-bit 4:2:0 only and is too slow for 1080p60 on some machines, so the .deb
+  also recommends `gstreamer1.0-libav`.
+- **Frame threads hang** in gst-libav 1.20 + FFmpeg 6.1 (deadlock while draining, about one file
+  in ten under load). Our build defaults to slice threads; do not ask it for `thread-type=frame`.
+- **Dependencies:** `scripts/deb/runtime-dependencies.py` writes them for the .deb (dpkg-shlibdeps +
+  the plugin packages) and the .rpm (sonames + `gstreamer1(element-…)` names, which Fedora and
+  openSUSE share). Recommendations are in `tauri.linux.conf.json`.
+- **AppImage plugin list + third-party notices:** `scripts/gst/stage-appimage.sh`.
 
 ## 4:4:4 streams (2026-11-15, LOCAL, not tested in a real session)
 

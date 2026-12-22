@@ -72,7 +72,8 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   .deb linked against one libavcodec soname did not install on other distros). The ffmpeg CLI
   below is used only when no gst encoder validates AND an ffmpeg is installed. The AppImage
   bundles `ximagesrc` / `videoscale`; the .deb requires the plugin packages
-  (`scripts/deb/runtime-dependencies.py`). **Lost against the libav engine:** the NVENC SDK
+  (`scripts/deb/runtime-dependencies.py`; the .rpm requires their Fedora / openSUSE twins but can
+  only recommend `x264enc`, which needs RPM Fusion / Packman). **Lost against the libav engine:** the NVENC SDK
   encoder with reference-frame invalidation on X11 (gst `nvh26Xenc` has none; Wayland keeps it).
 - **Linux X11 with the cargo feature `libav`** (`pulsar-tauri`, OFF in every release; checked by
   the manual `libav-check.yml` workflow) — the ffmpeg **libraries in-process** (`src-tauri/src/host/libav.rs`:
@@ -236,9 +237,9 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   X11 paths still convert and scale on the CPU.
   **AppImage:** the binary links libgstreamer, so linuxdeploy bundles Ubuntu 22.04's
   1.20 core — a distro's newer plugins can't load into it (no elements → black screen on
-  every non-Debian Wayland host). `release.yml` therefore bundles the pipeline's plugins
-  (`bundleMediaFramework` + curated `GSTREAMER_PLUGINS_DIR`) and `gst-launch`/
-  `gst-inspect`; `pipewiresrc` uses the SYSTEM libpipewire (linuxdeploy excludes it — a
+  every non-Debian Wayland host). `scripts/gst/stage-appimage.sh` therefore picks the plugins
+  of the pipelines and the renderer (`bundleMediaFramework` + curated
+  `GSTREAMER_PLUGINS_DIR`), `gst-launch` / `gst-inspect` and the third-party notices; `pipewiresrc` uses the SYSTEM libpipewire (linuxdeploy excludes it — a
   bundled 0.3.48 client hangs without its Debian-path SPA plugins). `main.rs::appimage_env`
   gives the bundled gst its own registry, and `process.rs::bundled_gst_tool`
   probes the Wayland encoders with that same stack. System gst tools get the bundled env
