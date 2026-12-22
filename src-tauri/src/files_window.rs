@@ -15,6 +15,8 @@ fn label(id: u64) -> String {
 /// display name shown in the title + header so the user knows whose files these are.
 #[tauri::command]
 pub(crate) async fn open_files_window(app: AppHandle, id: u64, peer: String) -> Result<(), String> {
+	// Whatever a copy of this session asks is on screen now.
+	crate::toast::question_over(&app, id);
 	let handle = app.clone();
 	let _ = app.run_on_main_thread(move || {
 		let lbl = label(id);

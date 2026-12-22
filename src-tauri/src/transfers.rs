@@ -6,17 +6,18 @@
 //! apart for the two roles: as a host this device must not go on with what it started as a client
 //! of the same peer. Details: `docs/agents/file-transfer.md`.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use pulsar_core::transfer::{self, Config, Peer, Reason, Source, State, Status, Transfers};
+use pulsar_core::transfer::{self, Config, Existing, Offer, Peer, Reason, Source, State, Status, Target, Transfers};
 use pulsar_core::Session;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::fs_browse;
+
+mod drive;
 
 /// The role this device has in the session a copy belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,8 +62,6 @@ struct Item {
 struct Hub {
 	engines: Vec<Engine>,
 	items: Vec<Item>,
-	/// Sent with a filter: the core keeps no such copy, so it ends with its session.
-	passing: HashSet<String>,
 }
 
 static HUB: LazyLock<Mutex<Hub>> = LazyLock::new(Default::default);
@@ -74,14 +73,21 @@ fn hub() -> std::sync::MutexGuard<'static, Hub> {
 /// What a report from an engine changed.
 struct Change {
 	before: Option<State>,
+	/// It waits for this user's answer, and this session has not said so yet.
+	asks: bool,
+	/// Nothing waits for an answer about this device any more.
+	answered: bool,
 	status: Status,
 	peer_name: String,
 	label: String,
 	/// The live sessions with this peer: whose windows show it.
 	sessions: Vec<u64>,
-	/// It lost its session, and this engine has another one with the same peer.
-	go_on: Option<Transfers>,
 	since: Instant,
+}
+
+/// Has this user to say what happens to a folder that exists?
+fn asks(s: &Status) -> bool {
+	s.question.as_ref().is_some_and(|q| q.answer_here)
 }
 
 fn over(s: State) -> bool {
@@ -97,15 +103,25 @@ impl Hub {
 		self.engines.iter().filter(|e| e.side == side && e.peer == peer).map(|e| e.session).collect()
 	}
 
+	/// List what is unfinished with a device, as far as it is not listed yet.
+	fn take_in(&mut self, side: Side, session: u64, left: impl Iterator<Item = Status>) {
+		for s in left {
+			if !self.items.iter().any(|i| i.side == side && i.status.id == s.id && i.status.peer == s.peer) {
+				// The question itself is news: the engine brings it.
+				self.update(side, session, Status { question: None, ..s });
+			}
+		}
+	}
+
 	/// Take in a report. `None`: it says nothing new.
 	fn update(&mut self, side: Side, session: u64, mut s: Status) -> Option<Change> {
-		if s.state == State::Paused(Reason::Disconnected) && self.passing.contains(&s.id) {
-			s.state = State::Failed(Reason::Incomplete);
-		}
 		let lost = s.state == State::Paused(Reason::Disconnected);
 		let at = self.items.iter().position(|i| i.side == side && i.status.id == s.id && i.status.peer == s.peer);
-		let mut before = None;
-		let since = match at {
+		// (A list of every top item, for four reports a second to every window.)
+		s.saved.truncate(1);
+		let (mut before, mut asked) = (None, false);
+		let asking = asks(&s);
+		let (since, news) = match at {
 			Some(at) => {
 				// Two windows on one host: the copy already runs in the other session.
 				let elsewhere = self.items[at].session;
@@ -114,13 +130,16 @@ impl Hub {
 				}
 				let old = &mut self.items[at];
 				before = Some(old.status.state);
+				asked = asks(&old.status);
+				let again = old.session != session;
 				// Reports from outside a running copy carry no numbers: keep the last ones.
 				if s.state != State::Running && s.bytes_total.is_none() && s.bytes == 0 {
-					let state = s.state;
-					s = Status { state, bytes_per_s: 0, current: String::new(), ..old.status.clone() };
+					let (state, question) = (s.state, s.question);
+					s = Status { state, question, bytes_per_s: 0, current: String::new(), ..old.status.clone() };
 				}
+				let news = asking && (!asked || again);
 				(old.session, old.status) = (session, s.clone());
-				old.since
+				(old.since, news)
 			}
 			None => {
 				let since = Instant::now();
@@ -130,23 +149,17 @@ impl Hub {
 						self.items.remove(i);
 					}
 				}
-				since
+				(since, asking)
 			}
 		};
-		if over(s.state) {
-			self.passing.remove(&s.id);
-		}
-		// The client started it, so only the client goes on with it.
-		let go_on = (lost && side == Side::Play)
-			.then(|| self.engines.iter().find(|e| e.side == side && e.peer == s.peer && e.session != session))
-			.flatten()
-			.map(|e| e.t.clone());
+		let open = |i: &Item| i.side == side && i.status.peer == s.peer && asks(&i.status);
 		Some(Change {
 			before,
+			asks: news,
+			answered: asked && !self.items.iter().any(open),
 			peer_name: self.engine(side, session).map(|e| e.name.clone()).unwrap_or_default(),
 			label: self.engine(side, session).map(|e| e.label.clone()).unwrap_or_default(),
 			sessions: self.sessions(side, &s.peer),
-			go_on,
 			since,
 			status: s,
 		})
@@ -158,13 +171,14 @@ impl Hub {
 pub(crate) struct View {
 	#[serde(flatten)]
 	status: Status,
-	/// `saved_as` as text: a path need not be UTF-8.
+	/// What was saved first, as text: a path need not be UTF-8.
 	path: Option<String>,
 }
 
 impl From<Status> for View {
 	fn from(mut status: Status) -> Self {
-		let path = status.saved_as.take().map(|p| p.to_string_lossy().into_owned());
+		let path = status.saved_as().map(|p| p.to_string_lossy().into_owned());
+		(status.saved, status.folder) = (Vec::new(), None);
 		Self { status, path }
 	}
 }
@@ -200,14 +214,20 @@ fn told(app: &AppHandle, side: Side, session: u64, s: Status) {
 		}
 	}
 	let Some(c) = hub().update(side, session, s) else { return };
-	if let Some(t) = &c.go_on {
-		tracing::info!(id = %c.status.id, "transfer: going on in another session with this device");
-		t.resume(&c.status.id);
-	}
 	let _ = app.emit("transfer", Told { side, sessions: c.sessions.clone(), item: c.status.clone().into() });
 	if c.before != Some(c.status.state) {
 		tracing::info!(id = %c.status.id, state = ?c.status.state, outgoing = c.status.outgoing, files = c.status.files, bytes = c.status.bytes, "transfer");
 		notify(app, side, session, &c);
+	}
+	if side == Side::Play {
+		// (Not for a session that has just ended: nothing would take that notice away again.)
+		let live = c.sessions.contains(&session);
+		if c.asks && live && !c.sessions.iter().any(|s| crate::files_window::is_open(app, *s)) {
+			crate::toast::file_question(app, &c.status.name, &c.peer_name, session);
+		}
+		if c.answered {
+			c.sessions.iter().for_each(|s| crate::toast::question_over(app, *s));
+		}
 	}
 }
 
@@ -224,7 +244,7 @@ fn notify(app: &AppHandle, side: Side, session: u64, c: &Change) {
 	let left_out = if s.problem_count > 0 { "left_out" } else { "" };
 	match s.state {
 		State::Done if !s.outgoing => {
-			let Some(path) = &s.saved_as else { return };
+			let Some(path) = s.saved_as() else { return };
 			// One file or folder is called what it is called here now.
 			let one = s.files_total == Some(1) || path.is_dir();
 			let name = match path.file_name() {
@@ -244,7 +264,13 @@ fn notify(app: &AppHandle, side: Side, session: u64, c: &Change) {
 		State::Paused(Reason::Paused | Reason::Disconnected) | State::Failed(Reason::Cancelled) => {}
 		State::Paused(why) | State::Failed(why) => {
 			let failed = over(s.state) && !s.outgoing && side == Side::Host;
-			if side == Side::Play || matches!(why, Reason::NoSpace | Reason::DiskError) {
+			// A host's user is only told what is up to this device.
+			let ours = !s.outgoing
+				&& matches!(
+					why,
+					Reason::NoSpace | Reason::DiskError | Reason::ReadOnly | Reason::NoFolder | Reason::NoDrive
+				);
+			if side == Side::Play || ours {
 				crate::toast::file_note(app, "file-stop", &s.name, &c.peer_name, &reason_id(why), files);
 			}
 			if failed {
@@ -314,6 +340,7 @@ pub(crate) fn sweep(app: &AppHandle) {
 
 /// The engine of one live session; dropped with it.
 pub(crate) struct Up {
+	app: AppHandle,
 	side: Side,
 	session: u64,
 	pub(crate) t: Transfers,
@@ -322,74 +349,104 @@ pub(crate) struct Up {
 impl Drop for Up {
 	fn drop(&mut self) {
 		hub().engines.retain(|e| !(e.side == self.side && e.session == self.session));
+		if self.side == Side::Play {
+			// Its Files window is gone, too. The next session asks again.
+			crate::toast::question_over(&self.app, self.session);
+		}
 	}
 }
 
 async fn start(app: &AppHandle, side: Side, session: u64, sess: &Session, label: String, mut config: Config) -> Up {
 	let peer = sess.peer_pubkey().await.map(|k| crate::pairing::key_hex(&k)).unwrap_or_default();
 	let dir = config.state_dir.clone();
+	// What an earlier session or run left is no news: the engine says it all again now, and only
+	// what differs from this gets a notice.
+	let left = tokio::task::spawn_blocking(move || transfer::stored(&dir)).await.unwrap_or_default();
+	hub().take_in(side, session, left.iter().filter(|s| s.peer == peer).map(transfer::Stored::status));
+	// Until this engine is on the hub nobody knows whose windows its reports belong to.
+	let early = Arc::new(Mutex::new(Some(Vec::new())));
 	config.on_status = Arc::new({
-		let app = app.clone();
-		move |s| told(&app, side, session, s)
+		let (app, early) = (app.clone(), early.clone());
+		move |s| {
+			if let Some(kept) = early.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+				kept.push(s);
+				return;
+			}
+			told(&app, side, session, s)
+		}
 	});
 	let t = Transfers::start(sess, config).await;
-	hub().engines.push(Engine { side, session, peer: peer.clone(), name: label.clone(), label, t: t.clone(), refused: None });
-	// The engine goes on with the rest by itself and says so. A host's half only moves when the
-	// client goes on with it, but it can be given up here.
-	for s in transfer::stored(&dir) {
-		if s.peer == peer && (s.paused || side == Side::Host) {
-			show_stored(app, side, session, s);
+	hub().engines.push(Engine { side, session, peer, name: label.clone(), label, t: t.clone(), refused: None });
+	{
+		// Held, so that later reports stay behind these.
+		let mut early = early.lock().unwrap_or_else(|e| e.into_inner());
+		early.take().into_iter().flatten().for_each(|s| told(app, side, session, s));
+	}
+	Up { app: app.clone(), side, session, t }
+}
+
+/// The folders the copies of a session go to, as `accept` named them and as they really are.
+#[derive(Clone, Default)]
+struct Targets(Arc<Mutex<Vec<(PathBuf, PathBuf)>>>);
+
+impl Targets {
+	fn add(&self, folder: &Path) {
+		let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+		if !g.iter().any(|(f, _)| f == folder) {
+			g.push((folder.into(), fs_browse::canonical_or_same(folder)));
 		}
 	}
-	Up { side, session, t }
-}
 
-fn show_stored(app: &AppHandle, side: Side, session: u64, s: transfer::Stored) {
-	let mut g = hub();
-	if g.items.iter().any(|i| i.side == side && i.status.id == s.id && i.status.peer == s.peer) {
-		return;
-	}
-	let c = g.update(side, session, waiting_status(s));
-	drop(g);
-	if let Some(c) = c {
-		let _ = app.emit("transfer", Told { side, sessions: c.sessions, item: c.status.into() });
-	}
-}
-
-fn waiting_status(s: transfer::Stored) -> Status {
-	Status {
-		id: s.id,
-		peer: s.peer,
-		outgoing: s.outgoing,
-		name: s.name,
-		state: State::Paused(s.reason.unwrap_or(if s.paused { Reason::Paused } else { Reason::Disconnected })),
-		files: 0,
-		bytes: 0,
-		files_total: None,
-		bytes_total: None,
-		bytes_per_s: 0,
-		current: String::new(),
-		problems: Vec::new(),
-		problem_count: 0,
-		links: 0,
-		saved_as: None,
-		confirmed: true,
+	/// Is it `ok` to change `p` in one of them? That gets the real folder and the real path, also
+	/// of what is not there yet: the engine follows no link below a target.
+	fn any(&self, p: &Path, ok: impl Fn(&Path, &Path) -> bool) -> bool {
+		let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+		g.iter().any(|(folder, real)| p.strip_prefix(folder).is_ok_and(|below| ok(real, &real.join(below))))
 	}
 }
 
 /// The client end of an accepted session.
 pub(crate) async fn client(app: &AppHandle, id: u64, sess: &Session) -> Up {
-	let mut config = Config::new(state_dir(app, Side::Play));
-	config.accept = Arc::new(move |_| client_accepts(peer_kind(Side::Play, id)));
+	let config = client_config(state_dir(app, Side::Play), own_folders(app), move || peer_kind(Side::Play, id));
 	start(app, Side::Play, id, sess, String::new(), config).await
+}
+
+/// What the client's engine may do. `own`: Pulsar's folders, `host`: what the other side can do.
+fn client_config(state_dir: PathBuf, own: Vec<PathBuf>, host: impl Fn() -> Peer + Send + Sync + 'static) -> Config {
+	let mut config = Config::new(state_dir);
+	config.existing = Existing::Ask;
+	let targets = Targets::default();
+	config.accept = Arc::new({
+		let targets = targets.clone();
+		move |o| client_accepts(o, host()).inspect(|t| targets.add(&t.folder))
+	});
+	config.before_write = Some(Arc::new(|w| drive::before_write(w.target)));
+	// A folder that is updated may hold ours; what a host puts there is not for them.
+	let ours: Vec<PathBuf> = own.iter().map(|o| fs_browse::canonical_or_same(o)).collect();
+	config.overwrite = Some(Arc::new(move |p| {
+		targets.any(p, |_, real| !ours.iter().any(|o| fs_browse::is_own(real, o)))
+	}));
+	config.restore = Arc::new(move |path| source(Path::new(path), &own));
+	config
 }
 
 /// Files the client did not ask for: refused. Except from an old host, which has no other way to
 /// send one, and may name a file it was asked for differently (a link).
-fn client_accepts(host: Peer) -> Result<PathBuf, Reason> {
-	match host {
-		Peer::Old => Ok(crate::files::received_dir()),
+fn client_accepts(o: &Offer, host: Peer) -> Result<Target, Reason> {
+	match &o.target {
+		Some(t) if o.requested => begun(o, t),
+		_ if host == Peer::Old => drive::begin(crate::files::received_dir()),
 		_ => Err(Reason::Refused),
+	}
+}
+
+/// Its folder was chosen before: it stays that one.
+fn begun(o: &Offer, t: &Target) -> Result<Target, Reason> {
+	// One that was just asked for has the folder, but not yet the mark of its drive.
+	if o.going_on || !t.note.is_empty() {
+		drive::go_on(t)
+	} else {
+		drive::begin(t.folder.clone())
 	}
 }
 
@@ -420,22 +477,42 @@ fn host_config(
 ) -> Config {
 	let mut config = Config::new(state_dir);
 	config.allowed = Arc::new(allowed);
+	let targets = Targets::default();
 	config.accept = Arc::new({
-		let (home, own) = (home.clone(), own.clone());
-		move |o| match o.dest.as_str() {
-			"" => Ok(crate::files::received_dir()),
-			dest => fs_browse::writable_in(home.as_deref().ok_or(Reason::Refused)?, dest, &own).map(crate::files::plain).ok_or_else(|| {
-				tracing::info!(dest, "transfer: refused, not a folder a client may write to");
-				Reason::Refused
-			}),
-		}
+		let (home, own, targets) = (home.clone(), own.clone(), targets.clone());
+		move |o| host_accepts(o, home.as_deref(), &own).inspect(|t| targets.add(&t.folder))
 	});
-	config.resolve = Arc::new(move |path| {
+	config.before_write = Some(Arc::new(|w| drive::before_write(w.target)));
+	config.overwrite = Some(Arc::new({
+		let (home, own) = (home.clone(), fs_browse::canonical_or_same(&own));
+		move |p| targets.any(p, |folder, real| fs_browse::updatable_in(folder, home.as_deref(), real, &own))
+	}));
+	let serve = move |path: &str| {
 		let real = fs_browse::resolve_in(home.as_deref()?, path, &own)?;
 		let own = fs_browse::canonical_or_same(&own);
-		Some(Source::path(real).filter(move |p| !fs_browse::is_own(p, &own)))
-	});
+		Some(Source::path(real).filter(move |p| !fs_browse::is_own(p, &own)).key(path))
+	};
+	config.resolve = Arc::new(serve);
+	config.restore = config.resolve.clone();
 	config
+}
+
+/// Where a client's files go: the folder for received files, or one below HOME it has open.
+fn host_accepts(o: &Offer, home: Option<&Path>, own: &Path) -> Result<Target, Reason> {
+	let open = || home.and_then(|h| fs_browse::writable_in(h, &o.dest, own)).map(crate::files::plain);
+	match &o.target {
+		// It stays where it began, also when another folder was picked meanwhile. A folder that is
+		// not there is not refused: its drive may come back.
+		Some(t) if o.dest.is_empty() || !t.folder.is_dir() || open().as_ref() == Some(&t.folder) => drive::go_on(t),
+		None if o.dest.is_empty() => drive::begin(crate::files::received_dir()),
+		began => match open().filter(|_| began.is_none()) {
+			Some(folder) => drive::begin(folder),
+			None => {
+				tracing::info!(dest = o.dest, "transfer: refused, not a folder a client may write to");
+				Err(Reason::Refused)
+			}
+		},
+	}
 }
 
 /// The peer said its name.
@@ -499,23 +576,24 @@ fn own_folders(app: &AppHandle) -> Vec<PathBuf> {
 
 /// Something of ours to send. Pulsar's own folders never go out, also not inside a folder that
 /// holds them. `None`: it is one of them, or not there.
-///
-/// `true`: it is filtered.
-fn source(path: &Path, own: &[PathBuf]) -> Option<(Source, bool)> {
+fn source(path: &Path, own: &[PathBuf]) -> Option<Source> {
 	let real = std::fs::canonicalize(path).ok()?;
 	let own: Vec<PathBuf> = own.iter().map(|o| fs_browse::canonical_or_same(o)).collect();
 	if own.iter().any(|o| fs_browse::is_own(&real, o)) {
 		return None;
 	}
 	if !own.iter().any(|o| o.starts_with(&real)) {
-		return Some((Source::path(path), false));
+		return Some(Source::path(path));
 	}
-	// The core cannot keep a filter: such a copy does not go on in another session.
 	let mut s = Source::path(real).filter(move |p| !own.iter().any(|o| fs_browse::is_own(p, o)));
 	if let Some(n) = path.file_name() {
 		s = s.named(n.to_string_lossy());
 	}
-	Some((s, true))
+	// After a restart the engine asks for it by this, and it gets its filter again (`restore`).
+	if let Some(key) = path.to_str() {
+		s = s.key(key);
+	}
+	Some(s)
 }
 
 fn send(app: &AppHandle, id: u64, paths: &[PathBuf], dest: &str) -> Result<String, String> {
@@ -524,17 +602,11 @@ fn send(app: &AppHandle, id: u64, paths: &[PathBuf], dest: &str) -> Result<Strin
 		return Err(crate::i18n::t("err.oldPeer").into());
 	}
 	let own = own_folders(app);
-	let (sources, filtered): (Vec<Source>, Vec<bool>) = paths.iter().filter_map(|p| source(p, &own)).unzip();
+	let sources: Vec<Source> = paths.iter().filter_map(|p| source(p, &own)).collect();
 	if sources.is_empty() || sources.len() < paths.len() {
 		return Err(crate::i18n::t("err.file").into());
 	}
-	// Under the lock its first report waits for.
-	let mut g = hub();
-	let id = t.send(sources, dest);
-	if filtered.contains(&true) {
-		g.passing.insert(id.clone());
-	}
-	Ok(id)
+	Ok(t.send(sources, dest))
 }
 
 /// Send files and folders by their full paths (dropped on a window). `dest`: the host's folder
@@ -674,6 +746,10 @@ pub(crate) enum Action {
 	Pause,
 	Resume,
 	Cancel,
+	/// The folder exists over there: bring it up to date, ...
+	Update,
+	/// ... or leave it and make another one.
+	NewCopy,
 	/// Show what was saved in the file manager.
 	Show,
 	/// Take a finished one off the list.
@@ -681,16 +757,27 @@ pub(crate) enum Action {
 }
 
 #[tauri::command]
-pub(crate) fn transfer_action(side: Side, session: u64, id: String, action: Action) -> Result<(), String> {
+pub(crate) fn transfer_action(app: AppHandle, side: Side, session: u64, id: String, action: Action) -> Result<(), String> {
 	let t = || engine(side, session).ok_or_else(no_session);
+	// The session may have ended a moment ago: the answer counts for the next one.
+	let answer = |existing| match engine(side, session) {
+		Some(t) => t.answer(&id, existing),
+		None => transfer::answer(&state_dir(&app, side), &id, existing),
+	};
 	match action {
 		Action::Pause => t()?.pause(&id),
 		Action::Resume => t()?.resume(&id),
 		Action::Cancel => t()?.cancel(&id),
+		Action::Update => {
+			answer(Existing::Update);
+		}
+		Action::NewCopy => {
+			answer(Existing::NewCopy);
+		}
 		Action::Show => {
 			let g = hub();
 			let item = g.items.iter().find(|i| i.side == side && i.status.id == id);
-			if let Some(p) = item.and_then(|i| i.status.saved_as.clone()) {
+			if let Some(p) = item.and_then(|i| i.status.saved_as().map(Path::to_path_buf)) {
 				drop(g);
 				crate::toast::reveal_in_folder(&p);
 			}

@@ -341,6 +341,11 @@ pub(crate) async fn pair_device(app: AppHandle, state: State<'_, AppState>, targ
 pub(crate) async fn unpair_device(app: AppHandle, state: State<'_, AppState>, target: String) -> Result<bool, String> {
 	let relay = relay(&state);
 	update(&app, &entry_key(&relay, &target), |e| e.paired = false);
+	// What is unfinished with it goes, whether it can be reached now or not.
+	let known = pulsar_core::proto::DeviceId::parse(&target).and_then(|id| crate::util::known_peer_key(&app, &relay, &id));
+	if let Some(k) = known {
+		crate::transfers::forget(&app, crate::transfers::Side::Play, &k);
+	}
 	let remote = async {
 		let (mut sess, _) = open_authed(&app, &state, &target).await.ok()??;
 		if let Some(k) = sess.peer_pubkey().await {

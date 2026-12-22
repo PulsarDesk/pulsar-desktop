@@ -84,7 +84,7 @@ fn peer_key_entry(relay: &str, id: &DeviceId) -> String {
 /// The pinned public key for a device id on a specific relay, if we've connected to it
 /// before. Keyed by (relay, id) — see `peer_key_entry` — so that a pin learned on one
 /// relay does not influence connects made through a different relay.
-fn known_peer_key(app: &AppHandle, relay: &str, id: &DeviceId) -> Option<PublicKey> {
+pub(crate) fn known_peer_key(app: &AppHandle, relay: &str, id: &DeviceId) -> Option<PublicKey> {
 	let raw = std::fs::read_to_string(known_peers_path(app)).ok()?;
 	let map: std::collections::HashMap<String, String> = serde_json::from_str(&raw).ok()?;
 	let hex = map.get(&peer_key_entry(relay, id))?;

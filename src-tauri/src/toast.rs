@@ -34,7 +34,8 @@ const LIFETIME: Duration = Duration::from_secs(7);
 /// fixed: input_notice::fix), `input-on` (that fix worked), `guess-2fa` (`name` = how many wrong
 /// codes; stays until closed); the file manager has no remote delete/rename yet, so
 /// `file-del` / `file-mod` are reserved. `file-out`: a copy to the other side is through;
-/// `file-stop`: one stopped (`note` = why).
+/// `file-stop`: one stopped (`note` = why); `file-ask`: one waits for an answer, because its folder
+/// exists at the target (stays until that is given, the Files window opens, or the session ends).
 #[derive(Clone, Serialize)]
 pub(crate) struct Toast {
 	id: u64,
@@ -60,7 +61,7 @@ pub(crate) struct Toast {
 	/// File notices: why a copy stopped (an id of `pulsar_core::transfer::Reason`), `left_out`
 	/// when some of its files were, or empty.
 	note: String,
-	/// `file-out` / `file-stop` on a client: the play whose Files window a click opens.
+	/// `file-out` / `file-stop` / `file-ask` on a client: the play whose Files window a click opens.
 	#[serde(skip)]
 	play: Option<u64>,
 }
@@ -77,6 +78,44 @@ pub(crate) fn file_received(app: &AppHandle, peer: &str, name: &str, path: &Path
 /// client session it belongs to.
 pub(crate) fn file_note(app: &AppHandle, kind: &'static str, name: &str, peer: &str, note: &str, play: Option<u64>) {
 	file_notice(app, kind, name, peer, note, None, play);
+}
+
+/// A folder that is copied exists at the target, and the Files window of `play`, which asks what to
+/// do, is not on screen. One notice for all that this session asks.
+pub(crate) fn file_question(app: &AppHandle, name: &str, peer: &str, play: u64) {
+	retain(|t| !asks(t, play));
+	insert(app, Toast {
+		id: 0,
+		kind: "file-ask",
+		name: name.into(),
+		peer: peer.into(),
+		path: None,
+		chat_peer: None,
+		input: None,
+		call: None,
+		since: 0,
+		note: String::new(),
+		play: Some(play),
+	});
+}
+
+/// Nothing of `play` waits for an answer any more, or its Files window shows the question.
+pub(crate) fn question_over(app: &AppHandle, play: u64) {
+	if retain(|t| !asks(t, play)) {
+		sync(app);
+	}
+}
+
+fn asks(t: &Toast, play: u64) -> bool {
+	t.kind == "file-ask" && t.play == Some(play)
+}
+
+/// Were some taken out?
+fn retain(keep: impl Fn(&Toast) -> bool) -> bool {
+	let mut g = TOASTS.lock().unwrap_or_else(|e| e.into_inner());
+	let before = g.len();
+	g.retain(keep);
+	g.len() != before
 }
 
 fn file_notice(
@@ -279,7 +318,7 @@ fn expire(app: &AppHandle, id: u64) {
 }
 
 /// Add `t` (its id assigned here) and show the stack. Past [`MAX_VISIBLE`], the oldest
-/// ordinary notices make room; call cards and the guessing notice are never pushed out.
+/// ordinary notices make room; call cards, the guessing notice and questions are never pushed out.
 fn insert(app: &AppHandle, mut t: Toast) -> u64 {
 	let id = NEXT.fetch_add(1, Ordering::Relaxed);
 	t.id = id;
@@ -294,7 +333,7 @@ fn insert(app: &AppHandle, mut t: Toast) -> u64 {
 
 fn make_room(g: &mut Vec<Toast>) {
 	while g.len() > MAX_VISIBLE {
-		match g.iter().position(|t| t.call.is_none() && t.kind != "guess-2fa") {
+		match g.iter().position(|t| t.call.is_none() && t.kind != "guess-2fa" && t.kind != "file-ask") {
 			Some(i) => {
 				g.remove(i);
 			}
@@ -304,13 +343,7 @@ fn make_room(g: &mut Vec<Toast>) {
 }
 
 fn dismiss(app: &AppHandle, id: u64) {
-	let changed = {
-		let mut g = TOASTS.lock().unwrap_or_else(|e| e.into_inner());
-		let before = g.len();
-		g.retain(|t| t.id != id);
-		g.len() != before
-	};
-	if changed {
+	if retain(|t| t.id != id) {
 		sync(app);
 	}
 }
@@ -509,12 +542,10 @@ fn file_uri(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::{chat_preview, make_room, Toast, MAX_VISIBLE};
+	use super::{asks, chat_preview, make_room, Toast, MAX_VISIBLE};
 
-	/// Whoever guesses the codes must not be able to push the notice about it off the screen.
-	#[test]
-	fn other_notices_do_not_push_the_guessing_notice_out() {
-		let toast = |id, kind| Toast {
+	fn toast(id: u64, kind: &'static str) -> Toast {
+		Toast {
 			id,
 			kind,
 			name: String::new(),
@@ -526,7 +557,12 @@ mod tests {
 			since: 0,
 			note: String::new(),
 			play: None,
-		};
+		}
+	}
+
+	/// Whoever guesses the codes must not be able to push the notice about it off the screen.
+	#[test]
+	fn other_notices_do_not_push_the_guessing_notice_out() {
 		let mut list = vec![toast(1, "guess-2fa")];
 		for id in 2..20 {
 			list.push(toast(id, "chat-in"));
@@ -534,6 +570,18 @@ mod tests {
 		}
 		assert_eq!(list.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 17, 18, 19]);
 		assert_eq!(list.len(), MAX_VISIBLE);
+	}
+
+	#[test]
+	fn a_question_stays_until_it_is_answered() {
+		let mut list = vec![Toast { play: Some(4), ..toast(1, "file-ask") }];
+		for id in 2..20 {
+			list.push(toast(id, "file-in"));
+			make_room(&mut list);
+		}
+		assert_eq!(list[0].id, 1);
+		assert!(asks(&list[0], 4) && !asks(&list[0], 5));
+		assert!(!asks(&Toast { play: Some(4), ..toast(2, "file-stop") }, 4));
 	}
 
 	#[test]

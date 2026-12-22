@@ -63,7 +63,7 @@ async fn rig_saving(name: &str, received: bool) -> Rig {
 	if received {
 		let (rules, to) = (config.accept.clone(), dir.join("received"));
 		config.accept = Arc::new(move |o| match rules(o) {
-			Ok(_) if o.dest.is_empty() => Ok(to.clone()),
+			Ok(_) if o.dest.is_empty() => Ok(to.clone().into()),
 			r => r,
 		});
 	}
@@ -84,7 +84,7 @@ async fn rig_saving(name: &str, received: bool) -> Rig {
 	});
 	let mut sess = client.connect_direct(host.local_addr().unwrap(), None).await.unwrap();
 	let seen = Arc::new(Mutex::new(Vec::new()));
-	let mut config = Config::new(dir.join("state/client"));
+	let mut config = client_config(dir.join("state/client"), Vec::new(), || Peer::New);
 	config.on_status = Arc::new({
 		let seen = seen.clone();
 		move |s| seen.lock().unwrap().push(s)
@@ -143,8 +143,7 @@ async fn folders_go_both_ways_without_pulsars_own_files() {
 	write(mine.join("Oyun/other/device.json"), b"secret");
 
 	// Pulsar's data folder is inside what is sent: it stays here.
-	let (s, filtered) = source(&mine.join("Oyun"), &[mine.join("Oyun/other")]).unwrap();
-	assert!(filtered);
+	let s = source(&mine.join("Oyun"), &[mine.join("Oyun/other")]).unwrap();
 	assert!(source(&mine.join("Oyun/other"), &[mine.join("Oyun/other")]).is_none());
 	let id = r.client.send(vec![s], "Games");
 	assert_eq!(r.end(&id).await.state, State::Done);
@@ -153,13 +152,20 @@ async fn folders_go_both_ways_without_pulsars_own_files() {
 	assert!(there.join("ğ boş.txt").is_file() && there.join("empty").is_dir());
 	assert!(!there.join("other").exists() && !there.join("dev.pulsar.app").exists());
 
+	// A folder that is not there is not made: a drive may belong there.
+	let id = r.client.fetch("Games/Oyun", true, r.dir.join("unplugged"));
+	r.until(&id, "no folder", |s| s.state == State::Paused(Reason::NoFolder)).await;
+	assert!(!r.dir.join("unplugged").exists());
+	r.client.cancel(&id);
+
 	// The other way: the host keeps its own folder too.
 	write(r.home.join("Games/Oyun/dev.pulsar.app/identity.key"), b"secret");
 	let into = r.dir.join("got");
+	std::fs::create_dir_all(&into).unwrap();
 	let id = r.client.fetch("Games/Oyun", true, into.clone());
 	let s = r.end(&id).await;
 	assert_eq!(s.state, State::Done);
-	assert_eq!(s.saved_as.map(|p| std::fs::canonicalize(p).unwrap()), Some(std::fs::canonicalize(into.join("Oyun")).unwrap()));
+	assert_eq!(s.saved_as().map(|p| std::fs::canonicalize(p).unwrap()), Some(std::fs::canonicalize(into.join("Oyun")).unwrap()));
 	assert_eq!(std::fs::read(into.join("Oyun/data/a.bin")).unwrap(), [7; 200_000]);
 	assert!(!into.join("Oyun/dev.pulsar.app").exists());
 }
@@ -279,14 +285,7 @@ async fn an_old_clients_cut_upload_is_told_once() {
 }
 
 fn status(id: &str, state: State, bytes: u64) -> Status {
-	let mut s = waiting_status(transfer::Stored {
-		id: id.into(),
-		peer: "p".into(),
-		outgoing: true,
-		name: "Oyun".into(),
-		paused: false,
-		reason: None,
-	});
+	let mut s = Status { id: id.into(), peer: "p".into(), outgoing: true, name: "Oyun".into(), confirmed: true, ..Status::default() };
 	(s.state, s.bytes, s.bytes_total) = (state, bytes, Some(100));
 	s
 }
@@ -311,25 +310,17 @@ async fn a_copy_moves_to_the_session_that_is_left() {
 	// The second window took it over: the first one's goodbye is old news.
 	h.update(Side::Play, 2, status("a", State::Running, 50)).unwrap();
 	assert!(h.update(Side::Play, 1, status("a", State::Paused(Reason::Disconnected), 40)).is_none());
-	// The second one closes: go on in the first.
-	let gone = status("a", State::Paused(Reason::Disconnected), 60);
-	assert!(h.update(Side::Play, 2, gone).unwrap().go_on.is_some());
-	// The last one closes: nothing to go on in.
+	// The second one closes, and the engine goes on in the first.
+	h.update(Side::Play, 2, status("a", State::Paused(Reason::Disconnected), 60)).unwrap();
 	h.engines.retain(|e| e.session == 1);
-	h.update(Side::Play, 1, status("a", State::Running, 70)).unwrap();
-	let c = h.update(Side::Play, 1, status("a", State::Paused(Reason::Disconnected), 70)).unwrap();
-	assert!(c.go_on.is_none());
+	let c = h.update(Side::Play, 1, status("a", State::Running, 70)).unwrap();
+	assert_eq!((c.before, c.sessions), (Some(State::Paused(Reason::Disconnected)), vec![1]));
 
 	// A report without numbers keeps the last ones.
 	let mut bare = status("a", State::Paused(Reason::Paused), 0);
 	bare.bytes_total = None;
 	let c = h.update(Side::Play, 1, bare).unwrap();
 	assert_eq!((c.status.bytes, c.status.bytes_total), (70, Some(100)));
-
-	// The core keeps nothing of a filtered copy: it does not claim to go on later.
-	h.passing.insert("f".into());
-	let c = h.update(Side::Play, 1, status("f", State::Paused(Reason::Disconnected), 9)).unwrap();
-	assert_eq!(c.status.state, State::Failed(Reason::Incomplete));
 
 	// As a host this device has its own list, also for the same peer.
 	assert!(h.update(Side::Host, 9, status("a", State::Running, 1)).unwrap().before.is_none());
@@ -343,6 +334,158 @@ async fn a_copy_moves_to_the_session_that_is_left() {
 
 #[test]
 fn a_client_takes_unasked_files_from_an_old_host_only() {
-	assert_eq!(client_accepts(Peer::New), Err(Reason::Refused));
-	assert_eq!(client_accepts(Peer::Unknown), Err(Reason::Refused));
+	let o = Offer::default();
+	assert_eq!(client_accepts(&o, Peer::New), Err(Reason::Refused));
+	assert_eq!(client_accepts(&o, Peer::Unknown), Err(Reason::Refused));
+	// A target alone is no request: only what this device asked for is.
+	let o = Offer { target: Some(std::env::temp_dir().into()), ..o };
+	assert_eq!(client_accepts(&o, Peer::New), Err(Reason::Refused));
+	// What was asked for goes where it was asked to, whatever the host is.
+	let t = client_accepts(&Offer { requested: true, ..o }, Peer::New).unwrap();
+	assert_eq!(t.folder, std::env::temp_dir());
+	assert!(!t.note.is_empty(), "the drive is remembered");
+}
+
+#[test]
+fn a_host_keeps_the_target_a_copy_began_with() {
+	let home = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("pulsar-target-{}", std::process::id()));
+	for d in ["Games", "Other", ".ssh"] {
+		std::fs::create_dir_all(home.join(d)).unwrap();
+	}
+	let accept = |o: &Offer| host_accepts(o, Some(&home), &home.join("own"));
+	let folder = |d: &str| crate::files::plain(home.join(d));
+	let new = Offer { dest: "Games".into(), folder: true, ..Offer::default() };
+	let began = accept(&new).unwrap();
+	assert_eq!(began.folder, folder("Games"));
+	assert!(!began.note.is_empty());
+	let later = Offer { going_on: true, target: Some(began.clone()), ..new.clone() };
+	assert_eq!(accept(&later), Ok(began.clone()));
+	// The folder for received files may be another one by now.
+	let received = Offer { dest: String::new(), ..later.clone() };
+	assert_eq!(accept(&received), Ok(began.clone()));
+	// Its drive is out: it waits. (The engine says so for a folder that is only gone.)
+	let out = Target { note: folder("Games/nothing here").to_str().unwrap().into(), ..began.clone() };
+	assert_eq!(accept(&Offer { target: Some(out), ..later.clone() }), Err(Reason::NoDrive));
+	let gone = Target { folder: folder("Games/gone"), note: String::new() };
+	assert_eq!(accept(&Offer { dest: "Games/gone".into(), target: Some(gone.clone()), ..later.clone() }), Ok(gone));
+	// What a client asks for is checked each time, also for a copy that goes on.
+	for dest in ["Other", ".ssh", "..", "own"] {
+		assert_eq!(accept(&Offer { dest: dest.into(), ..later.clone() }), Err(Reason::Refused), "{dest}");
+	}
+	assert_eq!(accept(&Offer { dest: "missing".into(), ..new }), Err(Reason::Refused));
+	let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A question as the engine asks it: its type cannot be made here.
+async fn asked(r: &Rig) -> Status {
+	let mine = r.dir.join("mine");
+	write(mine.join("Oyun/save.dat"), b"old, from the client");
+	write(r.home.join("Games/Oyun/save.dat"), b"newer, at the host");
+	write(r.home.join("Games/Oyun/mod.txt"), b"only at the host");
+	let id = r.client.send(vec![Source::path(mine.join("Oyun"))], "Games");
+	r.until(&id, "the question", asks).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_that_exists_is_asked_about() {
+	let r = rig("ask").await;
+	let there = r.home.join("Games");
+	let q = asked(&r).await;
+	assert_eq!((q.state, q.question.as_ref().unwrap().folders.as_slice()), (State::Waiting, &["Oyun".to_string()][..]));
+	assert_eq!(std::fs::read(there.join("Oyun/save.dat")).unwrap(), b"newer, at the host", "nothing moves before the answer");
+	assert!(r.client.answer(&q.id, Existing::Update));
+	assert_eq!(r.end(&q.id).await.state, State::Done);
+	assert_eq!(std::fs::read(there.join("Oyun/save.dat")).unwrap(), b"old, from the client");
+	assert!(there.join("Oyun/mod.txt").is_file(), "an update deletes nothing");
+
+	// The same folder again, as a new copy.
+	std::fs::write(r.dir.join("mine/Oyun/save.dat"), b"third").unwrap();
+	let id = r.client.send(vec![Source::path(r.dir.join("mine/Oyun"))], "Games");
+	r.until(&id, "the question", asks).await;
+	assert!(r.client.answer(&id, Existing::NewCopy));
+	assert_eq!(r.end(&id).await.state, State::Done);
+	assert_eq!(std::fs::read(there.join("Oyun/save.dat")).unwrap(), b"old, from the client");
+	assert_eq!(std::fs::read(there.join("Oyun (1)/save.dat")).unwrap(), b"third");
+
+	// Fetching asks here as well, about a folder of this device.
+	write(r.dir.join("got/Oyun/save.dat"), b"mine");
+	let id = r.client.fetch("Games/Oyun", true, r.dir.join("got"));
+	let s = r.until(&id, "the question", asks).await;
+	assert!(!s.outgoing);
+	r.client.cancel(&id);
+	assert_eq!(r.end(&id).await.state, State::Failed(Reason::Cancelled));
+	assert_eq!(std::fs::read(r.dir.join("got/Oyun/save.dat")).unwrap(), b"mine");
+}
+
+/// What the client may not reach does not become reachable by an update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_leaves_pulsars_own_files_alone() {
+	let r = rig("askown").await;
+	let mine = r.dir.join("mine");
+	for d in [&mine, &r.home.join("Games")] {
+		write(d.join("Oyun/a.txt"), d.to_str().unwrap().as_bytes());
+		write(d.join("Oyun/dev.pulsar.app/identity.key"), d.to_str().unwrap().as_bytes());
+	}
+	// (`source` would leave that folder out; another client need not.)
+	let id = r.client.send(vec![Source::path(mine.join("Oyun"))], "Games");
+	r.until(&id, "the question", asks).await;
+	assert!(r.client.answer(&id, Existing::Update));
+	let s = r.end(&id).await;
+	assert_eq!(s.state, State::Done);
+	let there = r.home.join("Games");
+	let is = |p: &str, d: &Path| assert_eq!(std::fs::read(there.join(p)).unwrap(), d.to_str().unwrap().as_bytes(), "{p}");
+	is("Oyun/a.txt", &mine);
+	is("Oyun/dev.pulsar.app/identity.key", &there);
+	assert!(s.problem_count > 0 && s.problems.iter().all(|p| p.reason == Reason::Refused), "{:?}", s.problems);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_is_told_once_per_session() {
+	let r = rig("hubask").await;
+	let q = asked(&r).await;
+	let mut h = Hub::default();
+	// After a restart it is on the list first, without a word.
+	h.take_in(Side::Play, 1, [q.clone()].into_iter());
+	assert!(h.items[0].status.question.is_none());
+	let c = h.update(Side::Play, 1, q.clone()).unwrap();
+	assert!(c.asks && c.status.question.is_some());
+	let c = h.update(Side::Play, 1, q.clone()).unwrap();
+	assert!(!c.asks && !c.answered);
+	assert_eq!(serde_json::to_value(View::from(c.status)).unwrap()["question"]["folders"][0], "Oyun");
+	// The next session asks again.
+	assert!(h.update(Side::Play, 2, q.clone()).unwrap().asks);
+	// Two of them: the notice goes with the last one.
+	h.update(Side::Play, 2, Status { id: "other".into(), ..q.clone() }).unwrap();
+	let answer = |id: &str| Status { id: id.into(), question: None, ..q.clone() };
+	assert!(!h.update(Side::Play, 2, answer("other")).unwrap().answered);
+	assert!(h.update(Side::Play, 2, answer(&q.id)).unwrap().answered);
+	assert!(h.items.iter().all(|i| i.status.question.is_none()));
+}
+
+/// The app was closed with a question open and a copy half way whose source has a filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_keeps_questions_and_filters() {
+	let r = rig("keep").await;
+	let q = asked(&r).await;
+	let state = r.dir.join("state/client");
+	let left = transfer::stored(&state);
+	let s = left.iter().find(|s| s.id == q.id).unwrap().status();
+	assert_eq!((s.state, asks(&s)), (State::Waiting, true));
+	assert!(transfer::answer(&state, &q.id, Existing::NewCopy), "also without a session");
+	// The filter comes back by the source's key.
+	let own = r.dir.join("mine/Oyun/other");
+	write(own.join("device.json"), b"secret");
+	let config = client_config(state, vec![own.clone()], || Peer::New);
+	assert!((config.restore)(r.dir.join("mine/Oyun").to_str().unwrap()).is_some());
+	assert!((config.restore)(own.to_str().unwrap()).is_none());
+}
+
+#[test]
+fn a_view_carries_no_long_lists() {
+	let mut s = status("a", State::Done, 100);
+	s.saved = vec!["one".into(), "two".into()];
+	s.folder = Some("here".into());
+	let v = serde_json::to_value(View::from(s)).unwrap();
+	assert_eq!((v["path"].as_str(), v["saved"].as_array().map(Vec::len)), (Some("one"), Some(0)));
+	assert!(v["folder"].is_null());
 }

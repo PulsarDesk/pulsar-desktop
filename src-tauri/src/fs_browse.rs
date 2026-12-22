@@ -104,9 +104,30 @@ pub(crate) fn writable_in(home: &Path, rel: &str, own: &Path) -> Option<PathBuf>
 	let real = resolve_in(home, rel, own).filter(|p| p.is_dir())?;
 	let below: Vec<String> =
 		real.strip_prefix(home).ok()?.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
-	let system = |n: &String| n.starts_with('.') || n == "appdata" || n == "library";
-	let ok = !below.is_empty() && (!below.iter().any(system) || below.iter().any(|n| n == "steamapps"));
+	let ok = !below.is_empty() && (!below.iter().any(|n| system(n)) || below.iter().any(|n| n == "steamapps"));
 	ok.then_some(real)
+}
+
+/// A folder of HOME where programs look for what to start (lower case).
+fn system(name: &str) -> bool {
+	name.starts_with('.') || name == "appdata" || name == "library"
+}
+
+/// May a client that updates a folder replace or add `p`? `folder` is where its copies go (what
+/// [`writable_in`] or the user here chose); `p` need not exist, and has its real name if it does.
+/// All paths canonical. When HOME itself is that folder, or below it, the places [`writable_in`]
+/// keeps closed stay closed: there the client's `.ssh` would be the one of this user.
+pub(crate) fn updatable_in(folder: &Path, home: Option<&Path>, p: &Path, own: &Path) -> bool {
+	if is_own(p, own) || !p.starts_with(folder) {
+		return false;
+	}
+	match home.filter(|h| h.starts_with(folder)) {
+		None => true,
+		Some(home) => {
+			let first = p.strip_prefix(home).ok().and_then(|b| b.components().next());
+			first.is_some_and(|c| !system(&c.as_os_str().to_string_lossy().to_lowercase()))
+		}
+	}
 }
 
 /// List a directory by its HOME-relative path, sorted dirs-first then
@@ -475,6 +496,29 @@ mod tests {
 			assert_eq!(writable_in(&home, "docs/keys", &own), None);
 			assert_eq!(writable_in(&home, "docs/out", &own), None);
 		}
+		let _ = std::fs::remove_dir_all(&home);
+	}
+
+	#[test]
+	fn an_update_stays_out_of_what_is_not_the_clients() {
+		let (home, own) = home("update");
+		let may = |folder: &Path, p: &str| updatable_in(folder, Some(&home), &home.join(p), &own);
+		// Into a folder it has open: all of it, whether it exists or not, but nothing of Pulsar's.
+		let docs = home.join("docs");
+		assert!(may(&docs, "docs/Game") && may(&docs, "docs/Game/.git/config") && may(&docs, "docs/new/x"));
+		assert!(!may(&docs, "docs/Dev.Pulsar.App/x") && !may(&docs, "custom/b.txt") && !may(&docs, ".ssh"));
+		assert!(may(&home.join("custom"), "custom/b.txt") && !may(&home.join("custom"), "custom/data/new"));
+		// Received files go to HOME itself: a folder of that name there is no ordinary one.
+		for p in ["", ".ssh", ".SSH/authorized_keys", "AppData/Roaming/x", "APPDATA", "Library/LaunchAgents/a.plist", "custom/data"] {
+			assert!(!may(&home, p), "{p}");
+		}
+		assert!(may(&home, "Game/data.pak") && may(&home, "Game/.git/config"));
+		// To a folder above it: nothing outside HOME is a client's to change.
+		let above = home.parent().unwrap();
+		assert!(may(above, "Game/x") && !may(above, "../other/x") && !may(above, ".ssh/x"));
+		assert!(!updatable_in(above, Some(&home), &above.join("other/x"), &own));
+		// A folder the user picked in a hidden place is their choice.
+		assert!(may(&home.join(".local/in"), ".local/in/Game/x"));
 		let _ = std::fs::remove_dir_all(&home);
 	}
 
