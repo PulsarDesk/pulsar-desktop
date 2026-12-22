@@ -277,6 +277,9 @@ fn real_streams_are_completed() {
 		(Codec::H264, &include_bytes!("../../../pulsar-render/testdata/test-444.h264")[..]),
 		(Codec::H265, &include_bytes!("../../../pulsar-render/testdata/test.h265")[..]),
 		(Codec::H265, &include_bytes!("../../../pulsar-render/testdata/test-444.h265")[..]),
+		// The clips of the still-picture tests.
+		(Codec::H264, &include_bytes!("../../../../src-tauri/src/video_still/fixtures/sdr.h264")[..]),
+		(Codec::H265, &include_bytes!("../../../../src-tauri/src/video_still/fixtures/sdr.hevc")[..]),
 	] {
 		let colour = |au: &[u8]| {
 			let r = nal_ranges(codec, au).into_iter().find(|r| is_sps(codec, au[r.start])).expect("an SPS");
