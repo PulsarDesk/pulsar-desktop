@@ -4229,7 +4229,9 @@ pub(super) fn make_on_stream(
 						// above), never to the ffmpeg CLI absorb, which would keep a dead pipeline.
 						last_ff_req = None;
 						tracing::info!(encoder = ?genc, codec = ?gcodec, started, in_process, "x11 gst encode spawned");
-						crate::hw_report::journal::note_host_stream(&base_label, if kms { "KMS" } else { "ximagesrc" });
+						if started {
+							crate::hw_report::journal::note_host_stream(&base_label, if kms { "KMS" } else { "ximagesrc" });
+						}
 						let _ = stats_out.try_send(DataMsg::Stats(base_label));
 						let _ = stats_out.try_send(DataMsg::DisplayRotation(display_rotation(None)));
 						// No per-process audio loopback on the x11/gst (Linux) path (Windows-only).
