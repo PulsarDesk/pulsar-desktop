@@ -280,7 +280,7 @@ fn media_features() -> Vec<String> {
 /// Media Foundation encoder, which never ran on that hardware. AV1 is then left out of
 /// `StreamCaps::codecs`, because every client's automatic pick takes AV1 first; a client that
 /// knows this feature may still offer it as a codec picked by name (the host streams it).
-const FEAT_AV1_BY_REQUEST: &str = "av1-by-request";
+pub(crate) const FEAT_AV1_BY_REQUEST: &str = "av1-by-request";
 
 /// What the encoder that carries a stream does about a lost frame without a keyframe:
 /// `(reference-frame invalidation, intra refresh)`.
@@ -1862,6 +1862,7 @@ pub(crate) async fn bring_online(
 					cap_gen.clone(),
 					last_req_store.clone(),
 					host_restart.clone(),
+					nack_restream_tx.clone(),
 					#[cfg(windows)]
 					force_restart,
 					#[cfg(windows)]
@@ -2697,16 +2698,31 @@ pub(crate) async fn bring_online(
 								.iter()
 								.map(|e| e.id.clone())
 								.collect();
-							let hw_h265 = lc.encoders.iter().any(|e| {
+							let mut hw_h265 = lc.encoders.iter().any(|e| {
 								e.id != "software" && e.codecs.iter().any(|c| c == "h265")
 							});
 							// AV1 only from a validated HARDWARE encoder (software realtime AV1
 							// isn't viable on the hosts we target — same rule as hw_h265). Mirrors
 							// the inline fallback so the probed and inline paths advertise the same
 							// codecs; without this AV1 is never negotiated even when both ends support it.
-							let hw_av1 = lc.encoders.iter().any(|e| {
+							let mut hw_av1 = lc.encoders.iter().any(|e| {
 								e.id != "software" && e.codecs.iter().any(|c| c == "av1")
 							});
+							// While the NVIDIA driver hangs, a codec only NVENC encodes here would get
+							// this client no picture at all: H.264 always has an encoder. NVENC stays
+							// in `encoders`, so the stream can still move to it when it is back.
+							#[cfg(windows)]
+							if crate::process::nvenc_stalled() {
+								let ffmpeg = crate::process::ffmpeg_bin(&app_h);
+								let others = |c: &str| {
+									lc.encoders.iter().any(|e| {
+										e.id != "nvenc" && e.id != "software" && e.codecs.iter().any(|x| x == c)
+									}) || crate::process::software_codecs(&ffmpeg)
+										.contains(&crate::process::codec_from_str(c))
+								};
+								hw_h265 &= others("h265");
+								hw_av1 &= others("av1");
+							}
 							// Only an untested Media Foundation AV1: not for an automatic pick.
 							#[cfg(windows)]
 							let av1_auto = {

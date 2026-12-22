@@ -46,12 +46,16 @@ fn fallback(app: &AppHandle, features: Vec<String>) -> StreamCaps {
 		.and_then(|s| serde_json::from_str::<StreamCaps>(&s).ok());
 	match cached {
 		Some(mut c) => {
+			// The cached features beyond the transport's own belong to the cached codecs.
+			let extra: Vec<String> = c.features.drain(..).filter(|f| f == crate::host::FEAT_AV1_BY_REQUEST).collect();
 			c.features = features;
+			c.features.extend(extra);
 			c
 		}
 		None => StreamCaps {
 			codecs: vec!["h264".into()],
-			encoders: vec!["software".into()],
+			// Nothing is known to encode here yet.
+			encoders: Vec::new(),
 			features,
 			displays: Vec::new(),
 		},

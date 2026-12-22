@@ -1182,6 +1182,12 @@ pub fn nvenc_codecs_now() -> Vec<pulsar_capture::Codec> {
 	nv::state().lock().unwrap().usable().unwrap_or_default()
 }
 
+/// Whether a stream's native NVENC path stalled and the driver has not answered since.
+#[cfg(windows)]
+pub fn nvenc_stalled() -> bool {
+	nv::state().lock().unwrap().stalled
+}
+
 /// How many times the NVIDIA driver came back after having been stuck. A stream whose native
 /// path stalled notes it and keeps off NVENC until it has moved on: stalling again right away
 /// is the one thing a restart must not do, and a later value is the sign that it will not.
@@ -2402,10 +2408,16 @@ pub fn apply_render_lib_env(cmd: &mut std::process::Command) {
 		}
 		let appdir = std::env::var_os("APPDIR").filter(|d| !d.is_empty());
 		let mut dirs: Vec<std::ffi::OsString> = Vec::new();
+		let bundled_lib = appdir.as_ref().map(|d| std::path::Path::new(d).join("usr/lib"));
+		let bundles = |so: &str| bundled_lib.as_ref().is_some_and(|l| l.join(so).exists());
 		let prefer_system = prefer_system_ffmpeg(std::env::var("PULSAR_PREFER_SYSTEM_FFMPEG").ok().as_deref())
 			// Auto: the documented RK3588 appliance case — inside an AppImage, on a
-			// Rockchip SoC, where the bundled ffmpeg is the rkmpp-less generic build.
-			.unwrap_or_else(|| appdir.is_some() && std::path::Path::new("/dev/mpp_service").exists());
+			// Rockchip SoC, where the bundled ffmpeg is the rkmpp-less generic build. Not for a
+			// renderer built on GStreamer (no libavcodec in the bundle): the system's folder in
+			// front would only put its libgstreamer under the bundle's plugins.
+			.unwrap_or_else(|| {
+				bundles("libavcodec.so.58") && std::path::Path::new("/dev/mpp_service").exists()
+			});
 		if prefer_system {
 			// Debian/Ubuntu multiarch layout. The soname (`.58`) must match the ffmpeg major
 			// `pulsar-render` is linked against (ffmpeg-sys-next); if the host has a different
@@ -2416,13 +2428,11 @@ pub fn apply_render_lib_env(cmd: &mut std::process::Command) {
 			}
 		}
 		// AppImage: linuxdeploy gives the sidecar (usr/lib/Pulsar/resources/) a bare `$ORIGIN`
-		// RUNPATH, so without this its libav*.58 resolve from the HOST — absent on every
-		// distro but Ubuntu 22.04, and the renderer dies at load (black viewer).
-		if let Some(appdir) = &appdir {
-			let lib = std::path::Path::new(appdir).join("usr/lib");
-			if lib.join("libavcodec.so.58").exists() {
-				dirs.push(lib.into_os_string());
-			}
+		// RUNPATH, so without this its libraries (GStreamer 1.20; libav*.58 in a libav build)
+		// resolve from the HOST — another version or none at all, and the renderer dies at load
+		// (black viewer).
+		if bundles("libgstreamer-1.0.so.0") || bundles("libavcodec.so.58") {
+			dirs.extend(bundled_lib.map(|l| l.into_os_string()));
 		}
 		if dirs.is_empty() {
 			return;

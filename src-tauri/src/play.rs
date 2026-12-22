@@ -404,7 +404,7 @@ pub(crate) async fn start_remote_play(
 	// the Pi's rkmpp can't decode, so HEVC is dropped and "auto" lands on h264). "auto"
 	// picks by quality (av1 > h265 > h264). The SDP is written from this AFTER the pick,
 	// so the codec on the wire and the client's decoder can never disagree.
-	let allowed: Vec<String> = host_caps
+	let mut allowed: Vec<String> = host_caps
 		.codecs
 		.iter()
 		.filter(|c| client_codecs.iter().any(|d| d == *c))
@@ -418,6 +418,15 @@ pub(crate) async fn start_remote_play(
 		})
 		.cloned()
 		.collect();
+	// AV1 the host encodes but does not list (its encoder never ran on such hardware): only for a
+	// user who picked AV1 by name, never for an automatic pick.
+	if codec == "av1"
+		&& !allowed.contains(&codec)
+		&& client_codecs.contains(&codec)
+		&& host_caps.features.iter().any(|f| f == crate::host::FEAT_AV1_BY_REQUEST)
+	{
+		allowed.push(codec.clone());
+	}
 	// Codecs this renderer decodes AND presents in 4:4:4 (startup probe), within the negotiated
 	// set; travels in every request so the host encodes 4:4:4 only in one of them. Narrowed to
 	// the session's pixel rate below (`yuv444_fits`) once that is known.
