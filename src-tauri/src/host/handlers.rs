@@ -610,11 +610,14 @@ impl CallEcho {
 	}
 
 	fn clean(&mut self, bytes: &[u8]) -> Vec<u8> {
-		if self.pending.is_empty() && !crate::pcm_out::far_end::active() {
+		let channels = self.streams.len();
+		// A pipe read may end inside a frame (4096 B are no whole number of 5.1 frames): the rest
+		// waits, or a far end that starts next would be cancelled in the wrong channels.
+		let whole = bytes.len() % (channels * 4) == 0;
+		if self.pending.is_empty() && whole && !crate::pcm_out::far_end::active() {
 			return bytes.to_vec();
 		}
 		self.pending.extend_from_slice(bytes);
-		let channels = self.streams.len();
 		let frames = self.pending.len() / (channels * 4);
 		let whole: Vec<u8> = self.pending.drain(..frames * channels * 4).collect();
 		let Some(far) = crate::pcm_out::far_end::window(std::time::Instant::now(), frames) else {
@@ -5793,6 +5796,24 @@ fn native_codec(codec: pipeline::VCodec) -> pulsar_capture::Codec {
 #[cfg(test)]
 mod parec_tests {
 	use super::{parec_args, source_channels};
+
+	/// Reads as a pipe gives them (pages): only whole frames come out, and nothing is lost.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_call_echo_stage_keeps_frames_whole() {
+		for channels in [2u16, 6, 8] {
+			let frame = usize::from(channels) * 4;
+			let pcm: Vec<u8> = (0..480 * 10 * u32::from(channels)).flat_map(|i| (i as f32).to_le_bytes()).collect();
+			let mut echo = super::CallEcho::new(channels);
+			let mut out = Vec::new();
+			for read in pcm.chunks(4096) {
+				let got = echo.clean(read);
+				assert_eq!(got.len() % frame, 0, "{channels} channels");
+				out.extend(got);
+			}
+			assert_eq!(out.len(), pcm.len(), "{channels} channels");
+		}
+	}
 
 	#[test]
 	fn parec_reads_raw_stereo_f32_in_10ms_fragments() {
