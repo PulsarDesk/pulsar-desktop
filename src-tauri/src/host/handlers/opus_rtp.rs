@@ -118,6 +118,8 @@ pub(super) fn rtp_dest(dest: &str) -> Option<SocketAddr> {
 struct LinkState {
 	/// Counts the stream's sinks; only the newest sends.
 	sink: u64,
+	/// Packets left since the last jump: a sink that never sent needs none after it.
+	sent: bool,
 	seq: u16,
 	ts: u32,
 }
@@ -132,6 +134,7 @@ impl StreamLink {
 		let r = random_bytes();
 		Self(Arc::new(Mutex::new(LinkState {
 			sink: 0,
+			sent: false,
 			seq: u16::from_be_bytes([r[0], r[1]]),
 			ts: u32::from_be_bytes([r[2], r[3], r[4], r[5]]),
 		})))
@@ -150,7 +153,8 @@ impl StreamLink {
 	fn take_over(&self) -> u64 {
 		let mut st = self.lock();
 		st.sink += 1;
-		if st.sink > 1 {
+		// Once per change, however many captures were tried for it: four jumps are a full circle.
+		if std::mem::take(&mut st.sent) {
 			st.seq = st.seq.wrapping_add(NEW_STREAM_JUMP);
 		}
 		st.sink
@@ -250,6 +254,14 @@ impl RtpAudioSink {
 		})
 	}
 
+	/// The sink belongs to the generation `born`, which its maker has worked for all along: one
+	/// that ended while the capture was being set up must not leave a sink in the next.
+	#[cfg_attr(not(windows), allow(dead_code))]
+	pub(super) fn of_generation(mut self, born: u64) -> Self {
+		self.born = born;
+		self
+	}
+
 	/// The stream generation moved on (re-stream / teardown), or another sink took this stream
 	/// over: every capture feeding this sink must stop.
 	pub(super) fn retired(&self) -> bool {
@@ -286,6 +298,7 @@ impl RtpAudioSink {
 		// A send error (nobody listening yet, a transient ICMP) costs one packet; the stream
 		// goes on, as it did with ffmpeg.
 		let _ = self.sock.send_to(&self.packet[..RTP_HEADER + n], self.dest);
+		link.sent = true;
 		link.seq = link.seq.wrapping_add(1);
 		link.ts = link.ts.wrapping_add(self.frame as u32);
 		drop(link);
@@ -700,6 +713,96 @@ pub(super) mod tests {
 			}
 			link.end();
 			assert!(old.unwrap().write_all(&tones(0, 480, channels)).is_err(), "an ended stream sends nothing");
+		}
+	}
+
+	/// However many captures fail before one runs, the client sees one new stream.
+	#[test]
+	fn failed_captures_do_not_undo_the_jump() {
+		use pulsar_core::audio::{AudioRepair, Repaired};
+		for failed in 0..9 {
+			let rx = receiver();
+			let link = StreamLink::new();
+			let ep = epoch();
+			let open = || {
+				let codec = Codec::for_quality(AudioQuality::High);
+				RtpAudioSink::on_link(rx.local_addr().unwrap(), codec, ChannelLayout::Stereo, ep.clone(), &link).unwrap()
+			};
+			let mut repair = AudioRepair::new();
+			let mut restarts = 0;
+			let mut play = |sink: &mut RtpAudioSink| {
+				for block in 0..5 {
+					sink.write_all(&tones(block * 480, 480, 2)).unwrap();
+					let now = std::time::Instant::now();
+					repair.push(received(&rx, 1).remove(0), now);
+					while let Some(r) = repair.pop(now, std::time::Duration::from_millis(20)) {
+						restarts += u32::from(r == Repaired::Restart);
+					}
+				}
+			};
+			play(&mut open());
+			for _ in 0..failed {
+				let _ = open();
+			}
+			play(&mut open());
+			assert_eq!(restarts, 1, "{failed} failed captures in between");
+		}
+	}
+
+	/// A capture set up for a stream that ended meanwhile sends nothing into the next one.
+	#[test]
+	fn a_sink_of_an_ended_generation_is_retired() {
+		let rx = receiver();
+		let ep = epoch();
+		let born = ep.load(Ordering::SeqCst);
+		ep.fetch_add(1, Ordering::SeqCst);
+		let sink = |ep: &crate::process::ProcEpoch| {
+			RtpAudioSink::new(rx.local_addr().unwrap(), Codec::for_quality(AudioQuality::High), ep.clone()).unwrap()
+		};
+		assert!(!sink(&ep).retired());
+		let mut late = sink(&ep).of_generation(born);
+		assert!(late.retired() && late.write_all(&tones(0, 480, 2)).is_err());
+		assert_eq!(late.packets, 0);
+	}
+
+	/// What the PS5 plays without the tone that went in: not louder where packets meet (a click).
+	#[test]
+	fn packets_join_without_a_click() {
+		for (layout, places) in [(ChannelLayout::Surround51, &PORT_51[..]), (ChannelLayout::Surround71, &PORT_71[..])] {
+			let channels = usize::from(layout.channels());
+			let rx = receiver();
+			let codec = Codec::for_layout(AudioQuality::High, layout);
+			let mut sink =
+				RtpAudioSink::on_link(rx.local_addr().unwrap(), codec, layout, epoch(), &StreamLink::new()).unwrap();
+			let mut dec = super::super::opus_ms::ps5::Surround::new(channels);
+			let mut port = Vec::new();
+			for block in 0..100 {
+				sink.write_all(&tones(block * 480, 480, channels)).unwrap();
+				dec.decode(crate::native_audio::rtp_opus(&received(&rx, 1).remove(0)).unwrap().1, false, &mut port);
+			}
+			let late = &port[port.len() / 2..];
+			for (c, &at) in places.iter().enumerate().filter(|(c, _)| *c != 3) {
+				let (freq, loud) = TONES[c];
+				let x: Vec<f64> = late.iter().skip(at).step_by(8).map(|v| f64::from(*v) / 32768.0).collect();
+				let w = std::f64::consts::TAU * f64::from(freq) / f64::from(RATE);
+				let sum = |f: fn(f64) -> f64| x.iter().enumerate().map(|(i, v)| v * f(w * i as f64)).sum::<f64>();
+				let (re, im) = (2.0 * sum(f64::cos) / x.len() as f64, 2.0 * sum(f64::sin) / x.len() as f64);
+				// What is not the tone, by its place in the packet (24 parts of 20 samples).
+				let mut parts = [0f64; 24];
+				for (i, v) in x.iter().enumerate() {
+					let off = v - re * (w * i as f64).cos() - im * (w * i as f64).sin();
+					parts[i % 480 / 20] += off * off / (x.len() / 24) as f64;
+				}
+				let edge = parts[0].max(parts[23]);
+				let inside = parts[1..23].iter().sum::<f64>() / 22.0;
+				println!(
+					"{layout:?} channel {c}: edge {:.1} dB, inside {:.1} dB",
+					db(edge.sqrt() as f32, loud),
+					db(inside.sqrt() as f32, loud)
+				);
+				assert!(edge < inside * 4.0, "{layout:?} channel {c}: louder where packets meet");
+				assert!(db(inside.sqrt() as f32, loud) < -30.0, "{layout:?} channel {c}");
+			}
 		}
 	}
 

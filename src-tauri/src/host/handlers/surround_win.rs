@@ -289,7 +289,7 @@ impl Session {
 	fn sink(&self, layout: ChannelLayout) -> Option<(RtpAudioSink, Codec)> {
 		let codec = Codec::for_layout(self.quality, layout);
 		match RtpAudioSink::on_link(self.dest, codec, layout, self.epoch.clone(), &self.link) {
-			Ok(s) => Some((s, codec)),
+			Ok(s) => Some((s.of_generation(self.born), codec)),
 			Err(e) => {
 				tracing::warn!(?layout, "audio: in-process encoder unavailable: {e}");
 				None
