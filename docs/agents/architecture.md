@@ -170,7 +170,9 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   5 min lockout. Over all sources: a budget for the connect password (20) and for the 2FA
   code (10), +1 every 5 min; after 20 wrong 2FA codes in 24 h only +1 an hour. At 10 in 24 h
   the host user gets a toast that stays until closed (`toast::guessing`, once a day). A 2FA
-  code lets one session in (`twofa::check_code`). Devices that are paired, or proved the connect password / 2FA
+  code lets one session in (`twofa::check_code`); for 90 s after it the same device key is not
+  asked again (`twofa::proved`: in memory, not renewed by use, dropped on revoke, unpair, host
+  disconnect and a changed 2FA setting). Devices that are paired, or proved the connect password / 2FA
   here before (`known_clients.json`, grants no access), have counters of their own, so
   others cannot lock them out. The one-time password stays usable when the connect
   password's budget is empty. With all 3 popup slots taken, a new connection gets no popup but

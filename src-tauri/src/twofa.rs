@@ -5,7 +5,8 @@
 //! stores the secret in the config (`Config::totp_secret`). The host side of the check is
 //! `auth::host_totp`.
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -82,9 +83,94 @@ impl UsedCodes {
 	}
 }
 
+/// A device's identity as its session proved it: the static X25519 key and, when it has one, the
+/// post-quantum identity. Never its relay id or address, which others can have too.
+pub(crate) type DeviceKey = ([u8; 32], Option<[u8; 32]>);
+
+/// How long a right code also covers the device's next sessions (a quick reconnect, a second
+/// pane, launching from the library): a code works once, and the next one can be 30 s away.
+const PROOF_FOR: Duration = Duration::from_secs(90);
+
+/// Devices whose right code was accepted: when, and for which 2FA secret. In memory only. Only a
+/// fresh code writes an entry; using one does not renew it.
+struct Proofs(Mutex<HashMap<DeviceKey, (Instant, String)>>);
+
+static PROOFS: LazyLock<Proofs> = LazyLock::new(|| Proofs(Mutex::new(HashMap::new())));
+
+/// `device` sent a right code for `secret`.
+pub(crate) fn note_proof(device: Option<DeviceKey>, secret: &str) {
+	if let Some(d) = device {
+		PROOFS.note(d, secret, Instant::now());
+	}
+}
+
+/// Did `device` send a right code for `secret` within [`PROOF_FOR`]?
+pub(crate) fn proved(device: Option<DeviceKey>, secret: &str) -> bool {
+	device.is_some_and(|d| PROOFS.covers(&d, secret, Instant::now()))
+}
+
+/// Ask this device for a code again (revoked, unpaired or disconnected by the host user).
+pub(crate) fn forget_proof(key: &[u8; 32]) {
+	PROOFS.forget(key);
+}
+
+/// Ask every device again (the 2FA setting changed, or this host went offline).
+pub(crate) fn forget_proofs() {
+	PROOFS.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+impl Proofs {
+	fn note(&self, device: DeviceKey, secret: &str, now: Instant) {
+		let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+		g.retain(|_, (at, _)| now.saturating_duration_since(*at) < PROOF_FOR);
+		g.insert(device, (now, secret.to_string()));
+	}
+
+	fn covers(&self, device: &DeviceKey, secret: &str, now: Instant) -> bool {
+		let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+		g.get(device)
+			.is_some_and(|(at, s)| s == secret && now.saturating_duration_since(*at) < PROOF_FOR)
+	}
+
+	fn forget(&self, key: &[u8; 32]) {
+		self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _), _| k != key);
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_proof_covers_its_device_for_90_seconds_and_does_not_renew() {
+		let p = Proofs(Mutex::new(HashMap::new()));
+		let t = Instant::now();
+		let at = |s| t + Duration::from_secs(s);
+		let device = ([1; 32], Some([2; 32]));
+		assert!(!p.covers(&device, SECRET, t));
+		p.note(device, SECRET, t);
+		// Used every second: it still ends 90 s after the code.
+		assert!((0..90).all(|s| p.covers(&device, SECRET, at(s))));
+		assert!(!p.covers(&device, SECRET, at(90)));
+		// A fresh code starts a new one.
+		p.note(device, SECRET, at(100));
+		assert!(p.covers(&device, SECRET, at(189)) && !p.covers(&device, SECRET, at(190)));
+	}
+
+	#[test]
+	fn a_proof_is_for_one_identity_and_one_secret() {
+		let p = Proofs(Mutex::new(HashMap::new()));
+		let t = Instant::now();
+		p.note(([1; 32], Some([2; 32])), SECRET, t);
+		assert!(!p.covers(&([3; 32], Some([2; 32])), SECRET, t), "another key");
+		assert!(!p.covers(&([1; 32], Some([3; 32])), SECRET, t), "another post-quantum identity");
+		assert!(!p.covers(&([1; 32], None), SECRET, t), "no post-quantum identity");
+		assert!(!p.covers(&([1; 32], Some([2; 32])), "another secret", t));
+		p.note(([4; 32], None), SECRET, t);
+		p.forget(&[1; 32]);
+		assert!(!p.covers(&([1; 32], Some([2; 32])), SECRET, t));
+		assert!(p.covers(&([4; 32], None), SECRET, t), "only the forgotten device is asked again");
+	}
 
 	// The RFC 6238 test secret; 287082 is its code at 59 s, 081804 at 1111111109 s.
 	const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";

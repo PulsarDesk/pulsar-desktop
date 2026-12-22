@@ -232,6 +232,12 @@ pub(crate) fn needs_totp(via: AuthVia, totp_on: bool) -> bool {
 	totp_on && matches!(via, AuthVia::Unattended | AuthVia::Paired | AuthVia::Password)
 }
 
+/// [`needs_totp`] for a device: one whose key just sent a right code is not asked again
+/// (`twofa::proved`). Its address plays no part.
+pub(crate) fn asks_totp(via: AuthVia, secret: &str, device: Option<crate::twofa::DeviceKey>) -> bool {
+	needs_totp(via, !secret.is_empty()) && !crate::twofa::proved(device, secret)
+}
+
 /// How the host answers a `PairRequest`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PairDecision {
@@ -689,6 +695,28 @@ mod tests {
 		assert!(!needs_totp(AuthVia::Operator, true));
 		assert!(!needs_totp(AuthVia::PreAuth, true));
 		assert!(!needs_totp(AuthVia::Paired, false));
+	}
+
+	/// Two devices behind one address (or relay id): the code of one does not cover the other.
+	#[test]
+	fn a_recent_code_covers_only_the_key_that_sent_it() {
+		use crate::twofa::{forget_proof, note_proof};
+		let (a, b) = (Some(([0xA1; 32], None)), Some(([0xB1; 32], None)));
+		let all = [AuthVia::Unattended, AuthVia::Paired, AuthVia::Password];
+		assert!(all.iter().all(|v| asks_totp(*v, "S", a)));
+		note_proof(a, "S");
+		assert!(all.iter().all(|v| !asks_totp(*v, "S", a)));
+		assert!(all.iter().all(|v| asks_totp(*v, "S", b)), "another key is asked");
+		assert!(asks_totp(AuthVia::Unattended, "S", None), "no key, no cover");
+		assert!(asks_totp(AuthVia::Unattended, "T", a), "2FA was set up again");
+		note_proof(None, "S");
+		assert!(asks_totp(AuthVia::Unattended, "S", None));
+		forget_proof(&[0xA1; 32]);
+		assert!(asks_totp(AuthVia::Unattended, "S", a));
+		// What a revoke and an unpair call.
+		note_proof(a, "S");
+		crate::auth::preauth::forget(&[0xA1; 32]);
+		assert!(asks_totp(AuthVia::Unattended, "S", a));
 	}
 
 	#[test]

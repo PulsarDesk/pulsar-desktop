@@ -53,7 +53,10 @@ pub(crate) async fn set_config(
 	// The one-time password can only be off while a connect password is set; removing the
 	// password turns it back on (the UI applies the same rule, this is the backstop).
 	config.enforce_otp_rule();
-	*state.config.lock().unwrap() = config.clone();
+	let old = std::mem::replace(&mut *state.config.lock().unwrap(), config.clone());
+	if old.totp_secret != config.totp_secret {
+		crate::twofa::forget_proofs();
+	}
 	// The one-time password follows the unattended / one-time-password switches at once.
 	sync_otp(&app);
 	// The LAN beacon follows the device name and the unattended switch at once (an unattended

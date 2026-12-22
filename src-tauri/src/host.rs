@@ -1128,9 +1128,11 @@ pub(crate) async fn bring_online(
 					_ => crate::pairing::AuthVia::Password,
 				};
 				let totp_secret = app_h.state::<AppState>().config.lock().unwrap().totp_secret.clone();
-				let totp = crate::pairing::needs_totp(auth_via, !totp_secret.is_empty());
+				// Not again right after this device's key sent a code.
+				let device = peer_pubkey.map(|k| (k, peer_pq));
+				let totp = crate::pairing::asks_totp(auth_via, &totp_secret, device);
 				let approved = if approved && totp {
-					crate::auth::host_totp(&mut session, &app_h, &totp_secret, &peer, &src).await
+					crate::auth::host_totp(&mut session, &app_h, &totp_secret, &peer, &src, device).await
 				} else {
 					approved
 				};

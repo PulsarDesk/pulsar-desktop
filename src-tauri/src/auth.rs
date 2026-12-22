@@ -517,6 +517,7 @@ pub(crate) mod preauth {
 	/// within [`RECENT_TTL`] must authenticate again. Live sessions keep their refcount.
 	pub(crate) fn forget_recent(pubkey: &[u8; 32]) {
 		RECENT.lock().unwrap().remove(pubkey);
+		crate::twofa::forget_proof(pubkey);
 	}
 
 	/// The host user revoked this device: nothing it has lets a new session in.
@@ -531,6 +532,7 @@ pub(crate) mod preauth {
 	pub(crate) fn clear_all() {
 		PREAUTHED.lock().unwrap().clear();
 		RECENT.lock().unwrap().clear();
+		crate::twofa::forget_proofs();
 	}
 }
 
@@ -1109,6 +1111,7 @@ pub(crate) async fn host_totp(
 	secret: &str,
 	peer: &str,
 	src: &throttle::Source,
+	device: Option<crate::twofa::DeviceKey>,
 ) -> bool {
 	if !session.peer_supports_totp().await {
 		tracing::info!(%peer, "2FA: client too old to answer the TOTP challenge — rejecting");
@@ -1145,6 +1148,7 @@ pub(crate) async fn host_totp(
 				}
 				if check == CodeCheck::Right {
 					tracing::info!(%peer, "2FA: code accepted");
+					crate::twofa::note_proof(device, secret);
 					return true;
 				}
 				// A used code is no guess, but the client hears the same: ask for another one.
@@ -1430,6 +1434,10 @@ pub(crate) async fn disconnect_peer(
 	state: State<'_, AppState>,
 	sid: u64,
 ) -> Result<(), String> {
+	// The host user wants it gone: its last 2FA code does not bring it back.
+	if let Some(k) = crate::state::peer_key(&state.active, sid) {
+		crate::twofa::forget_proof(&k);
+	}
 	if let Some((_peer, tx)) = state.incoming.lock().unwrap().remove(&sid) {
 		let _ = tx.send(());
 	}
@@ -1444,6 +1452,7 @@ pub(crate) async fn disconnect_all_peers(
 	app: AppHandle,
 	state: State<'_, AppState>,
 ) -> Result<(), String> {
+	crate::twofa::forget_proofs();
 	let entries: Vec<_> = state.incoming.lock().unwrap().drain().collect();
 	for (_sid, (_peer, tx)) in entries {
 		let _ = tx.send(());
