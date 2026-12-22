@@ -101,7 +101,7 @@ pub fn setup_outcome(dir: &Path, code: i32) -> Option<Note> {
 	note(code)
 }
 
-/// Releases before 0.43 bundled usbip-win2's own 26 MB installer; the extract does not delete it.
+/// Older releases bundled usbip-win2's own 26 MB installer; the extract does not delete it.
 pub fn delete_old_installer(dir: &Path) {
 	for arch in ["x64", "arm64"] {
 		let _ = std::fs::remove_file(dir.join("resources").join("usbip").join(format!("USBip-{arch}.exe")));
