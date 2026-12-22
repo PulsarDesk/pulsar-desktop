@@ -11,7 +11,9 @@
 //!
 //! `pulsar.exe --usbip-setup [--repair]` / `--usbip-remove` do the work (elevated); with
 //! `--check` they only say whether there is something to do (no elevation), so an installer
-//! asks for admin rights only when it needs them. `--usbip-status` prints what is found. Both
+//! asks for admin rights only when it needs them. `--usbip-status` prints what is found.
+//! `--usbip-remove --ignore-other-installs` (by hand) also removes a driver that another
+//! Pulsar on this PC could still use. Both
 //! installers call them, like `--firewall-setup`. The exit codes are [`Outcome::code`].
 //!
 //! Rules: an official usbip-win2 is never changed or removed. What Pulsar installed is written
@@ -38,7 +40,12 @@ pub fn cli(args: &[String]) -> Option<i32> {
 			win::print_status();
 			0
 		} else {
-			win::cli(remove, has("--check"), has("--repair"))
+			win::cli(win::Request {
+				remove,
+				check_only: has("--check"),
+				repair: has("--repair"),
+				ignore_installs: has("--ignore-other-installs"),
+			})
 		})
 	}
 	#[cfg(not(windows))]

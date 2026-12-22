@@ -973,8 +973,17 @@ impl Drop for Lock {
 	}
 }
 
-/// Decide, and act unless `check`.
-fn run(remove: bool, check_only: bool, repair: bool) -> Outcome {
+/// The command line of a setup or removal.
+#[derive(Clone, Copy)]
+pub(super) struct Request {
+	pub remove: bool,
+	pub check_only: bool,
+	pub repair: bool,
+	pub ignore_installs: bool,
+}
+
+/// Decide, and act unless `check_only`.
+fn run(Request { remove, check_only, repair, ignore_installs }: Request) -> Outcome {
 	let _lock = if check_only {
 		None
 	} else {
@@ -984,6 +993,7 @@ fn run(remove: bool, check_only: bool, repair: bool) -> Outcome {
 		}
 	};
 	let mut f = facts();
+	f.other_pulsar &= !ignore_installs;
 	// Pulsar was closed a moment ago: give the driver time to notice its pad is gone.
 	let t = Instant::now();
 	while remove && f.attached.unwrap_or(0) > 0 && t.elapsed() < Duration::from_secs(5) {
@@ -1024,10 +1034,10 @@ fn run(remove: bool, check_only: bool, repair: bool) -> Outcome {
 	o
 }
 
-pub(super) fn cli(remove: bool, check_only: bool, repair: bool) -> i32 {
+pub(super) fn cli(request: Request) -> i32 {
 	let (tx, rx) = std::sync::mpsc::channel();
 	std::thread::spawn(move || {
-		let _ = tx.send(run(remove, check_only, repair));
+		let _ = tx.send(run(request));
 	});
 	let o = match rx.recv_timeout(TOTAL_LIMIT) {
 		Ok(o) => o,

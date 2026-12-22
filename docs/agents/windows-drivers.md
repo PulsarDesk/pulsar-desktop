@@ -89,7 +89,7 @@ are `Outcome::code`. Rules:
 - Removing: our device, then our packages (`pnputil /delete-driver … /uninstall`, never
   `/force`), each only if its INF still has the recorded hash. Kept while a pad is attached, or
   when an official usbip-win2, another controller or another Pulsar install (its firewall rule
-  tells) needs it.
+  tells) needs it. `--usbip-remove --ignore-other-installs` drops only that last condition.
 - The official installer run next to ours leaves two controllers, which its `usbip.exe`
   refuses. An elevated Pulsar removes its own one at the next start.
 - Everything has a time limit (6 minutes in all). No reboot is ever started: 3010 = "works after
