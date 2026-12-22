@@ -899,6 +899,11 @@ pub(super) async fn hold_session(
 							DataMsg::Chat(text) => {
 								let _ = app_ev.emit("chat-msg", DataPayload { peer: id.to_string(), text });
 							}
+							// The host's encoder for this codec is gone and it names another codec: go
+							// on in that one (the message comes back when there is none).
+							DataMsg::Stats(label) if super::decoder::host_gave_up(&label, &cur_codec) => {
+								super::decoder::host_failed(&app_ev, id, &cur_codec, label);
+							}
 							DataMsg::Stats(label) => {
 								// Mirror the host's ACTIVE encode summary into the native
 								// overlay ("hostenc <label>" stdin line) so it can show what's

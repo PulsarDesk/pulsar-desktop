@@ -107,7 +107,8 @@ pub(crate) async fn forget_peer(
 }
 
 /// Available encoder families (kebab-case values): the native ones (Windows NVENC / Media
-/// Foundation, macOS VideoToolbox) plus what an ffmpeg CLI lists, if there is one.
+/// Foundation, macOS VideoToolbox; on Linux the GStreamer ones and the NVENC SDK) plus what an
+/// ffmpeg CLI lists, if there is one.
 #[tauri::command]
 pub(crate) async fn available_encoders(app: AppHandle) -> Vec<String> {
 	// `detect_encoders` may shell out to ffmpeg (`-encoders`, once) and probe the native
@@ -118,10 +119,10 @@ pub(crate) async fn available_encoders(app: AppHandle) -> Vec<String> {
 			.into_iter()
 			.map(|e| crate::process::encoder_wire_id(e).to_string())
 			.collect();
-		// Families served by the GStreamer backend (e.g. Rockchip MPP encode on RK3588,
-		// where ffmpeg has no rkmpp encoders) count as available too.
+		// The families a stream really starts with: GStreamer's (e.g. Rockchip MPP on RK3588,
+		// where ffmpeg has no rkmpp encoders) and the NVENC SDK.
 		#[cfg(target_os = "linux")]
-		for (enc, _codecs) in crate::process::validated_gst_encoders() {
+		for (enc, _codecs) in crate::host::linux_encoders(crate::process::validated_gst_encoders()) {
 			let id = enc.wire_id().to_string();
 			if !ids.contains(&id) {
 				ids.push(id);

@@ -286,6 +286,13 @@ fn media_features() -> Vec<String> {
 /// streams it).
 pub(crate) const FEAT_AV1_BY_REQUEST: &str = "av1-by-request";
 
+/// Part of a host's stream error that tells the client to go on in H.264
+/// (`handlers::no_encoder_message`). A client that knows it does so by itself
+/// (`play::decoder::host_failed`), so the words are part of the protocol between versions.
+pub(crate) const CHOOSE_H264: &str = "Choose H.264 as the codec";
+/// The same for a host whose AV1 encoder did not start (the start of `host.av1Failed`).
+pub(crate) const AV1_FAILED: &str = "AV1 could not start on this host";
+
 /// What the encoder that carries a stream does about a lost frame without a keyframe:
 /// `(reference-frame invalidation, intra refresh)`.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -320,16 +327,13 @@ fn limit_loss_features(app: &AppHandle, caps: &mut pulsar_core::service::StreamC
 		let native = crate::process::native_capture_on()
 			&& (capture_from_str(&cfg.capture) == CaptureMethod::Ddagrab
 				|| !crate::process::ffmpeg_runs(&ffmpeg_bin(app)));
-		// The MFT's long-term references are only measured on Qualcomm; pulsar-capture does not
-		// say whether another vendor's has them.
-		const VENDOR_QUALCOMM: u32 = 0x4D4F_4351;
+		// Which vendors' long-term references are used: `pulsar_capture::mf_ltr_allowed`
+		// (Qualcomm; AMD and Intel in H.264 with `PULSAR_MF_LTR=1`).
 		let mf_ltr = native
-			&& will == HwEncoder::MediaFoundation
 			&& handlers::native_mf_wanted(will)
-			&& std::env::var("PULSAR_MF_LTR").map(|v| v != "0").unwrap_or(true)
 			// Probed already (this answer may be the guard's, while the probe is still stuck).
 			&& state.local_caps.lock().unwrap().is_some()
-			&& pulsar_capture::mf_vendor_codecs().iter().any(|(v, c)| *v == VENDOR_QUALCOMM && !c.is_empty());
+			&& pulsar_capture::mf_vendor_codecs().iter().any(|(v, c)| !c.is_empty() && pulsar_capture::mf_ltr_allowed(*v, pulsar_capture::Codec::H264));
 		loss_healing(will, native, mf_ltr)
 	};
 	#[cfg(target_os = "linux")]
@@ -425,10 +429,16 @@ fn linux_sdk_codecs() -> Vec<pulsar_core::pipeline::VCodec> {
 }
 
 /// What this host streams with, best first: the validated gst families (`gst`) and the NVENC
-/// SDK (`process::linux_encoders`). The caps answer and the stream start both read it.
+/// SDK (`process::linux_encoders`). The caps answer, the settings list and the stream start all
+/// read it.
+///
+/// NVIDIA goes first on X11 (every encoder gets its frames from system memory there) and on a
+/// Wayland desktop that an NVIDIA GPU shows. On a Wayland desktop shown by another GPU that GPU's
+/// own encoder goes first: it takes the picture without a copy.
 #[cfg(target_os = "linux")]
-fn linux_encoders(gst: Vec<crate::process::GstFamily>) -> Vec<crate::process::GstFamily> {
-	crate::process::linux_encoders(gst, &linux_sdk_codecs(), !linux_portal_capture())
+pub(crate) fn linux_encoders(gst: Vec<crate::process::GstFamily>) -> Vec<crate::process::GstFamily> {
+	let nvidia_first = !linux_portal_capture() || crate::drm_node::nvidia_shows_the_desktop();
+	crate::process::linux_encoders(gst, &linux_sdk_codecs(), nvidia_first)
 }
 
 /// Whether streams come from the Wayland portal (else from X11).

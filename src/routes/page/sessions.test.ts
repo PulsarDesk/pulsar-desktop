@@ -661,9 +661,11 @@ describe('SessionManager — stream errors while connecting', () => {
 		stats('!encoder failed');
 		await vi.advanceTimersByTimeAsync(16_000);
 		expect(sm.sessions[0].phase).toBe('connecting');
+		expect(sm.sessions[0].hostRetrying).toBe(true);
 		ready();
 		await vi.advanceTimersByTimeAsync(HOST_RETRY_GRACE_MS);
 		expect(sm.sessions[0].phase).toBe('active');
+		expect(sm.sessions[0].hostRetrying).toBe(false);
 		expect(sm.connectErr).toBe('');
 	});
 
@@ -697,6 +699,13 @@ describe('SessionManager — stream errors while connecting', () => {
 		expect(api.renderToast).toHaveBeenCalledWith(id, 'session.codecFallback');
 		sm.codecFallback({ id: id + 99, from: 'h264', to: 'h265' });
 		expect(api.renderToast).toHaveBeenCalledTimes(1);
+	});
+
+	it('says when it was the host that could not encode the codec', async () => {
+		const { sm, id } = await connecting({ hostCodecs: ['h264', 'av1'] });
+		sm.codecFallback({ id, from: 'av1', to: 'h264', host: true });
+		expect(sm.sessions[0].hostCodecs).toEqual(['h264']);
+		expect(api.renderToast).toHaveBeenCalledWith(id, 'session.codecFallbackHost');
 	});
 });
 

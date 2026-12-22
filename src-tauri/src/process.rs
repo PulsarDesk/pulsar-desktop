@@ -739,19 +739,19 @@ pub fn av1_failed(enc: pipeline::gst::GstEncoder) {
 
 /// Everything a Linux host streams with, best first: the validated gst families plus what the
 /// NVENC SDK encodes (`sdk`, listed under the NVIDIA family; it also covers a driver the gst
-/// plugin cannot open). `x11`: NVIDIA goes first when the SDK runs, as the X11 host has always
-/// picked (both encode from system memory there; the SDK heals a loss without a keyframe).
+/// plugin cannot open). `nvidia_first`: that family leads the list when the SDK runs (it heals a
+/// loss without a keyframe); see `host::linux_encoders` for when.
 #[cfg(target_os = "linux")]
-pub fn linux_encoders(gst: Vec<GstFamily>, sdk: &[VCodec], x11: bool) -> Vec<GstFamily> {
+pub fn linux_encoders(gst: Vec<GstFamily>, sdk: &[VCodec], nvidia_first: bool) -> Vec<GstFamily> {
 	let off = AV1_OFF.lock().unwrap().clone();
-	merge_nvenc_sdk(gst, sdk, x11, &off)
+	merge_nvenc_sdk(gst, sdk, nvidia_first, &off)
 }
 
 #[cfg(target_os = "linux")]
 fn merge_nvenc_sdk(
 	mut list: Vec<GstFamily>,
 	sdk: &[VCodec],
-	x11: bool,
+	nvidia_first: bool,
 	av1_off: &[pipeline::gst::GstEncoder],
 ) -> Vec<GstFamily> {
 	use pipeline::gst::GstEncoder;
@@ -761,7 +761,7 @@ fn merge_nvenc_sdk(
 			None => (list.iter().position(|(e, _)| *e == GstEncoder::X264).unwrap_or(list.len()), Vec::new()),
 		};
 		let codecs = GstEncoder::Nv.all_codecs().iter().copied().filter(|c| sdk.contains(c) || had.contains(c)).collect();
-		list.insert(if x11 { 0 } else { at }, (GstEncoder::Nv, codecs));
+		list.insert(if nvidia_first { 0 } else { at }, (GstEncoder::Nv, codecs));
 	}
 	for (e, codecs) in &mut list {
 		codecs.retain(|c| *c != VCodec::Av1 || !av1_off.contains(e));
@@ -2803,7 +2803,7 @@ mod pick_gst_tests {
 	fn the_nvenc_sdk_joins_the_nvidia_family() {
 		let all = [C::H264, C::H265, C::Av1];
 		let hybrid = || vec![(G::Va, vec![C::H264, C::H265]), (G::X264, vec![C::H264])];
-		// The gst plugin cannot open the driver, the SDK can: listed before x264, first on X11.
+		// The gst plugin cannot open the driver, the SDK can: listed before x264, or first.
 		let w = merge_nvenc_sdk(hybrid(), &all, false, &[]);
 		assert_eq!(w.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [G::Va, G::Nv, G::X264]);
 		assert_eq!(w[1].1, all);

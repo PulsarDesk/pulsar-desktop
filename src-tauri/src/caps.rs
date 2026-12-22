@@ -31,8 +31,12 @@ pub(crate) struct EncoderCap {
 pub(crate) struct DecoderCap {
 	pub codec: String,
 	pub ok: bool,
+	/// The decoder. Windows, with `ok` false: `store-extension-missing` = a GPU here decodes the
+	/// codec, only the Microsoft Store extension is missing (`play::decoder::hint_store`).
 	pub name: String,
 	pub hw: bool,
+	/// How it decodes: a hardware tier or `software`. Windows: `hwaccel-other-gpu` = only a GPU
+	/// that does not show the desktop has the codec; the renderer then runs on that one.
 	pub tier: String,
 	/// Encoder families whose real bitstream this decoder can't decode even though the
 	/// codec validates against a conformant sample (e.g. `["nvenc"]` for rkmpp HEVC on

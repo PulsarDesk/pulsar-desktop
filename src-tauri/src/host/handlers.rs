@@ -5449,9 +5449,11 @@ fn no_encoder_message(tried: &[&str], codec: pipeline::VCodec, h264_works: bool)
 	} else {
 		format!("{} ({}).", crate::i18n::wire("host.encodeFailed"), tried.join(", "))
 	};
-	m.push_str(if h264_works {
-		" Choose H.264 as the codec in the session menu, or connect again with it."
-	} else if cfg!(target_os = "linux") {
+	if h264_works {
+		m.push_str(&format!(" {} in the session menu, or connect again with it.", super::CHOOSE_H264));
+		return m;
+	}
+	m.push_str(if cfg!(target_os = "linux") {
 		" Install GStreamer's x264 plugin (gst-plugins-ugly) or ffmpeg on the host."
 	} else {
 		" Update the graphics driver on the host, or install ffmpeg there."

@@ -1,7 +1,8 @@
 //! This computer cannot decode a running stream: move the session to a codec it can, without the
 //! user doing anything. The renderer says so on stdout (`vidsink-nodec <codec>` = nothing decodes
 //! it, `vidsink-decsw <codec>` = only the CPU does); the switch itself is the one the session menu
-//! uses (`set_play_codec`). Also the one-time hint that a Microsoft Store extension is all that
+//! uses (`set_play_codec`). The same when the HOST's encoder for the codec is gone and its error
+//! names the way out ([`host_gave_up`]). Also the one-time hint that a Microsoft Store extension is all that
 //! keeps a codec from being decoded in hardware.
 
 use std::sync::Mutex;
@@ -91,9 +92,66 @@ fn spawn(app: &AppHandle, id: u64, codec: &str, works: bool) {
 	tauri::async_runtime::spawn(async move { fall_back(&app, id, &codec, works).await });
 }
 
-async fn fall_back(app: &AppHandle, id: u64, codec: &str, works: bool) {
+/// The host says that it cannot encode the running codec `cur` and that another one works.
+pub(super) fn host_gave_up(label: &str, cur: &str) -> bool {
+	label.starts_with('!')
+		&& ((cur != "h264" && label.contains(crate::host::CHOOSE_H264))
+			|| (cur == "av1" && label.contains(crate::host::AV1_FAILED)))
+}
+
+/// Move play `id` off `codec`, which its host cannot encode (`label` = the host's error, shown when
+/// there is nothing to move to). Once per codec and session; other hosts still get asked for it.
+pub(super) fn host_failed(app: &AppHandle, id: u64, codec: &str, label: String) {
+	tracing::warn!(id, codec, %label, "the host has no working encoder for this stream");
+	let (app, codec) = (app.clone(), codec.to_string());
+	tauri::async_runtime::spawn(async move {
+		if !host_fall_back(&app, id, &codec, &label).await {
+			let _ = app.emit("host-stats", crate::events::PlayStats { id, label });
+		}
+	});
+}
+
+async fn host_fall_back(app: &AppHandle, id: u64, codec: &str, label: &str) -> bool {
+	let Some((codecs, decoders)) = known(app, id).await else { return false };
 	let state = app.state::<AppState>();
-	// A decoder that fails at once can beat the end of `start_remote_play`.
+	let Some(next) = host_fallback_codec(label, codec, &codecs, &hw_codecs(&decoders)) else { return false };
+	{
+		let mut plays = state.plays.lock().unwrap();
+		let Some(p) = plays.get_mut(&id) else { return false };
+		if !p.codecs.iter().any(|c| c == codec) {
+			return false;
+		}
+		p.codecs.retain(|c| c != codec);
+	}
+	switch(app, id, codec, next, true).await
+}
+
+/// The codec to ask the host for instead of `failed`: H.264 where it says so, else the automatic
+/// pick among the rest.
+fn host_fallback_codec(label: &str, failed: &str, codecs: &[String], hw: &[String]) -> Option<String> {
+	let left: Vec<String> = codecs.iter().filter(|c| *c != failed).cloned().collect();
+	if label.contains(crate::host::CHOOSE_H264) {
+		return left.into_iter().find(|c| c == "h264");
+	}
+	(!left.is_empty()).then(|| crate::play::resolve_codec("auto", &left, hw))
+}
+
+/// Restart play `id`'s stream in `to` and tell the UI (`host` = the host could not encode `from`,
+/// else this computer could not decode it).
+async fn switch(app: &AppHandle, id: u64, from: &str, to: String, host: bool) -> bool {
+	tracing::warn!(id, from, %to, host, "restarting the stream in another codec");
+	if let Err(e) = crate::session_cmds::set_play_codec(app.clone(), app.state(), id, to.clone()).await {
+		tracing::warn!(id, error = %e, "codec fallback failed");
+		return false;
+	}
+	let _ = app.emit("play-codec-fallback", serde_json::json!({ "id": id, "from": from, "to": to, "host": host }));
+	true
+}
+
+/// Play `id`'s negotiated codecs and this computer's decoder probe. Waits a moment for the play:
+/// a failure at once can beat the end of `start_remote_play`.
+async fn known(app: &AppHandle, id: u64) -> Option<(Vec<String>, Vec<DecoderCap>)> {
+	let state = app.state::<AppState>();
 	let mut codecs = None;
 	for _ in 0..50 {
 		codecs = state.plays.lock().unwrap().get(&id).map(|p| p.codecs.clone());
@@ -102,8 +160,13 @@ async fn fall_back(app: &AppHandle, id: u64, codec: &str, works: bool) {
 		}
 		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
-	let Some(codecs) = codecs else { return };
 	let decoders = state.local_caps.lock().unwrap().as_ref().map(|c| c.decoders.clone()).unwrap_or_default();
+	Some((codecs?, decoders))
+}
+
+async fn fall_back(app: &AppHandle, id: u64, codec: &str, works: bool) {
+	let Some((codecs, decoders)) = known(app, id).await else { return };
+	let state = app.state::<AppState>();
 	let next = fallback_codec(codec, &codecs, &decoders);
 	if works && !leave_cpu(codec, next.as_deref(), &decoders) {
 		return; // the picture is there, and nothing better is known
@@ -126,12 +189,7 @@ async fn fall_back(app: &AppHandle, id: u64, codec: &str, works: bool) {
 		let _ = app.emit("host-stats", crate::events::PlayStats { id, label: format!("!@{}", no_decoder_key(codec)) });
 		return;
 	};
-	tracing::warn!(id, from = codec, to = %next, "restarting the stream in a codec this computer decodes");
-	if let Err(e) = crate::session_cmds::set_play_codec(app.clone(), state, id, next.clone()).await {
-		tracing::warn!(id, error = %e, "codec fallback failed");
-		return;
-	}
-	let _ = app.emit("play-codec-fallback", serde_json::json!({ "id": id, "from": codec, "to": next }));
+	switch(app, id, codec, next, false).await;
 }
 
 /// Leave a stream that decodes on the CPU for `next`? Only when the probe had promised hardware
@@ -301,6 +359,24 @@ mod tests {
 		assert!(!leave_cpu("av1", Some("h264"), &probe), "the probe already said software");
 		assert!(!leave_cpu("h265", Some("av1"), &probe));
 		assert!(!leave_cpu("h265", None, &probe));
+	}
+
+	#[test]
+	fn a_host_without_the_encoder_moves_the_session_on() {
+		let all = set(&["h264", "h265", "av1"]);
+		let hw = set(&["h264", "h265"]);
+		let no_enc = format!("!Video encoder failed to start (NVIDIA NVENC). {} in the session menu.", crate::host::CHOOSE_H264);
+		let no_av1 = format!("!{}", crate::i18n::wire("host.av1Failed"));
+		assert!(host_gave_up(&no_enc, "h265") && host_gave_up(&no_enc, "av1"));
+		assert!(!host_gave_up(&no_enc, "h264"), "a late line about the codec just left");
+		assert!(host_gave_up(&no_av1, "av1") && !host_gave_up(&no_av1, "h265"));
+		assert!(!host_gave_up(&no_enc[1..], "h265"), "not an error line");
+		assert!(!host_gave_up("!Screen capture failed to start: no permission", "h265"));
+		assert_eq!(host_fallback_codec(&no_enc, "h265", &all, &hw).as_deref(), Some("h264"));
+		assert_eq!(host_fallback_codec(&no_enc, "h265", &set(&["h265", "av1"]), &hw), None);
+		// AV1 only: the usual automatic pick among the rest.
+		assert_eq!(host_fallback_codec(&no_av1, "av1", &all, &hw).as_deref(), Some("h265"));
+		assert_eq!(host_fallback_codec(&no_av1, "av1", &set(&["av1"]), &hw), None);
 	}
 
 	#[test]

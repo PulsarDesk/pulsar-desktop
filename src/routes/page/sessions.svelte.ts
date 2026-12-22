@@ -23,6 +23,8 @@ export type Session = {
 	ready?: boolean;
 	/** First frames are in, held back while the stream is optimized (connecting screen step). */
 	optimizing?: boolean;
+	/** The host reported a failed start and is trying again (connecting screen step). */
+	hostRetrying?: boolean;
 	target: Target;
 	/** User-renamed tab title (session-scoped, via the tab's edit button); falls
 	 * back to `target.name` when unset. */
@@ -73,8 +75,9 @@ export type GroupMove = {
 	sessions: Session[];
 };
 
-/** `play-codec-fallback` (play/decoder.rs). */
-type CodecFallback = { id: number; from: string; to: string };
+/** `play-codec-fallback` (play/decoder.rs). `host`: the host could not encode `from`, else this
+ * computer could not decode it. */
+type CodecFallback = { id: number; from: string; to: string; host?: boolean };
 
 const STREAM_PORT = 9000;
 
@@ -544,6 +547,7 @@ export class SessionManager {
 			if (e.label.startsWith('!@')) return end();
 			clearTimeout(this.#hostErrors.get(e.id));
 			this.#hostErrors.set(e.id, setTimeout(end, HOST_RETRY_GRACE_MS));
+			this.#patch(s.tabId, { hostRetrying: true });
 		});
 		if (isTauri) {
 			import('@tauri-apps/api/event')
@@ -563,16 +567,19 @@ export class SessionManager {
 
 	#clearHostError(playId: number) {
 		clearTimeout(this.#hostErrors.get(playId));
-		this.#hostErrors.delete(playId);
+		if (!this.#hostErrors.delete(playId)) return;
+		const s = this.sessions.find((x) => x.playId === playId);
+		if (s) this.#patch(s.tabId, { hostRetrying: false });
 	}
 
-	/** Rust moved a session to another codec because this computer does not decode the first: say
-	 * so on the picture and take the failed one out of the session's codec choice. */
-	codecFallback = ({ id, from, to }: CodecFallback) => {
+	/** Rust moved a session to another codec because this computer does not decode the first, or
+	 * the host does not encode it: say so on the picture and take the failed one out of the
+	 * session's codec choice. */
+	codecFallback = ({ id, from, to, host }: CodecFallback) => {
 		const s = this.sessions.find((x) => x.playId === id);
 		if (!s) return;
 		if (s.hostCodecs) this.#patch(s.tabId, { hostCodecs: s.hostCodecs.filter((c) => c !== from) });
-		api.renderToast(id, t('session.codecFallback', { from: codecName(from), to: codecName(to) })).catch(() => {});
+		api.renderToast(id, t(host ? 'session.codecFallbackHost' : 'session.codecFallback', { from: codecName(from), to: codecName(to) })).catch(() => {});
 	};
 
 	/** The machine goes to sleep (suspend, display off): every session it is viewing ends —
