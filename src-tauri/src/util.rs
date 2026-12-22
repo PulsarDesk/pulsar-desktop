@@ -153,9 +153,19 @@ fn pin_peer_key(app: &AppHandle, relay: &str, id: &DeviceId, key: &PublicKey) {
 /// truncate-then-write (the worst outcome of a rename race is the tmp file being
 /// orphaned, not a zero-byte or half-written target). This prevents a crash during
 /// `std::fs::write` from leaving a partial/corrupt JSON that silently resets all pins.
+/// The data is flushed to the disk before the rename: a power loss could otherwise leave the
+/// new name on an empty file.
 pub(crate) fn atomic_write_json(path: &std::path::Path, json: &str) {
 	let tmp = path.with_extension("json.tmp");
-	if std::fs::write(&tmp, json).is_ok() {
+	let write = || {
+		use std::io::Write;
+		let mut f = std::fs::File::create(&tmp)?;
+		f.write_all(json.as_bytes())?;
+		f.sync_all()
+	};
+	if let Err(e) = write() {
+		tracing::warn!("could not write {}: {e}", tmp.display());
+	} else {
 		if let Err(e) = std::fs::rename(&tmp, path) {
 			tracing::warn!("known_peers: rename failed, falling back to direct write: {e}");
 			let _ = std::fs::write(path, json);

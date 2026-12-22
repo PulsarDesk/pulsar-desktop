@@ -48,6 +48,7 @@ pub(crate) const SHARED_FILES: &[&str] = &[
 	"identity.key.mldsa",
 	"config.json",
 	"paired_devices.json",
+	"known_clients.json",
 	"known_peers.json",
 	"known_peers_pq.json",
 	"device_creds.json",
@@ -1167,11 +1168,11 @@ mod tests {
 
 	#[test]
 	fn migration_copies_this_users_files_into_an_empty_shared_dir() {
-		let user = ["identity.key", "config.json", "paired_devices.json"];
+		let user = ["identity.key", "config.json", "paired_devices.json", "known_clients.json"];
 		let plan = migration_plan(&|_| false, &|f| user.contains(&f), SHARED_FILES);
 		assert_eq!(
 			plan,
-			vec!["identity.key", "config.json", "paired_devices.json"]
+			vec!["identity.key", "config.json", "paired_devices.json", "known_clients.json"]
 		);
 	}
 
