@@ -40,8 +40,9 @@ plugins=(
 for p in "${plugins[@]}"; do
 	cp "$src/libgst$p.so" "$dst/"
 done
-# Optional: dlopens the NVIDIA driver, not packaged on every architecture.
-if [ -f "$src/libgstnvcodec.so" ]; then
+# Dlopens the NVIDIA driver. Not packaged on every architecture; an x86_64 AppImage without it
+# would decode on the CPU on every NVIDIA client, so there it has to exist.
+if [ -f "$src/libgstnvcodec.so" ] || [ "$(uname -m)" = x86_64 ]; then
 	cp "$src/libgstnvcodec.so" "$dst/"
 	plugins+=(nvcodec)
 else
