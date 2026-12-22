@@ -887,7 +887,7 @@
 	"toast.file-ask-open": "Ne yapılacağını seçmek için tıkla",
 	"toast.leftOut": "Bazı dosyalar kopyalanmadı",
 	"settings.receivedFolder": "Alınan dosyalar klasörü",
-	"settings.receivedFolderDesc": "Başka cihazlardan gelen dosya ve klasörler buraya kaydedilir. Var olan dosyanın üzerine yazılmaz: yenisine numara eklenir.",
+	"settings.receivedFolderDesc": "Başka cihazlardan gelen dosya ve klasörler buraya kaydedilir. Var olan dosya yalnızca kopyayı başlatan kişi klasörü güncellemeyi seçerse değiştirilir. Yoksa yenisine numara eklenir.",
 	"session.chatPlaceholder": "Mesaj yaz…",
 	"session.chatEmpty": "Henüz mesaj yok. İlk mesajı sen yaz.",
 	"session.chatYou": "Sen",

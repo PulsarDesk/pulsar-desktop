@@ -887,7 +887,7 @@
 	"toast.file-ask-open": "点击选择操作",
 	"toast.leftOut": "部分文件未复制",
 	"settings.receivedFolder": "接收文件夹",
-	"settings.receivedFolderDesc": "来自其他设备的文件和文件夹保存在这里。已有文件不会被替换：新文件会加上编号。",
+	"settings.receivedFolderDesc": "来自其他设备的文件和文件夹保存在这里。只有发起复制的人选择更新文件夹时，已有文件才会被替换。否则新文件会加上编号。",
 	"session.chatPlaceholder": "输入消息…",
 	"session.chatEmpty": "暂无消息，打个招呼吧。",
 	"session.chatYou": "你",

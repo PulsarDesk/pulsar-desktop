@@ -887,7 +887,7 @@
 	"toast.file-ask-open": "Click to choose what to do",
 	"toast.leftOut": "Some files were not copied",
 	"settings.receivedFolder": "Folder for received files",
-	"settings.receivedFolderDesc": "Files and folders from other devices are saved here. A file that is already there is never replaced: the new one gets a number.",
+	"settings.receivedFolderDesc": "Files and folders from other devices are saved here. A file that is already there is only replaced when whoever starts the copy chooses to update its folder. Otherwise the new one gets a number.",
 	"session.chatPlaceholder": "Type a message…",
 	"session.chatEmpty": "No messages yet. Say hi first.",
 	"session.chatYou": "You",

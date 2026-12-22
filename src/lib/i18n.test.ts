@@ -74,6 +74,14 @@ describe('i18n', () => {
 		}
 	});
 
+	it('says that received files can be replaced by an update', () => {
+		const update = { en: 'update', tr: 'güncelle', ru: 'обновлени', kk: 'жаңарту', zh: '更新' };
+		for (const [lang, d] of Object.entries({ en, tr, ru, kk, zh } as Record<string, Record<string, string>>)) {
+			const word = update[lang as keyof typeof update];
+			expect(d['settings.receivedFolderDesc'].toLowerCase(), lang).toContain(word);
+		}
+	});
+
 	it('defaults a new install to English unless the OS language is shipped', () => {
 		expect(detect(['de-DE', 'fr-FR'])).toBe('en');
 		expect(detect([])).toBe('en');
