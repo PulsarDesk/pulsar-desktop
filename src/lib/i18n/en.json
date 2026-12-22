@@ -330,7 +330,7 @@
 	"enc.software": "Software (CPU)",
 	"settings.encoder": "Encoder",
 	"settings.encoderDesc": "Pick a hardware encoder; \"Software\" uses the CPU. \"Automatic\" picks the best hardware.",
-	"settings.detected": "Hardware encoders found by ffmpeg: {list}",
+	"settings.detected": "Hardware encoders found: {list}",
 	"settings.detectedNone": "none — software will be used",
 	"settings.decoder": "Decoder",
 	"settings.decoderDesc": "Client-side video decoder. \"Software\" uses the CPU; \"Automatic\" picks the best hardware.",

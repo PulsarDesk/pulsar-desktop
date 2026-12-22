@@ -330,7 +330,7 @@
 	"enc.software": "Yazılım (CPU)",
 	"settings.encoder": "Encoder (kodlayıcı)",
 	"settings.encoderDesc": "Donanım encoder’ı seç; \"Yazılım\" CPU kullanır. \"Otomatik\" en iyi donanımı seçer.",
-	"settings.detected": "ffmpeg’in bulduğu donanım encoder’ları: {list}",
+	"settings.detected": "Bulunan donanım encoder’ları: {list}",
 	"settings.detectedNone": "yok — yazılım kullanılacak",
 	"settings.decoder": "Decoder (çözücü)",
 	"settings.decoderDesc": "Client tarafında video çözücü. \"Yazılım\" CPU kullanır; \"Otomatik\" en iyi donanımı seçer.",

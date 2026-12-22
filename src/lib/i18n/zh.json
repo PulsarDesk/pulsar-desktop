@@ -330,7 +330,7 @@
 	"enc.software": "软件（CPU）",
 	"settings.encoder": "编码器",
 	"settings.encoderDesc": "选择硬件编码器。“软件”使用 CPU，“自动”会选择最合适的硬件。",
-	"settings.detected": "FFmpeg 检测到的硬件编码器有 {list}",
+	"settings.detected": "检测到的硬件编码器：{list}",
 	"settings.detectedNone": "未找到，将使用软件编码",
 	"settings.decoder": "解码器",
 	"settings.decoderDesc": "主控端的视频解码器。“软件”使用 CPU，“自动”会选择最合适的硬件。",
