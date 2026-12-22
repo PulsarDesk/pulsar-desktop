@@ -1,0 +1,480 @@
+//! 5.1 / 7.1 host sound on Windows, for a client that asked for it (the PS5 app).
+//!
+//! The channels come from the default output: with more than two there, games and players render
+//! more than two and the client gets the layout it asked for ([`remix`](super::remix)); a stereo
+//! output is streamed in stereo by the same captures as for any other client. A watch looks at the
+//! output every second, so speakers set up, plugged in or picked during the session change the
+//! stream's channels without a new request ([`StreamLink`]).
+//!
+//! Capture, in this order:
+//! 1. **Process loopback** in the output's own channels, with everything the stereo capture has:
+//!    it ignores the host's volume and mute, leaves Pulsar (or all but one app) out, and goes
+//!    through the DualSense and App-sounds routing (`ds5_route`, `app_mix`). pulsar-core's process
+//!    loopback asks for stereo only, so the capture itself is here. The format is ours to pick
+//!    (OBS records 5.1 this way); asking for the output's own channels leaves nothing for Windows
+//!    to fold.
+//! 2. **Endpoint loopback** (`endpoint_pcm`), after the host's volume, when 1 does not start.
+//! 3. Stereo.
+//!
+//! `PULSAR_SURROUND_CAPTURE=process|endpoint` takes only that one, `=0` sends stereo.
+//! Written without a multichannel output at hand: not run on hardware yet.
+
+use std::io::Write;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use pulsar_core::audio::{AudioQuality, ChannelLayout, ProcessLoopbackMode};
+use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+use super::opus_rtp::{self, Codec, RtpAudioSink, StreamLink};
+use super::remix::{Shape, Speakers};
+
+/// How often the watch looks at the output's channels.
+const LOOK: Duration = Duration::from_secs(1);
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const BUFFER_SILENT: u32 = 0x2;
+
+/// The channels and speakers of the output `id` mixes in (`None` = the default output).
+fn output_speakers(id: Option<&str>) -> Result<Speakers, String> {
+	// SAFETY: COM calls on interfaces made here; the format is copied before it is freed.
+	unsafe {
+		let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+		let all: IMMDeviceEnumerator =
+			CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+		let device = match id {
+			Some(id) => {
+				let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+				all.GetDevice(PCWSTR(wide.as_ptr()))
+			}
+			None => all.GetDefaultAudioEndpoint(eRender, eConsole),
+		}
+		.map_err(|e| format!("output device: {e}"))?;
+		let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(|e| format!("IAudioClient: {e}"))?;
+		let fmt = client.GetMixFormat().map_err(|e| format!("GetMixFormat: {e}"))?;
+		if fmt.is_null() {
+			return Err("GetMixFormat returned nothing".into());
+		}
+		let speakers = speakers_in(fmt);
+		CoTaskMemFree(Some(fmt as *const _));
+		Ok(speakers)
+	}
+}
+
+/// # Safety
+/// `fmt` points to a whole format block: WAVEFORMATEX and the `cbSize` bytes it announces.
+unsafe fn speakers_in(fmt: *const WAVEFORMATEX) -> Speakers {
+	let head = std::ptr::read_unaligned(fmt);
+	let extensible = head.wFormatTag == WAVE_FORMAT_EXTENSIBLE
+		&& usize::from(head.cbSize) >= std::mem::size_of::<WAVEFORMATEXTENSIBLE>() - std::mem::size_of::<WAVEFORMATEX>();
+	let mask = if extensible {
+		std::ptr::read_unaligned(fmt.cast::<WAVEFORMATEXTENSIBLE>()).dwChannelMask
+	} else {
+		0
+	};
+	Speakers::new(head.nChannels, mask)
+}
+
+/// The speakers of output `id`, for a capture that delivers `channels` from it.
+pub(super) fn speakers_of(id: Option<&str>, channels: u16) -> Speakers {
+	match output_speakers(id) {
+		Ok(s) if s.channels == channels => s,
+		// It changed in between, or cannot be read: the usual speakers for that many channels.
+		_ => Speakers::new(channels, 0),
+	}
+}
+
+/// 48 kHz f32 in these channels.
+fn capture_format(s: Speakers) -> WAVEFORMATEXTENSIBLE {
+	let block = s.channels * 4;
+	WAVEFORMATEXTENSIBLE {
+		Format: WAVEFORMATEX {
+			wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+			nChannels: s.channels,
+			nSamplesPerSec: 48_000,
+			nAvgBytesPerSec: 48_000 * u32::from(block),
+			nBlockAlign: block,
+			wBitsPerSample: 32,
+			cbSize: (std::mem::size_of::<WAVEFORMATEXTENSIBLE>() - std::mem::size_of::<WAVEFORMATEX>()) as u16,
+		},
+		Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+		dwChannelMask: s.mask,
+		SubFormat: SUBTYPE_IEEE_FLOAT,
+	}
+}
+
+struct Event(HANDLE);
+
+impl Event {
+	fn new(manual_reset: bool) -> Result<Self, String> {
+		// SAFETY: a plain unnamed event.
+		unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()) }.map(Event).map_err(|e| format!("CreateEventW: {e}"))
+	}
+}
+
+impl Drop for Event {
+	fn drop(&mut self) {
+		// SAFETY: our own handle, closed once.
+		let _ = unsafe { CloseHandle(self.0) };
+	}
+}
+
+/// Signals its event when the activation is done. It shares the event: the system may still hold
+/// the handler after the waiting side gave up.
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Activated(std::sync::Arc<SharedEvent>);
+
+struct SharedEvent(Event);
+// SAFETY: an event handle may be signalled and waited on from any thread.
+unsafe impl Send for SharedEvent {}
+unsafe impl Sync for SharedEvent {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+	fn ActivateCompleted(
+		&self,
+		_op: windows::core::Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+	) -> windows::core::Result<()> {
+		// SAFETY: the shared event outlives this handler.
+		unsafe { SetEvent(self.0 .0 .0) }
+	}
+}
+
+/// An audio client on the process loopback of `pid`'s tree, or of everything but it.
+unsafe fn activate(pid: u32, mode: ProcessLoopbackMode) -> Result<IAudioClient, String> {
+	let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+		ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+		Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+			ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+				TargetProcessId: pid,
+				ProcessLoopbackMode: match mode {
+					ProcessLoopbackMode::Include => PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+					ProcessLoopbackMode::Exclude => PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+				},
+			},
+		},
+	};
+	/// A `PROPVARIANT` holding a `VT_BLOB`, laid out as the documentation has it. Not the crate's
+	/// type: dropping that one would free the blob.
+	#[repr(C)]
+	struct BlobVariant {
+		vt: u16,
+		reserved: [u16; 3],
+		size: u32,
+		data: *mut u8,
+	}
+	const VT_BLOB: u16 = 65;
+	let blob = BlobVariant {
+		vt: VT_BLOB,
+		reserved: [0; 3],
+		size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+		data: (&raw mut params).cast(),
+	};
+	let done = std::sync::Arc::new(SharedEvent(Event::new(true)?));
+	let handler: IActivateAudioInterfaceCompletionHandler = Activated(done.clone()).into();
+	let op = ActivateAudioInterfaceAsync(
+		VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+		&IAudioClient::IID,
+		Some((&raw const blob).cast::<PROPVARIANT>()),
+		&handler,
+	)
+	.map_err(|e| format!("ActivateAudioInterfaceAsync: {e}"))?;
+	// No time limit: `params` must stay until the system is done with it. The caller has its own
+	// (`start_process_capture`) and leaves this thread behind.
+	if WaitForSingleObject(done.0 .0, u32::MAX) != WAIT_OBJECT_0 {
+		return Err("waiting for the activation failed".into());
+	}
+	let (mut hr, mut unknown) = (HRESULT(0), None);
+	op.GetActivateResult(&mut hr, &mut unknown).map_err(|e| format!("GetActivateResult: {e}"))?;
+	hr.ok().map_err(|e| format!("process loopback: {e}"))?;
+	unknown.ok_or("process loopback: no interface")?.cast().map_err(|e| format!("IAudioClient: {e}"))
+}
+
+/// pulsar-core's `run_process_loopback_capture_mode` in the channels `from`: 48 kHz f32le of what
+/// `pid`'s tree (or everything but it) plays goes to `sink` until that fails. Blocking. `started`
+/// runs once the capture is live.
+pub(super) fn run_process_loopback<W: Write>(
+	mut sink: W,
+	pid: u32,
+	mode: ProcessLoopbackMode,
+	from: Speakers,
+	started: impl FnOnce(),
+) -> Result<(), String> {
+	let fmt = capture_format(from);
+	let block = usize::from(from.channels) * 4;
+	// SAFETY: COM calls on interfaces made here. A packet's memory is read between GetBuffer and
+	// ReleaseBuffer only, `frames * block` bytes as the format we set says.
+	unsafe {
+		let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+		let client = activate(pid, mode)?;
+		let ready = Event::new(false)?;
+		// Event-driven, buffer 0: what a process loopback takes (as in pulsar-core).
+		client
+			.Initialize(
+				AUDCLNT_SHAREMODE_SHARED,
+				AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+				0,
+				0,
+				(&raw const fmt).cast::<WAVEFORMATEX>(),
+				None,
+			)
+			.map_err(|e| format!("Initialize ({} channels): {e}", from.channels))?;
+		client.SetEventHandle(ready.0).map_err(|e| format!("SetEventHandle: {e}"))?;
+		let capture: IAudioCaptureClient = client.GetService().map_err(|e| format!("IAudioCaptureClient: {e}"))?;
+		client.Start().map_err(|e| format!("Start: {e}"))?;
+		started();
+		let mut silence: Vec<u8> = Vec::new();
+		let mut read = || -> Result<(), String> {
+			loop {
+				let _ = WaitForSingleObject(ready.0, 2000);
+				while capture.GetNextPacketSize().map_err(|e| format!("GetNextPacketSize: {e}"))? > 0 {
+					let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+					capture
+						.GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+						.map_err(|e| format!("GetBuffer: {e}"))?;
+					let bytes = frames as usize * block;
+					let written = if flags & BUFFER_SILENT != 0 || data.is_null() {
+						silence.resize(bytes, 0);
+						sink.write_all(&silence)
+					} else {
+						sink.write_all(std::slice::from_raw_parts(data, bytes))
+					};
+					let _ = capture.ReleaseBuffer(frames);
+					if written.is_err() {
+						return Ok(()); // the stream moved on
+					}
+				}
+			}
+		};
+		let ended = read();
+		let _ = client.Stop();
+		ended
+	}
+}
+
+/// Which captures may carry more than stereo (`PULSAR_SURROUND_CAPTURE`): process, endpoint.
+fn allowed(knob: Option<&str>) -> (bool, bool) {
+	match knob {
+		Some("process") => (true, false),
+		Some("endpoint") => (false, true),
+		Some("0") => (false, false),
+		_ => (true, true),
+	}
+}
+
+/// One session's sound for a client that asked for 5.1 / 7.1.
+struct Session {
+	dest: std::net::SocketAddr,
+	asked: ChannelLayout,
+	quality: AudioQuality,
+	/// The process captured, or left out.
+	pid: u32,
+	mode: ProcessLoopbackMode,
+	/// The host-silent virtual sink, when that is the default output.
+	pinned: Option<String>,
+	epoch: crate::process::ProcEpoch,
+	born: u64,
+	link: StreamLink,
+}
+
+impl Session {
+	fn over(&self) -> bool {
+		self.epoch.load(Ordering::SeqCst) != self.born
+	}
+
+	fn sink(&self, layout: ChannelLayout) -> Option<(RtpAudioSink, Codec)> {
+		let codec = Codec::for_layout(self.quality, layout);
+		match RtpAudioSink::on_link(self.dest, codec, layout, self.epoch.clone(), &self.link) {
+			Ok(s) => Some((s, codec)),
+			Err(e) => {
+				tracing::warn!(?layout, "audio: in-process encoder unavailable: {e}");
+				None
+			}
+		}
+	}
+
+	/// Start the capture for `shape`; the one before it ends. What runs then, `None` = nothing.
+	fn start(&self, shape: Shape) -> Option<Shape> {
+		let (process, endpoint) = allowed(std::env::var("PULSAR_SURROUND_CAPTURE").ok().as_deref());
+		if shape != Shape::STEREO {
+			if process && pulsar_core::audio::process_loopback_supported() {
+				let (sink, codec) = self.sink(shape.layout)?;
+				if super::ds5_route::start(sink, self.pid, self.mode, shape) {
+					tracing::info!(from = ?shape.source, to = ?shape.layout, encoder = codec.name(), mode = ?self.mode, "audio: process loopback in surround");
+					return Some(shape);
+				}
+			}
+			if endpoint {
+				if let Ok(fmt) = pulsar_core::audio::loopback_format(self.pinned.as_deref()) {
+					let (sink, codec) = self.sink(shape.layout)?;
+					if fmt.channels > 2 && super::endpoint_pcm::run(sink, fmt, self.pinned.clone(), shape) {
+						tracing::info!(to = ?shape.layout, encoder = codec.name(), "audio: endpoint loopback in surround (host volume applies)");
+						return Some(shape);
+					}
+				}
+			}
+			tracing::warn!(?shape, "audio: no surround capture, streaming stereo");
+		}
+		if pulsar_core::audio::process_loopback_supported() {
+			let (sink, codec) = self.sink(ChannelLayout::Stereo)?;
+			if super::ds5_route::start(sink, self.pid, self.mode, Shape::STEREO) {
+				tracing::info!(encoder = codec.name(), mode = ?self.mode, "audio: surround asked, the output is stereo: process loopback in stereo");
+				return Some(Shape::STEREO);
+			}
+		}
+		let fmt = pulsar_core::audio::loopback_format(self.pinned.as_deref()).ok()?;
+		let (sink, _) = self.sink(ChannelLayout::Stereo)?;
+		super::endpoint_pcm::run(sink, fmt, self.pinned.clone(), Shape::STEREO).then_some(Shape::STEREO)
+	}
+
+	/// Follow the output's channels until the stream is over.
+	fn watch(self, on: Shape) {
+		let mut follow = Follow::new(on);
+		while !self.over() {
+			std::thread::sleep(LOOK);
+			let Ok(speakers) = output_speakers(self.pinned.as_deref()) else { continue };
+			let Some(want) = follow.look(Shape::of(self.asked, speakers)) else { continue };
+			if self.over() {
+				return;
+			}
+			tracing::info!(from = ?follow.on, to = ?want, "audio: the output's channels changed");
+			follow.on = self.start(want);
+			if follow.on.is_none() {
+				tracing::warn!("audio: the capture did not start again, trying on");
+			}
+		}
+	}
+}
+
+/// When a changed output is worth a new capture: seen twice in a row (a device being set up passes
+/// through other formats), and not a surround one whose capture already failed.
+struct Follow {
+	/// What is captured; `None` = nothing, the last start failed altogether.
+	on: Option<Shape>,
+	/// The shape last asked for: another one than `on` when its capture did not start.
+	tried: Shape,
+	seen: Option<Shape>,
+}
+
+impl Follow {
+	fn new(on: Shape) -> Self {
+		Self { on: Some(on), tried: on, seen: None }
+	}
+
+	/// The output has the shape `now`: what to start, if anything.
+	fn look(&mut self, now: Shape) -> Option<Shape> {
+		if self.on == Some(now) {
+			(self.tried, self.seen) = (now, None);
+			return None;
+		}
+		if self.on.is_some() && now == self.tried {
+			return None;
+		}
+		if self.seen != Some(now) {
+			self.seen = Some(now);
+			return None;
+		}
+		(self.tried, self.seen) = (now, None);
+		Some(now)
+	}
+}
+
+/// Start the sound for a client that asked for `asked` (5.1 / 7.1). `target` = one app's process
+/// (its tree only), `None` = everything but Pulsar. `false` = nothing started.
+pub(super) fn start(
+	dest: &str,
+	asked: ChannelLayout,
+	quality: AudioQuality,
+	target: Option<u32>,
+	pinned: Option<String>,
+	epoch: &crate::process::ProcEpoch,
+) -> bool {
+	let Some(dest) = opus_rtp::rtp_dest(dest) else { return false };
+	let (pid, mode) = match target {
+		Some(pid) => (pid, ProcessLoopbackMode::Include),
+		None => (std::process::id(), ProcessLoopbackMode::Exclude),
+	};
+	let session = Session {
+		dest,
+		asked,
+		quality,
+		pid,
+		mode,
+		pinned,
+		epoch: epoch.clone(),
+		born: epoch.load(Ordering::SeqCst),
+		link: StreamLink::new(),
+	};
+	let shape = match output_speakers(session.pinned.as_deref()) {
+		Ok(s) => Shape::of(asked, s),
+		Err(e) => {
+			tracing::warn!("audio: the output's channels cannot be read ({e}), streaming stereo");
+			Shape::STEREO
+		}
+	};
+	let Some(on) = session.start(shape) else {
+		session.link.end();
+		return false;
+	};
+	let watch = std::thread::Builder::new().name("audio-channels".into()).spawn(move || session.watch(on));
+	if let Err(e) = watch {
+		tracing::warn!("audio: the output's channels are not followed: {e}");
+	}
+	true
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn shape(channels: u16) -> Shape {
+		Shape::of(ChannelLayout::Surround51, Speakers::new(channels, 0))
+	}
+
+	#[test]
+	fn format_block_round_trips() {
+		for (channels, mask) in [(6, 0x3f), (6, 0x60f), (8, 0x63f)] {
+			let s = Speakers::new(channels, mask);
+			let fmt = capture_format(s);
+			// SAFETY: a whole format block.
+			assert_eq!(unsafe { speakers_in((&raw const fmt).cast()) }, s);
+			let (block, rate, extra) = (fmt.Format.nBlockAlign, fmt.Format.nAvgBytesPerSec, fmt.Format.cbSize);
+			assert_eq!((block, rate, extra), (channels * 4, 48_000 * u32::from(channels) * 4, 22));
+		}
+	}
+
+	#[test]
+	fn a_changed_output_is_followed_once_it_stands() {
+		let mut f = Follow::new(shape(2));
+		assert_eq!(f.look(shape(2)), None);
+		assert_eq!(f.look(shape(6)), None, "seen once");
+		assert_eq!(f.look(shape(8)), None, "still moving");
+		assert_eq!(f.look(shape(8)), Some(shape(8)));
+		f.on = Some(shape(8));
+		assert_eq!(f.look(shape(8)), None);
+		// Back to stereo, then surround whose capture fails (stereo runs on): not tried again...
+		assert_eq!((f.look(shape(2)), f.look(shape(2))), (None, Some(shape(2))));
+		f.on = Some(shape(2));
+		assert_eq!((f.look(shape(6)), f.look(shape(6))), (None, Some(shape(6))));
+		f.on = Some(shape(2));
+		assert_eq!((f.look(shape(6)), f.look(shape(6))), (None, None));
+		// ...until the output was stereo in between.
+		f.look(shape(2));
+		assert_eq!((f.look(shape(6)), f.look(shape(6))), (None, Some(shape(6))));
+		// Nothing runs at all: keep trying.
+		f.on = None;
+		assert_eq!((f.look(shape(6)), f.look(shape(6))), (None, Some(shape(6))));
+	}
+
+	#[test]
+	fn the_knob_narrows_the_captures() {
+		assert_eq!(allowed(None), (true, true));
+		assert_eq!(allowed(Some("process")), (true, false));
+		assert_eq!(allowed(Some("endpoint")), (false, true));
+		assert_eq!(allowed(Some("0")), (false, false));
+	}
+}

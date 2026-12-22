@@ -12,6 +12,7 @@
 //!   starting the other: a short gap, never doubled sound.
 //! - An app whose parent is also captured is skipped (the parent's tree already has it), and so
 //!   is anything under Pulsar.
+//! - 5.1 / 7.1 ([`Shape`]): one mixer per channel pair, fed and read together.
 //! - What the sum misses: the system-sounds session (it has no process), and an app that only
 //!   starts playing between two looks.
 
@@ -23,10 +24,53 @@ use std::time::{Duration, Instant};
 
 use pulsar_core::audio::{Mixer, ProcessLoopbackMode, MIX_CHANNELS};
 
+use super::remix::Shape;
+
 /// How often the controller looks at the sessions and the left-out list.
 const LOOK: Duration = Duration::from_millis(500);
 /// The paced block written to the encoder (10 ms at 48 kHz).
 const BLOCK_FRAMES: usize = 480;
+
+/// [`Mixer`] for frames of any even width: one per channel pair. A source's buffering depends on
+/// how much it pushed only, so its pairs join, run dry and drop together.
+struct PairMixer(Vec<Mixer>);
+
+impl PairMixer {
+	fn new(channels: usize) -> Self {
+		Self((0..channels / MIX_CHANNELS).map(|_| Mixer::new()).collect())
+	}
+
+	/// Whole interleaved frames from source `id`.
+	fn push(&mut self, id: u64, pcm: &[f32]) {
+		let channels = self.0.len() * MIX_CHANNELS;
+		for (p, m) in self.0.iter_mut().enumerate() {
+			if channels == MIX_CHANNELS {
+				m.push(id, pcm);
+			} else {
+				let pair: Vec<f32> = pcm.chunks_exact(channels).flat_map(|f| [f[p * 2], f[p * 2 + 1]]).collect();
+				m.push(id, &pair);
+			}
+		}
+	}
+
+	fn remove(&mut self, id: u64) {
+		self.0.iter_mut().for_each(|m| m.remove(id));
+	}
+
+	fn pull(&mut self, frames: usize) -> Vec<f32> {
+		let channels = self.0.len() * MIX_CHANNELS;
+		if channels == MIX_CHANNELS {
+			return self.0[0].pull(frames);
+		}
+		let mut out = vec![0f32; frames * channels];
+		for (p, m) in self.0.iter_mut().enumerate() {
+			for (f, s) in out.chunks_exact_mut(channels).zip(m.pull(frames).chunks_exact(MIX_CHANNELS)) {
+				f[p * 2..p * 2 + 2].copy_from_slice(s);
+			}
+		}
+		out
+	}
+}
 
 /// The encoder input, shared by the single capture and the mixer's pacer (only one writes).
 struct Out<W: Write> {
@@ -67,33 +111,34 @@ impl<F: FnMut(&[u8]) -> std::io::Result<()>> Write for Stoppable<F> {
 /// Start the session's system audio into `out` (the encoder input): the single capture of
 /// everything but Pulsar (`own`) now, the per-app mix whenever apps are left out. `false` =
 /// the single capture did not start (the caller falls back, as before).
-pub(super) fn start<W: Write + Send + 'static>(out: W, own: u32) -> bool {
+pub(super) fn start<W: Write + Send + 'static>(out: W, own: u32, shape: Shape) -> bool {
 	let out = Arc::new(Out { inner: Mutex::new(out), dead: AtomicBool::new(false) });
-	let Some(whole) = start_whole(&out, own) else { return false };
-	let _ = std::thread::Builder::new().name("app-mix".into()).spawn(move || control(out, own, whole));
+	let Some(whole) = start_whole(&out, own, shape) else { return false };
+	let _ = std::thread::Builder::new().name("app-mix".into()).spawn(move || control(out, own, whole, shape));
 	true
 }
 
 /// The single `Exclude(own)` capture; its stop flag.
-fn start_whole<W: Write + Send + 'static>(out: &Arc<Out<W>>, own: u32) -> Option<Arc<AtomicBool>> {
+fn start_whole<W: Write + Send + 'static>(out: &Arc<Out<W>>, own: u32, shape: Shape) -> Option<Arc<AtomicBool>> {
 	let stop = Arc::new(AtomicBool::new(false));
 	let o = out.clone();
 	let sink = Stoppable { stop: stop.clone(), f: move |b: &[u8]| o.write(b) };
-	super::start_process_capture(sink, own, ProcessLoopbackMode::Exclude).then_some(stop)
+	super::start_process_capture(sink, own, ProcessLoopbackMode::Exclude, shape).then_some(stop)
 }
 
 /// One app's `Include(pid)` capture into the mixer; its stop flag.
-fn start_app(mixer: &Arc<Mutex<Mixer>>, pid: u32) -> Option<Arc<AtomicBool>> {
+fn start_app(mixer: &Arc<Mutex<PairMixer>>, pid: u32, shape: Shape) -> Option<Arc<AtomicBool>> {
 	let stop = Arc::new(AtomicBool::new(false));
 	let m = mixer.clone();
 	let mut samples: Vec<f32> = Vec::new();
-	// A write may end mid-sample: the remainder waits for the next one.
+	// A write may end mid-frame: the remainder waits for the next one.
+	let frame = shape.channels() * 4;
 	let mut rest: Vec<u8> = Vec::new();
 	let sink = Stoppable {
 		stop: stop.clone(),
 		f: move |b: &[u8]| {
 			rest.extend_from_slice(b);
-			let whole = rest.len() / 4 * 4;
+			let whole = rest.len() / frame * frame;
 			samples.clear();
 			samples.extend(rest[..whole].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
 			rest.drain(..whole);
@@ -101,7 +146,7 @@ fn start_app(mixer: &Arc<Mutex<Mixer>>, pid: u32) -> Option<Arc<AtomicBool>> {
 			Ok(())
 		},
 	};
-	super::start_process_capture(sink, pid, ProcessLoopbackMode::Include).then_some(stop)
+	super::start_process_capture(sink, pid, ProcessLoopbackMode::Include, shape).then_some(stop)
 }
 
 /// The apps to capture now (`None` = the single capture will do: nothing left out plays).
@@ -129,9 +174,9 @@ fn wanted(own: u32) -> Option<Vec<u32>> {
 	Some(pids)
 }
 
-fn control<W: Write + Send + 'static>(out: Arc<Out<W>>, own: u32, whole: Arc<AtomicBool>) {
+fn control<W: Write + Send + 'static>(out: Arc<Out<W>>, own: u32, whole: Arc<AtomicBool>, shape: Shape) {
 	let mut whole: Option<Arc<AtomicBool>> = Some(whole);
-	let mixer = Arc::new(Mutex::new(Mixer::new()));
+	let mixer = Arc::new(Mutex::new(PairMixer::new(shape.channels())));
 	let mut apps: HashMap<u32, Arc<AtomicBool>> = HashMap::new();
 	let mut pacer: Option<Arc<AtomicBool>> = None;
 	while !out.dead.load(Ordering::SeqCst) {
@@ -148,7 +193,7 @@ fn control<W: Write + Send + 'static>(out: Arc<Out<W>>, own: u32, whole: Arc<Ato
 					mixer.lock().unwrap_or_else(|e| e.into_inner()).remove(pid as u64);
 				}
 				if whole.is_none() {
-					whole = start_whole(&out, own);
+					whole = start_whole(&out, own, shape);
 				}
 			}
 			Some(pids) => {
@@ -166,7 +211,7 @@ fn control<W: Write + Send + 'static>(out: Arc<Out<W>>, own: u32, whole: Arc<Ato
 				});
 				for pid in pids {
 					if !apps.contains_key(&pid) {
-						match start_app(&mixer, pid) {
+						match start_app(&mixer, pid, shape) {
 							Some(s) => {
 								apps.insert(pid, s);
 							}
@@ -195,13 +240,13 @@ fn control<W: Write + Send + 'static>(out: Arc<Out<W>>, own: u32, whole: Arc<Ato
 
 /// Writes the mixer's sum into `out` every 10 ms (wall clock, absolute deadlines) until stopped
 /// or the stream is retired.
-fn start_pacer<W: Write + Send + 'static>(out: Arc<Out<W>>, mixer: Arc<Mutex<Mixer>>) -> Arc<AtomicBool> {
+fn start_pacer<W: Write + Send + 'static>(out: Arc<Out<W>>, mixer: Arc<Mutex<PairMixer>>) -> Arc<AtomicBool> {
 	let stop = Arc::new(AtomicBool::new(false));
 	let s = stop.clone();
 	let _ = std::thread::Builder::new().name("app-mix-pace".into()).spawn(move || {
 		let block = Duration::from_millis(10);
 		let mut next = Instant::now() + block;
-		let mut bytes: Vec<u8> = Vec::with_capacity(BLOCK_FRAMES * MIX_CHANNELS * 4);
+		let mut bytes: Vec<u8> = Vec::new();
 		while !s.load(Ordering::SeqCst) {
 			let now = Instant::now();
 			if next > now {
@@ -220,4 +265,24 @@ fn start_pacer<W: Write + Send + 'static>(out: Arc<Out<W>>, mixer: Arc<Mutex<Mix
 		}
 	});
 	stop
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn eight_channels_are_summed_in_place() {
+		let mut m = PairMixer::new(8);
+		let frames = |k: f32| (0..48 * 30).flat_map(|_| (0..8).map(move |c| k * (c + 1) as f32)).collect::<Vec<f32>>();
+		m.push(1, &frames(0.01));
+		m.push(2, &frames(0.02));
+		let out = m.pull(480);
+		assert_eq!(out.len(), 480 * 8);
+		for f in out.chunks_exact(8) {
+			assert!(f.iter().enumerate().all(|(c, v)| (v - 0.03 * (c + 1) as f32).abs() < 1e-6), "{f:?}");
+		}
+		m.remove(2);
+		assert!((m.pull(1)[7] - 0.08).abs() < 1e-6);
+	}
 }

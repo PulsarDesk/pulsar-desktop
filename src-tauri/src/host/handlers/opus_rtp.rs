@@ -1,4 +1,5 @@
-//! In-process audio encoder for the host's stereo capture: Opus/RTP, or uncompressed L16/RTP.
+//! In-process audio encoder for the host's capture: Opus/RTP (stereo, 5.1, 7.1), or uncompressed
+//! stereo L16/RTP.
 //!
 //! The capture used to pipe raw PCM into an ffmpeg (`-f f32le -i pipe:0 … -c:a libopus -f rtp`).
 //! ffmpeg's raw-PCM demuxer reads 4096-sample packets (~85 ms at 48 kHz, its
@@ -12,24 +13,40 @@
 //! its samples are in:
 //! - [`Codec::Opus`]: libopus with the settings ffmpeg used (restricted-lowdelay, VBR,
 //!   complexity 10, 10 ms frames), RFC 7587 RTP on payload type 97 — every receiver unchanged.
+//!   5.1 / 7.1: the same settings as a multistream packet (`opus_ms.rs`), kept within one
+//!   datagram ([`MAX_SURROUND_PAYLOAD`]).
 //! - [`Codec::L16`]: 16-bit big-endian PCM (RFC 3551 L16) on payload type 98, 5 ms packets
 //!   (960 B: under the 1200 B the video packets use) — `AudioQuality::Raw`.
 //!
 //! Lifetime: the sink belongs to one stream generation (`ProcEpoch`). A re-stream or teardown
 //! drains the session's processes and bumps the epoch; the next write then fails, which ends
 //! the capture thread exactly as ffmpeg's broken pipe used to.
+//!
+//! One stream can change its channels while it runs (the host's output went from stereo to 5.1):
+//! the sinks of one [`StreamLink`] follow each other. A new one ends the one before and jumps the
+//! sequence number, which every client takes as a new stream (pulsar-core `AudioRepair`: more than
+//! 64 ahead), so a client that had settled on stereo looks at the channels again.
 
 use pulsar_core::audio::{AudioQuality, ChannelLayout, L16_PAYLOAD_TYPE, OPUS_PAYLOAD_TYPE};
 use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::opus_ms::MsEncoder;
 
 /// Sample rate (`pulsar_core::audio::SAMPLE_RATE`).
 const RATE: u32 = 48_000;
+#[cfg(test)]
 const CHANNELS: usize = 2;
 const RTP_HEADER: usize = 12;
 /// Largest payload we build (an L16 packet is 960 B; Opus at 320 kb/s × 10 ms ≈ 400 B).
 const MAX_PAYLOAD: usize = 1500;
+/// Largest multistream payload: the packet stays within the size every media datagram has, on any
+/// path (7.1 at 640 kb/s averages 800 B, but the bitrate varies).
+const MAX_SURROUND_PAYLOAD: usize = pulsar_core::service::media::RTP_MAX_PACKET - RTP_HEADER;
+/// How far the sequence number jumps when a stream changes its channels (see the module docs).
+const NEW_STREAM_JUMP: u16 = 0x4000;
 
 /// What the sink sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,9 +60,23 @@ pub(super) enum Codec {
 impl Codec {
 	/// The stereo codec for a requested quality.
 	pub(super) fn for_quality(q: AudioQuality) -> Self {
+		Self::for_layout(q, ChannelLayout::Stereo)
+	}
+
+	/// The codec for a requested quality in `layout`: uncompressed is stereo only, past that it is
+	/// the best Opus (what the clients ask for then, `raw_guard`).
+	pub(super) fn for_layout(q: AudioQuality, layout: ChannelLayout) -> Self {
 		match q {
-			AudioQuality::Raw => Codec::L16,
-			q => Codec::Opus { bitrate: pulsar_core::audio::opus_bitrate_for(ChannelLayout::Stereo, q) },
+			AudioQuality::Raw if layout == ChannelLayout::Stereo => Codec::L16,
+			q => Codec::Opus { bitrate: pulsar_core::audio::opus_bitrate_for(layout, q) },
+		}
+	}
+
+	/// For the log.
+	pub(super) fn name(self) -> &'static str {
+		match self {
+			Codec::Opus { .. } => "in-process Opus",
+			Codec::L16 => "in-process raw PCM (L16)",
 		}
 	}
 
@@ -83,11 +114,61 @@ pub(super) fn rtp_dest(dest: &str) -> Option<SocketAddr> {
 	dest.strip_prefix("rtp://")?.split('?').next()?.parse().ok()
 }
 
-/// 48 kHz stereo f32le PCM in, one RTP datagram per packet out.
+/// Where a stream's RTP numbering stands, and which of its sinks may send.
+struct LinkState {
+	/// Counts the stream's sinks; only the newest sends.
+	sink: u64,
+	seq: u16,
+	ts: u32,
+}
+
+/// The one RTP stream that sinks with different channels follow each other on.
+#[derive(Clone)]
+pub(super) struct StreamLink(Arc<Mutex<LinkState>>);
+
+impl StreamLink {
+	/// Random starting sequence and timestamp, as RFC 3550 asks (and ffmpeg did).
+	pub(super) fn new() -> Self {
+		let r = random_bytes();
+		Self(Arc::new(Mutex::new(LinkState {
+			sink: 0,
+			seq: u16::from_be_bytes([r[0], r[1]]),
+			ts: u32::from_be_bytes([r[2], r[3], r[4], r[5]]),
+		})))
+	}
+
+	fn lock(&self) -> MutexGuard<'_, LinkState> {
+		self.0.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// End the stream's sink: its next write fails, which ends its captures.
+	pub(super) fn end(&self) {
+		self.take_over();
+	}
+
+	/// The next sink's number; the one before it cannot send any more.
+	fn take_over(&self) -> u64 {
+		let mut st = self.lock();
+		st.sink += 1;
+		if st.sink > 1 {
+			st.seq = st.seq.wrapping_add(NEW_STREAM_JUMP);
+		}
+		st.sink
+	}
+}
+
+enum Encoder {
+	Stereo(opus::Encoder),
+	Surround(MsEncoder),
+	L16,
+}
+
+/// 48 kHz interleaved f32le PCM in (FL FR [FC LFE BL BR [SL SR]]), one RTP datagram per packet out.
 pub(super) struct RtpAudioSink {
-	/// `None` = L16.
-	enc: Option<opus::Encoder>,
+	enc: Encoder,
 	payload_type: u8,
+	/// Interleaved samples per packet, all channels.
+	block: usize,
 	/// Frames per packet.
 	frame: usize,
 	sock: UdpSocket,
@@ -96,8 +177,9 @@ pub(super) struct RtpAudioSink {
 	pending: Vec<u8>,
 	samples: Vec<f32>,
 	packet: Vec<u8>,
-	seq: u16,
-	ts: u32,
+	link: StreamLink,
+	/// Our number on `link`.
+	number: u64,
 	ssrc: u32,
 	marker: bool,
 	epoch: crate::process::ProcEpoch,
@@ -108,19 +190,33 @@ pub(super) struct RtpAudioSink {
 }
 
 impl RtpAudioSink {
-	/// A sink for the stream generation `epoch` is at right now.
+	/// A stereo sink for the stream generation `epoch` is at right now.
 	pub(super) fn new(dest: SocketAddr, codec: Codec, epoch: crate::process::ProcEpoch) -> Result<Self, String> {
+		Self::on_link(dest, codec, ChannelLayout::Stereo, epoch, &StreamLink::new())
+	}
+
+	/// A sink for `layout` that goes on with `link`'s stream (and ends the sink before it).
+	pub(super) fn on_link(
+		dest: SocketAddr,
+		codec: Codec,
+		layout: ChannelLayout,
+		epoch: crate::process::ProcEpoch,
+		link: &StreamLink,
+	) -> Result<Self, String> {
+		let channels = usize::from(layout.channels());
 		let enc = match codec {
-			Codec::Opus { bitrate } => {
+			Codec::Opus { bitrate } if layout == ChannelLayout::Stereo => {
 				let mut enc = opus::Encoder::new(RATE, opus::Channels::Stereo, opus::Application::LowDelay)
 					.map_err(|e| format!("opus encoder: {e}"))?;
 				enc.set_bitrate(opus::Bitrate::Bits(bitrate as i32))
 					.map_err(|e| format!("opus bitrate: {e}"))?;
 				let _ = enc.set_vbr(true);
 				let _ = enc.set_complexity(10);
-				Some(enc)
+				Encoder::Stereo(enc)
 			}
-			Codec::L16 => None,
+			Codec::Opus { bitrate } => Encoder::Surround(MsEncoder::new(layout, bitrate)?),
+			Codec::L16 if layout != ChannelLayout::Stereo => return Err("uncompressed audio is stereo only".into()),
+			Codec::L16 => Encoder::L16,
 		};
 		let bind: SocketAddr = if dest.is_ipv6() {
 			"[::]:0".parse().unwrap()
@@ -128,42 +224,47 @@ impl RtpAudioSink {
 			"0.0.0.0:0".parse().unwrap()
 		};
 		let sock = UdpSocket::bind(bind).map_err(|e| format!("audio rtp socket: {e}"))?;
-		// Random starting sequence, timestamp and SSRC, as RFC 3550 asks (and ffmpeg did).
 		let r = random_bytes();
 		let born = epoch.load(Ordering::SeqCst);
 		let frame = codec.frame();
+		let block = frame * channels;
+		let max_payload = if matches!(enc, Encoder::Surround(_)) { MAX_SURROUND_PAYLOAD } else { MAX_PAYLOAD };
 		Ok(Self {
-			payload_type: if enc.is_some() { OPUS_PAYLOAD_TYPE } else { L16_PAYLOAD_TYPE },
+			payload_type: if matches!(enc, Encoder::L16) { L16_PAYLOAD_TYPE } else { OPUS_PAYLOAD_TYPE },
 			enc,
+			block,
 			frame,
 			sock,
 			dest,
-			pending: Vec::with_capacity(frame * CHANNELS * 4 * 2),
-			samples: vec![0.0; frame * CHANNELS],
-			packet: vec![0; RTP_HEADER + MAX_PAYLOAD],
-			seq: u16::from_be_bytes([r[0], r[1]]),
-			ts: u32::from_be_bytes([r[2], r[3], r[4], r[5]]),
+			pending: Vec::with_capacity(block * 4 * 2),
+			samples: vec![0.0; block],
+			packet: vec![0; RTP_HEADER + max_payload],
+			number: link.take_over(),
+			link: link.clone(),
 			ssrc: u32::from_be_bytes([r[6], r[7], r[8], r[9]]),
 			marker: true,
 			epoch,
 			born,
 			packets: 0,
-			limiter: pulsar_core::audio::Limiter::new(CHANNELS, RATE),
+			limiter: pulsar_core::audio::Limiter::new(channels, RATE),
 		})
 	}
 
-	/// The stream generation moved on (re-stream / teardown): every capture feeding this sink
-	/// must stop.
+	/// The stream generation moved on (re-stream / teardown), or another sink took this stream
+	/// over: every capture feeding this sink must stop.
 	pub(super) fn retired(&self) -> bool {
-		self.epoch.load(Ordering::SeqCst) != self.born
+		self.epoch.load(Ordering::SeqCst) != self.born || self.link.lock().sink != self.number
 	}
 
 	fn send_packet(&mut self) -> io::Result<()> {
-		let n = match self.enc.as_mut() {
-			Some(enc) => enc
+		let n = match &mut self.enc {
+			Encoder::Stereo(enc) => enc
 				.encode_float(&self.samples, &mut self.packet[RTP_HEADER..])
 				.map_err(|e| io::Error::other(format!("opus encode: {e}")))?,
-			None => {
+			Encoder::Surround(enc) => {
+				enc.encode(&self.samples, &mut self.packet[RTP_HEADER..]).map_err(io::Error::other)?
+			}
+			Encoder::L16 => {
 				for (out, &x) in self.packet[RTP_HEADER..].chunks_exact_mut(2).zip(&self.samples) {
 					let v = (x.clamp(-1.0, 1.0) * 32767.0).round() as i16;
 					out.copy_from_slice(&v.to_be_bytes());
@@ -171,18 +272,24 @@ impl RtpAudioSink {
 				self.samples.len() * 2
 			}
 		};
+		// Held across the send: a sink that is taken over sends nothing after its successor.
+		let mut link = self.link.lock();
+		if link.sink != self.number {
+			return Err(io::Error::new(io::ErrorKind::BrokenPipe, "audio stream taken over"));
+		}
 		let h = &mut self.packet[..RTP_HEADER];
 		h[0] = 0x80; // V=2, no padding / extension / CSRCs
 		h[1] = self.payload_type | if self.marker { 0x80 } else { 0 };
-		h[2..4].copy_from_slice(&self.seq.to_be_bytes());
-		h[4..8].copy_from_slice(&self.ts.to_be_bytes());
+		h[2..4].copy_from_slice(&link.seq.to_be_bytes());
+		h[4..8].copy_from_slice(&link.ts.to_be_bytes());
 		h[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
 		// A send error (nobody listening yet, a transient ICMP) costs one packet; the stream
 		// goes on, as it did with ffmpeg.
 		let _ = self.sock.send_to(&self.packet[..RTP_HEADER + n], self.dest);
+		link.seq = link.seq.wrapping_add(1);
+		link.ts = link.ts.wrapping_add(self.frame as u32);
+		drop(link);
 		self.marker = false;
-		self.seq = self.seq.wrapping_add(1);
-		self.ts = self.ts.wrapping_add(self.frame as u32);
 		self.packets += 1;
 		Ok(())
 	}
@@ -195,7 +302,7 @@ impl Write for RtpAudioSink {
 			return Err(io::Error::new(io::ErrorKind::BrokenPipe, "audio stream retired"));
 		}
 		self.pending.extend_from_slice(buf);
-		let packet_bytes = self.frame * CHANNELS * 4;
+		let packet_bytes = self.block * 4;
 		let mut off = 0;
 		while self.pending.len() - off >= packet_bytes {
 			for (dst, b) in self
@@ -314,5 +421,398 @@ mod tests {
 		let off = RTP_HEADER + 10 * CHANNELS * 2;
 		let got = i16::from_be_bytes([buf[off], buf[off + 1]]) as f32 / 32767.0;
 		assert!((got - want).abs() < 1.0 / 32767.0 + 1e-6, "{got} vs {want}");
+	}
+
+	/// 100 Hz steps: each tone fits a 10 ms frame a whole number of times. In the capture's order
+	/// (FL FR FC LFE BL BR SL SR), every channel its own level too.
+	const TONES: [(f32, f32); 8] = [
+		(400.0, 0.50),
+		(700.0, 0.40),
+		(1100.0, 0.32),
+		(100.0, 0.45),
+		(1700.0, 0.25),
+		(2300.0, 0.20),
+		(3100.0, 0.16),
+		(4300.0, 0.12),
+	];
+	/// Where each of them comes out of the PS5's sound port (L R C LFE Ls Rs Lb Rb).
+	const PORT_51: [usize; 6] = [0, 1, 2, 3, 4, 5];
+	const PORT_71: [usize; 8] = [0, 1, 2, 3, 6, 7, 4, 5];
+
+	/// `frames` frames of [`TONES`] from frame `at` on, in `channels` channels.
+	fn tones(at: usize, frames: usize, channels: usize) -> Vec<u8> {
+		(at..at + frames)
+			.flat_map(|i| {
+				TONES[..channels].iter().flat_map(move |(f, level)| {
+					let phase = (i as f64 * f64::from(*f) / f64::from(RATE)).fract();
+					((phase * std::f64::consts::TAU).sin() as f32 * level).to_le_bytes()
+				})
+			})
+			.collect()
+	}
+
+	/// Amplitude of `freq` in channel `c` of interleaved 16-bit frames.
+	fn level(pcm: &[i16], channels: usize, c: usize, freq: f32) -> f32 {
+		let x: Vec<f64> = pcm.iter().skip(c).step_by(channels).map(|v| f64::from(*v) / 32768.0).collect();
+		let w = std::f64::consts::TAU * f64::from(freq) / f64::from(RATE);
+		let (re, im) = x.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+			(re + v * (w * i as f64).cos(), im + v * (w * i as f64).sin())
+		});
+		(2.0 * (re * re + im * im).sqrt() / x.len() as f64) as f32
+	}
+
+	fn db(a: f32, b: f32) -> f32 {
+		20.0 * (a.max(1e-9) / b).log10()
+	}
+
+	fn epoch() -> crate::process::ProcEpoch {
+		Arc::new(AtomicU64::new(0))
+	}
+
+	fn received(rx: &UdpSocket, packets: u64) -> Vec<Vec<u8>> {
+		(0..packets)
+			.map(|_| {
+				let mut buf = [0u8; 4096];
+				let n = rx.recv(&mut buf).unwrap();
+				buf[..n].to_vec()
+			})
+			.collect()
+	}
+
+	/// Every tone at its own place and level, nothing of the others there.
+	fn check_port(port: &[i16], places: &[usize], what: &str) {
+		assert!(port.len() >= 8 * 4800, "{what}: too short");
+		for (c, &at) in places.iter().enumerate() {
+			let (freq, want) = TONES[c];
+			let got = level(port, 8, at, freq);
+			let off = if c == 3 { 1.0 } else { 0.5 };
+			assert!(db(got, want).abs() < off, "{what}: channel {c} is {:.2} dB off", db(got, want));
+			if c == 3 {
+				// The LFE stream codes only its lowest band, coarsely: its own tone leaves -25 dB
+				// above it. `a_single_channel_reaches_no_other` shows that nothing comes in.
+				continue;
+			}
+			for (o, &(other, loud)) in TONES[..places.len()].iter().enumerate().filter(|(o, _)| *o != c) {
+				let leak = db(level(port, 8, at, other), loud);
+				assert!(leak < -35.0, "{what}: channel {o} is in channel {c} at {leak:.1} dB");
+			}
+		}
+		for at in (0..8).filter(|at| !places.contains(at)) {
+			assert!(port.iter().skip(at).step_by(8).all(|v| *v == 0), "{what}: slot {at} is not silent");
+		}
+	}
+
+	#[test]
+	fn surround_reaches_the_ps5_decoder_channel_by_channel() {
+		for (layout, places) in [(ChannelLayout::Surround51, &PORT_51[..]), (ChannelLayout::Surround71, &PORT_71[..])] {
+			for quality in [AudioQuality::Standard, AudioQuality::High, AudioQuality::Raw] {
+				let what = format!("{layout:?} {quality:?}");
+				let channels = usize::from(layout.channels());
+				let rx = receiver();
+				let codec = Codec::for_layout(quality, layout);
+				let mut sink =
+					RtpAudioSink::on_link(rx.local_addr().unwrap(), codec, layout, epoch(), &StreamLink::new()).unwrap();
+				let mut dec = super::super::opus_ms::ps5::Surround::new(channels);
+				let mut port = Vec::new();
+				let mut last: Option<(u16, u32)> = None;
+				let mut bytes = 0;
+				for block in 0..100 {
+					// Not in step with the 10 ms packets, and ending inside a sample.
+					let pcm = tones(block * 480, 480, channels);
+					let (a, b) = pcm.split_at(1001);
+					sink.write_all(a).unwrap();
+					sink.write_all(b).unwrap();
+					let pkt = received(&rx, 1).remove(0);
+					let (seq, payload) = crate::native_audio::rtp_opus(&pkt).expect("valid RTP/Opus");
+					assert_eq!(pkt[1] & 0x7f, OPUS_PAYLOAD_TYPE, "{what}: Opus even when uncompressed was asked");
+					let ts = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+					if let Some((s, t)) = last {
+						assert_eq!((seq, ts), (s.wrapping_add(1), t.wrapping_add(480)));
+					}
+					last = Some((seq, ts));
+					bytes += payload.len();
+					let had = port.len();
+					let kind = dec.decode(payload, false, &mut port);
+					assert_eq!(kind, super::super::opus_ms::ps5::Decoded::Port);
+					assert_eq!(port.len() - had, 480 * 8, "{what}: 10 ms");
+				}
+				assert_eq!((sink.packets, dec.multistream), (100, 100), "{what}");
+				let bitrate = match codec {
+					Codec::Opus { bitrate } => bitrate as usize,
+					Codec::L16 => unreachable!(),
+				};
+				assert!(bytes * 8 < bitrate * 5 / 4, "{what}: {} kb/s", bytes * 8 / 1000);
+				check_port(&port[port.len() / 2..], places, &what);
+			}
+		}
+	}
+
+	#[test]
+	fn stereo_comes_out_in_order_and_at_level() {
+		for quality in [AudioQuality::Standard, AudioQuality::High] {
+			let rx = receiver();
+			let mut sink = RtpAudioSink::new(rx.local_addr().unwrap(), Codec::for_quality(quality), epoch()).unwrap();
+			// The decoder of the desktop app and the PS5; the phones' MediaCodec takes the same stream.
+			let mut dec = opus::Decoder::new(RATE, opus::Channels::Stereo).unwrap();
+			let mut pcm = Vec::new();
+			for block in 0..100 {
+				sink.write_all(&tones(block * 480, 480, 2)).unwrap();
+				let pkt = received(&rx, 1).remove(0);
+				let mut out = [0i16; 960];
+				let (_, payload) = crate::native_audio::rtp_opus(&pkt).unwrap();
+				assert_eq!(dec.decode(payload, &mut out, false).unwrap(), 480);
+				pcm.extend_from_slice(&out);
+			}
+			let late = &pcm[pcm.len() / 2..];
+			for c in 0..2 {
+				assert!(db(level(late, 2, c, TONES[c].0), TONES[c].1).abs() < 0.5);
+				assert!(db(level(late, 2, c, TONES[1 - c].0), TONES[1 - c].1) < -35.0);
+			}
+		}
+	}
+
+	/// One channel at a time: it comes out in its place alone.
+	#[test]
+	fn a_single_channel_reaches_no_other() {
+		for (layout, places) in [(ChannelLayout::Surround51, &PORT_51[..]), (ChannelLayout::Surround71, &PORT_71[..])] {
+			let channels = usize::from(layout.channels());
+			for (c, &at) in places.iter().enumerate() {
+				let rx = receiver();
+				let codec = Codec::for_layout(AudioQuality::Standard, layout);
+				let mut sink =
+					RtpAudioSink::on_link(rx.local_addr().unwrap(), codec, layout, epoch(), &StreamLink::new()).unwrap();
+				let mut dec = super::super::opus_ms::ps5::Surround::new(channels);
+				let mut port = Vec::new();
+				for block in 0..60 {
+					let mut pcm = tones(block * 480, 480, channels);
+					for (i, s) in pcm.chunks_exact_mut(4).enumerate() {
+						if i % channels != c {
+							s.fill(0);
+						}
+					}
+					sink.write_all(&pcm).unwrap();
+					let pkt = received(&rx, 1).remove(0);
+					dec.decode(crate::native_audio::rtp_opus(&pkt).unwrap().1, false, &mut port);
+				}
+				let peak = |slot: usize| {
+					port[port.len() / 2..].iter().skip(slot).step_by(8).map(|v| f32::from(v.unsigned_abs()) / 32768.0).fold(0.0, f32::max)
+				};
+				for slot in 0..8 {
+					let d = db(peak(slot), TONES[c].1);
+					assert!(if slot == at { d.abs() < 2.0 } else { d < -90.0 }, "{layout:?}: channel {c} in slot {slot} at {d:.1} dB");
+				}
+			}
+		}
+	}
+
+	/// Every channel full of loud noise, the most the encoder can want: still one datagram of the
+	/// size every media packet has.
+	#[test]
+	fn the_loudest_surround_packet_fits_a_datagram() {
+		for layout in [ChannelLayout::Surround51, ChannelLayout::Surround71] {
+			let channels = usize::from(layout.channels());
+			let rx = receiver();
+			let codec = Codec::for_layout(AudioQuality::High, layout);
+			let mut sink =
+				RtpAudioSink::on_link(rx.local_addr().unwrap(), codec, layout, epoch(), &StreamLink::new()).unwrap();
+			let mut dec = super::super::opus_ms::ps5::Surround::new(channels);
+			let mut seed = 0x1234_5678u32;
+			let mut biggest = 0;
+			for block in 0..200 {
+				// Bursts: silence every now and then makes the next packet a big one.
+				let loud = block % 20 != 0;
+				let pcm: Vec<u8> = (0..480 * channels)
+					.flat_map(|_| {
+						seed ^= seed << 13;
+						seed ^= seed >> 17;
+						seed ^= seed << 5;
+						let v = if loud { seed as f32 / u32::MAX as f32 * 1.8 - 0.9 } else { 0.0 };
+						v.to_le_bytes()
+					})
+					.collect();
+				sink.write_all(&pcm).unwrap();
+				let pkt = received(&rx, 1).remove(0);
+				biggest = biggest.max(pkt.len());
+				let mut out = Vec::new();
+				let (_, payload) = crate::native_audio::rtp_opus(&pkt).unwrap();
+				dec.decode(payload, false, &mut out);
+				assert_eq!(out.len(), 480 * 8);
+			}
+			println!("{layout:?}: biggest packet {biggest} B");
+			assert!(biggest <= pulsar_core::service::media::RTP_MAX_PACKET, "{layout:?}: {biggest} B");
+			assert_eq!(dec.multistream, 200);
+		}
+	}
+
+	/// The host's output goes from stereo to surround and back in one stream, through the client's
+	/// real repair stage and the PS5's decoder, which has settled on stereo by then.
+	#[test]
+	fn a_running_stream_changes_its_channels() {
+		use super::super::opus_ms::ps5::{Decoded, Surround};
+		use pulsar_core::audio::{AudioRepair, Repaired};
+		for (layout, places) in [(ChannelLayout::Surround51, &PORT_51[..]), (ChannelLayout::Surround71, &PORT_71[..])] {
+			let channels = usize::from(layout.channels());
+			let rx = receiver();
+			let link = StreamLink::new();
+			let ep = epoch();
+			let open = |l: ChannelLayout| {
+				let codec = Codec::for_layout(AudioQuality::High, l);
+				RtpAudioSink::on_link(rx.local_addr().unwrap(), codec, l, ep.clone(), &link).unwrap()
+			};
+			let mut repair = AudioRepair::new();
+			let mut dec = Surround::new(channels);
+			let mut old: Option<RtpAudioSink> = None;
+			for (part, l) in [ChannelLayout::Stereo, layout, ChannelLayout::Stereo, layout].into_iter().enumerate() {
+				let mut sink = open(l);
+				if let Some(mut old) = old.take() {
+					assert!(old.retired());
+					assert!(old.write_all(&tones(0, 480, 2)).is_err(), "the sink before must not send");
+				}
+				let n = usize::from(l.channels());
+				let (mut kinds, mut port, mut restarts, mut restart) = (Vec::new(), Vec::new(), 0, false);
+				for block in 0..60 {
+					sink.write_all(&tones(block * 480, 480, n)).unwrap();
+					let now = std::time::Instant::now();
+					repair.push(received(&rx, 1).remove(0), now);
+					while let Some(r) = repair.pop(now, std::time::Duration::from_millis(20)) {
+						let pkt = match r {
+							Repaired::Packet(rtp) => rtp,
+							Repaired::Restart => {
+								(restart, restarts) = (true, restarts + 1);
+								continue;
+							}
+							Repaired::Lost(n) => panic!("{n} packets lost"),
+						};
+						let restart = std::mem::take(&mut restart);
+						let (_, payload) = crate::native_audio::rtp_opus(&pkt).unwrap();
+						kinds.push(dec.decode(payload, restart, &mut port));
+					}
+				}
+				assert_eq!(kinds.len(), 60);
+				assert_eq!(restarts, u32::from(part > 0), "part {part}: each change is a new stream for the client");
+				if l == ChannelLayout::Stereo {
+					assert_eq!(kinds.last(), Some(&Decoded::Stereo), "part {part}: settled on stereo");
+				} else {
+					assert!(kinds.iter().all(|k| *k == Decoded::Port), "part {part}: surround from the first packet");
+					check_port(&port[port.len() / 2..], places, &format!("part {part}"));
+				}
+				old = Some(sink);
+			}
+			link.end();
+			assert!(old.unwrap().write_all(&tones(0, 480, channels)).is_err(), "an ended stream sends nothing");
+		}
+	}
+
+	#[test]
+	fn uncompressed_surround_is_refused() {
+		let dest = "127.0.0.1:9".parse().unwrap();
+		assert!(RtpAudioSink::on_link(dest, Codec::L16, ChannelLayout::Surround51, epoch(), &StreamLink::new()).is_err());
+		assert_eq!(
+			Codec::for_layout(AudioQuality::Raw, ChannelLayout::Surround71),
+			Codec::for_layout(AudioQuality::High, ChannelLayout::Surround71)
+		);
+	}
+
+	/// The Linux host capture from end to end with a stand-in `pactl` and `parec` (shell scripts
+	/// that print an output's channels and play a file): no sound server, no device. It runs
+	/// itself again in a process of its own, for the `PATH`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn linux_captures_what_the_output_has() {
+		const DIR: &str = "PULSAR_TEST_FAKE_PULSE";
+		if let Some(dir) = std::env::var_os(DIR) {
+			return linux_capture(std::path::Path::new(&dir));
+		}
+		use std::os::unix::fs::PermissionsExt;
+		let dir = std::env::temp_dir().join(format!("pulsar-fake-pulse-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let script = |name: &str, body: &str| {
+			let p = dir.join(name);
+			std::fs::write(&p, format!("#!/bin/sh\nd=$(dirname \"$0\")\n{body}\n")).unwrap();
+			std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+		};
+		script("pactl", "[ -f \"$d/sources\" ] || exit 1\nif [ \"$1\" = info ]; then echo 'Default Sink: out'; else cat \"$d/sources\"; fi");
+		script(
+			"parec",
+			"echo \"$@\" > \"$d/args\"\nfor a in \"$@\"; do case $a in --channels=*) n=${a#--channels=};; esac; done\ncat \"$d/$n.pcm\"\nexec sleep 5",
+		);
+		for n in [2, 6, 8] {
+			std::fs::write(dir.join(format!("{n}.pcm")), tones(0, 48_000, n)).unwrap();
+		}
+		let me = std::env::current_exe().unwrap();
+		let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+		let out = std::process::Command::new(me)
+			.args(["linux_captures_what_the_output_has", "--nocapture"])
+			.env("PATH", path)
+			.env(DIR, &dir)
+			.output()
+			.unwrap();
+		let _ = std::fs::remove_dir_all(&dir);
+		assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+	}
+
+	#[cfg(target_os = "linux")]
+	fn linux_capture(dir: &std::path::Path) {
+		use super::super::opus_ms::ps5::{Decoded, Surround};
+		use ChannelLayout::{Stereo, Surround51, Surround71};
+		// (channels of the default output, asked, channels recorded, sent as)
+		for (has, asked, recorded, sent) in [
+			(Some(6), Surround51, 6, Surround51),
+			(Some(8), Surround71, 8, Surround71),
+			(Some(8), Surround51, 8, Surround51),
+			(Some(6), Surround71, 6, Surround71),
+			(Some(2), Surround51, 2, Stereo),
+			(Some(8), Stereo, 2, Stereo),
+			(None, Surround71, 2, Stereo), // no pactl
+		] {
+			let what = format!("output {has:?}, asked {asked:?}");
+			match has {
+				Some(n) => std::fs::write(
+					dir.join("sources"),
+					format!("1\tmic\tPipeWire\ts16le 1ch 48000Hz\tIDLE\n2\tout.monitor\tPipeWire\tfloat32le {n}ch 48000Hz\tIDLE\n"),
+				)
+				.unwrap(),
+				None => std::fs::remove_file(dir.join("sources")).unwrap(),
+			}
+			let rx = receiver();
+			let procs = Arc::new(Mutex::new(Vec::new()));
+			let ep = epoch();
+			let input = pulsar_core::audio::AudioInput::Pulse("@DEFAULT_MONITOR@".into());
+			let dest = format!("rtp://{}", rx.local_addr().unwrap());
+			assert!(super::super::spawn_pulse_audio_linux(&procs, "no-ffmpeg", &input, &dest, asked, AudioQuality::High, &ep));
+			let packets = received(&rx, 90);
+			let args = std::fs::read_to_string(dir.join("args")).unwrap();
+			assert!(args.contains(&format!("--channels={recorded} ")), "{what}: {args}");
+			let mut port = Vec::new();
+			let mut dec = Surround::new(if sent == Surround71 { 8 } else { 6 });
+			let mut kind = Decoded::Nothing;
+			for p in &packets {
+				if p == &packets[45] {
+					port.clear();
+				}
+				kind = dec.decode(crate::native_audio::rtp_opus(p).unwrap().1, false, &mut port);
+			}
+			match (sent, recorded) {
+				(Stereo, _) => {
+					assert_eq!((kind, dec.multistream), (Decoded::Stereo, 0), "{what}");
+					assert!(db(level(&port, 2, 1, TONES[1].0), TONES[1].1).abs() < 0.5, "{what}");
+				}
+				(Surround51, 6) => check_port(&port, &PORT_51, &what),
+				(Surround71, 8) => check_port(&port, &PORT_71, &what),
+				// 5.1 on 7.1 speakers: its surround pair is the side pair.
+				(Surround71, _) => check_port(&port, &PORT_51, &what),
+				(Surround51, _) => {
+					for (c, at) in [(4, 4), (5, 5), (6, 4), (7, 5)] {
+						let want = TONES[c].1 * if c < 6 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+						assert!(db(level(&port, 8, at, TONES[c].0), want).abs() < 0.5, "{what}: channel {c}");
+					}
+				}
+			}
+			ep.fetch_add(1, Ordering::SeqCst);
+			for mut c in procs.lock().unwrap().drain(..) {
+				let _ = c.kill();
+				let _ = c.wait();
+			}
+		}
 	}
 }
