@@ -49,8 +49,8 @@ the AppImage smoke test stop the release on it. The AppImage smoke test wants H.
   streams. It loads into newer GStreamer versions (tried on 1.28).
 - **.deb / .rpm** carry the same file in `/usr/lib/Pulsar/resources/gst-plugins/`, a private folder
   GStreamer does not search. The renderer loads it (`gst_probe.rs` `load_private_plugins`) when
-  the system has no `avdec_h264` or no `avdec_h265`. Screenshots do not use it yet
-  (`video_still/linux.rs`), so on a stock Fedora / openSUSE an HEVC screenshot needs ffmpeg.
+  the system has no `avdec_h264` or no `avdec_h265`. Screenshots run
+  `gst-launch-1.0` instead, which has to be given the file (`video_still/linux.rs`).
 - **libde265** decodes 8-bit 4:2:0 only and is too slow for 1080p60 on some machines, so the .deb
   also recommends `gstreamer1.0-libav`.
 - **Frame threads hang** in gst-libav 1.20 + FFmpeg 6.1 (deadlock while draining, about one file

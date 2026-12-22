@@ -229,8 +229,9 @@ the session plays). Both default to the system default.
 - **Capture:** `mic_capture.rs`, in-process SDL3 recording (s16le 48 kHz mono, 20 ms
   `DataMsg::Audio` chunks — the host side is unchanged). Replaced the ffmpeg (`-f wasapi`,
   `-f avfoundation :0`) / parecord recorder process. A recorder process is now only the fallback
-  when SDL's audio subsystem cannot start (default device only): `parecord` on Linux, an installed
-  ffmpeg on macOS, none on Windows (the mic is then silent, with a log warning). macOS: `src-tauri/Info.plist` carries
+  when SDL's audio subsystem cannot start (default device only): `parecord`, `pw-record` or
+  `arecord` on Linux, an installed ffmpeg on macOS, none on Windows (the mic is then silent, with a
+  log warning). macOS: `src-tauri/Info.plist` carries
   `NSMicrophoneUsageDescription` (merged into the bundle, embedded into the dev binary). A
   hardened-runtime (signed) build would also need the `com.apple.security.device.audio-input`
   entitlement — not added.
