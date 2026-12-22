@@ -123,6 +123,8 @@ pub fn last_picture(codec: VCodec, aus: &[Stored]) -> Result<Picture, String> {
 			_ => Transfer::Sdr,
 		};
 		let full_range = cur.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|v| v as i32 == MFNominalRange_0_255.0);
+		// The stream's own description wins: not every decoder passes it on in its output type.
+		let (matrix, transfer, full_range) = super::signalled(&info).unwrap_or((matrix, transfer, full_range));
 		let (w, h) = (info.width.min(fw), info.height.min(fh));
 		let p010 = sub == MFVideoFormat_P010;
 

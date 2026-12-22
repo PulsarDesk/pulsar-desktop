@@ -1,7 +1,6 @@
-//! macOS: decode the units with VideoToolbox (H.264 / HEVC; hardware or Apple's software
-//! decoder) into NV12 / P010-style `CVPixelBuffer`s and convert the last one. AV1 is left to the
-//! caller's ffmpeg fallback (VideoToolbox has it only on M3-class hardware and needs an `av1C`
-//! extension this path does not build).
+//! macOS: decode the units with VideoToolbox (H.264 / HEVC in hardware or Apple's software
+//! decoder; AV1 only where the hardware has it, M3 and later) into NV12 / P010-style
+//! `CVPixelBuffer`s and convert the last one.
 //!
 //! Raw C FFI against CoreFoundation / CoreMedia / CoreVideo / VideoToolbox, the same calls
 //! `crates/pulsar-render/src/mac/decode.rs` drives for live video.
@@ -60,6 +59,8 @@ extern "C" {
 	fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
 	fn CFRelease(cf: CFTypeRef);
 	fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
+	fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, len: isize) -> CFTypeRef;
+	fn CFStringCreateWithBytes(alloc: CFAllocatorRef, bytes: *const u8, len: isize, encoding: u32, external: u8) -> CFStringRef;
 	fn CFNumberCreate(alloc: CFAllocatorRef, kind: isize, value: *const c_void) -> CFTypeRef;
 	fn CFDictionaryCreate(
 		alloc: CFAllocatorRef,
@@ -73,6 +74,15 @@ extern "C" {
 
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
+	static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
+	fn CMVideoFormatDescriptionCreate(
+		alloc: CFAllocatorRef,
+		codec: u32,
+		width: i32,
+		height: i32,
+		extensions: CFDictionaryRef,
+		out: *mut CMFormatDescriptionRef,
+	) -> OSStatus;
 	fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
 		alloc: CFAllocatorRef,
 		count: usize,
@@ -163,7 +173,9 @@ const NV12_VIDEO: u32 = fourcc(b"420v");
 const NV12_FULL: u32 = fourcc(b"420f");
 const P010_VIDEO: u32 = fourcc(b"x420");
 const P010_FULL: u32 = fourcc(b"xf20");
+const AV01: u32 = fourcc(b"av01");
 const K_CF_NUMBER_SINT32: isize = 3;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const LOCK_READ_ONLY: u64 = 1;
 
 /// A +1 CoreFoundation reference, released on drop.
@@ -201,12 +213,36 @@ unsafe extern "C" fn on_output(
 	}
 }
 
+/// A one-entry CoreFoundation dictionary.
+///
+/// # Safety
+/// `key` and `value` are live CoreFoundation objects (retained by the dictionary).
+unsafe fn dict1(key: CFTypeRef, value: CFTypeRef) -> Cf {
+	Cf(CFDictionaryCreate(std::ptr::null(), &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks))
+}
+
+/// `VTRegisterSupplementalVideoDecoderIfAvailable` (macOS 11+) makes the AV1 decoder visible to
+/// VideoToolbox. Looked up at run time, so the app still starts on an older macOS.
+fn register_av1() {
+	static ONCE: std::sync::Once = std::sync::Once::new();
+	ONCE.call_once(|| {
+		// SAFETY: a NUL-terminated name; the symbol, when present, has this signature.
+		unsafe {
+			let f = libc::dlsym(libc::RTLD_DEFAULT, c"VTRegisterSupplementalVideoDecoderIfAvailable".as_ptr());
+			if !f.is_null() {
+				let f: unsafe extern "C" fn(u32) = std::mem::transmute(f);
+				f(AV01);
+			}
+		}
+	});
+}
+
 pub fn last_picture(codec: VCodec, aus: &[Stored]) -> Result<Picture, String> {
-	if codec == VCodec::Av1 {
-		return Err("AV1 screenshots need the ffmpeg CLI on macOS".into());
-	}
 	let info = crate::mp4mux::stream_info(codec, aus).ok_or("no parameter sets in the stream")?;
-	let sets = crate::mp4mux::parameter_sets(codec, aus).ok_or("no parameter sets in the stream")?;
+	let sets = match codec {
+		VCodec::Av1 => Vec::new(), // in `info.config`
+		_ => crate::mp4mux::parameter_sets(codec, aus).ok_or("no parameter sets in the stream")?,
+	};
 	let ptrs: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
 	let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
 	// SAFETY: CoreMedia / VideoToolbox C calls; every +1 object is wrapped in `Cf` (released on
@@ -222,7 +258,18 @@ pub fn last_picture(codec: VCodec, aus: &[Stored]) -> Result<Picture, String> {
 				4,
 				&mut fmt,
 			),
-			_ => CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+			VCodec::Av1 => {
+				register_av1();
+				let config = Cf(CFDataCreate(std::ptr::null(), info.config().as_ptr(), info.config().len() as isize));
+				let name = Cf(CFStringCreateWithBytes(std::ptr::null(), b"av1C".as_ptr(), 4, K_CF_STRING_ENCODING_UTF8, 0));
+				if config.0.is_null() || name.0.is_null() {
+					return Err("out of memory".into());
+				}
+				let atoms = dict1(name.0, config.0);
+				let ext = dict1(kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, atoms.0);
+				CMVideoFormatDescriptionCreate(std::ptr::null(), AV01, info.width as i32, info.height as i32, ext.0, &mut fmt)
+			}
+			VCodec::Hevc => CMVideoFormatDescriptionCreateFromHEVCParameterSets(
 				std::ptr::null(),
 				ptrs.len(),
 				ptrs.as_ptr(),
@@ -255,7 +302,10 @@ pub fn last_picture(codec: VCodec, aus: &[Stored]) -> Result<Picture, String> {
 		let mut session: VTDecompressionSessionRef = std::ptr::null_mut();
 		let st = VTDecompressionSessionCreate(std::ptr::null(), fmt.0 as CMFormatDescriptionRef, std::ptr::null(), attrs.0, &rec, &mut session);
 		if st != 0 || session.is_null() {
-			return Err(format!("VideoToolbox cannot decode this stream ({st})"));
+			return Err(match codec {
+				VCodec::Av1 => format!("this Mac has no AV1 decoder ({st})"),
+				_ => format!("VideoToolbox cannot decode this stream ({st})"),
+			});
 		}
 		let session_cf = Cf(session as CFTypeRef);
 
@@ -337,6 +387,9 @@ pub fn last_picture(codec: VCodec, aus: &[Stored]) -> Result<Picture, String> {
 		} else {
 			Matrix::Bt709
 		};
+
+		// The stream's own description wins, as on Windows; the pixel format says the range.
+		let (matrix, transfer) = super::signalled(&info).map_or((matrix, transfer), |(m, t, _)| (m, t));
 
 		if CVPixelBufferLockBaseAddress(pbr, LOCK_READ_ONLY) != 0 {
 			return Err("cannot lock the picture".into());

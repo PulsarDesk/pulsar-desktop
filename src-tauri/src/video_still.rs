@@ -4,9 +4,11 @@
 //!
 //! * Windows: Media Foundation (a Source Reader over the units written as MP4 by `mp4mux`) —
 //!   the Microsoft H.264 decoder always; HEVC / AV1 when their Store extensions are installed.
-//! * macOS: VideoToolbox (H.264 / HEVC), `video_still/mac.rs`.
-//! * Linux: no in-process decoder in this crate — `Err`, and the caller falls back to the ffmpeg
-//!   CLI when the user has one.
+//! * macOS: VideoToolbox (H.264 / HEVC, AV1 where the Mac decodes it), `video_still/mac.rs`.
+//! * Linux: GStreamer, through a `gst-launch-1.0` child, `video_still/linux.rs`.
+//!
+//! No decoder for the codec is an `Err`; the caller then tries the ffmpeg CLI when the user has
+//! one.
 //!
 //! The decoders hand back NV12 / P010; [`to_rgb`] converts (BT.601 / 709 / 2020, limited or
 //! full range) and tone-maps PQ / HLG with the same curve the old ffmpeg path used (linear at
@@ -14,6 +16,8 @@
 
 use crate::replay::{Stored, VCodec};
 
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
@@ -72,9 +76,28 @@ pub fn last_picture(codec: VCodec, aus: &[Stored]) -> Result<Picture, String> {
 	}
 	#[cfg(not(any(windows, target_os = "macos")))]
 	{
-		let _ = codec;
-		Err("no in-process video decoder on this platform".into())
+		linux::last_picture(codec, aus)
 	}
+}
+
+/// How the stream itself says its pictures are coded: (matrix, transfer, full range). `None`
+/// when it does not; a field it leaves unspecified follows Pulsar's convention (BT.709 for SDR,
+/// BT.2020 for HDR).
+fn signalled(info: &crate::mp4mux::StreamInfo) -> Option<(Matrix, Transfer, bool)> {
+	let c = info.color?;
+	let transfer = match c.transfer {
+		16 => Transfer::Pq,
+		18 => Transfer::Hlg,
+		_ => Transfer::Sdr,
+	};
+	let matrix = match c.matrix {
+		1 => Matrix::Bt709,
+		4..=7 => Matrix::Bt601,
+		9 | 10 => Matrix::Bt2020,
+		_ if transfer != Transfer::Sdr => Matrix::Bt2020,
+		_ => Matrix::Bt709,
+	};
+	Some((matrix, transfer, c.full_range))
 }
 
 /// Write `pic` as PNG.

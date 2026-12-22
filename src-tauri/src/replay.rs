@@ -28,14 +28,14 @@
 //! ffmpeg) with their 90 kHz RTP timestamps: the clip plays at the speed it was streamed,
 //! variable frame rate included. Video only (the audio is a separate Opus stream that is not
 //! buffered yet). A screenshot decodes from the newest keyframe to the newest complete frame
-//! with the OS decoder (`video_still.rs`: Media Foundation on Windows, VideoToolbox on macOS)
-//! and writes the last picture as PNG (HDR10 / HLG tone-mapped to SDR).
+//! with the OS decoder (`video_still.rs`: Media Foundation on Windows, VideoToolbox on macOS,
+//! GStreamer on Linux) and writes the last picture as PNG (HDR10 / HLG tone-mapped to SDR).
 //!
 //! The ffmpeg CLI is only a fallback, used when the user has one (`process::ffmpeg_available`):
 //! for a clip the MP4 writer cannot make (no parameter sets in the buffer) and for screenshots
-//! where no native decoder works — always on Linux (this crate has no in-process decoder there),
-//! and AV1 on macOS / HEVC or AV1 on a Windows without the codec extension. Without ffmpeg those
-//! cases fail with a message.
+//! where no native decoder works: HEVC or AV1 on a Windows without the codec extension, AV1 on a
+//! Mac that does not decode it, a Linux without the GStreamer decoder plugin. Without ffmpeg
+//! those cases fail with a message.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
@@ -516,6 +516,13 @@ fn finish(codec: VCodec, ts: u32, b: Build) -> Option<Au> {
 			}
 			let obus = av1_obus(&tu);
 			let has_seq = obus.iter().any(|(t, _)| *t == OBU_SEQ);
+			// The first frame header's `show_existing_frame` (1 bit) and `frame_type` (2 bits;
+			// 0 = key): a sequence header alone does not make a random access point.
+			let key_frame = obus
+				.iter()
+				.find(|(t, _)| *t == OBU_FRAME || *t == OBU_FRAME_HEADER)
+				.and_then(|(_, o)| crate::mp4mux::obu_payload(o)?.first())
+				.is_some_and(|b| b & 0xe0 == 0);
 			let has_frame = obus.iter().any(|(t, _)| *t == OBU_FRAME || *t == OBU_FRAME_HEADER);
 			if !has_frame && !has_seq {
 				return None;
@@ -528,7 +535,7 @@ fn finish(codec: VCodec, ts: u32, b: Build) -> Option<Au> {
 				d.extend_from_slice(&tu);
 				d
 			};
-			Some(Au { ts, key: has_seq && has_frame, data })
+			Some(Au { ts, key: has_seq && key_frame, data })
 		}
 	}
 }
@@ -666,11 +673,17 @@ impl Ring {
 	}
 
 	/// The units a file is written from: from index `from`, with the parameter sets in front
-	/// of the first one when it does not carry them.
+	/// of the first one when it does not carry them (no keyframe there, or an encoder that sent
+	/// them only once).
 	pub fn snapshot(&self, from: usize) -> Vec<Stored> {
 		let mut v: Vec<Stored> = self.aus.iter().skip(from).cloned().collect();
 		if let Some(first) = v.first_mut() {
-			if !first.key && !self.params.is_empty() {
+			let carried = if self.codec == VCodec::Av1 {
+				av1_obus(&first.data).iter().any(|(t, _)| *t == OBU_SEQ)
+			} else {
+				split_annexb(&first.data).into_iter().any(|n| nal_is_param(self.codec, n))
+			};
+			if !carried && !self.params.is_empty() {
 				let mut d: Vec<u8> = Vec::new();
 				if self.codec == VCodec::Av1 {
 					// After the temporal delimiter.
@@ -699,7 +712,8 @@ impl Ring {
 	}
 }
 
-/// NAL payloads of an Annex-B buffer (start codes stripped).
+/// NAL payloads of an Annex-B buffer (start codes and trailing zero bytes stripped: a NAL never
+/// ends in 0x00).
 pub(crate) fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
 	let mut starts = Vec::new();
 	let mut i = 0usize;
@@ -714,7 +728,7 @@ pub(crate) fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
 	let mut out = Vec::new();
 	for (j, &(_, s)) in starts.iter().enumerate() {
 		let mut e = starts.get(j + 1).map_or(d.len(), |&(b, _)| b);
-		while e > s && d[e - 1] == 0 && j + 1 < starts.len() {
+		while e > s && d[e - 1] == 0 {
 			e -= 1;
 		}
 		out.push(&d[s..e]);
@@ -887,11 +901,46 @@ fn temp_path(tag: &str) -> PathBuf {
 	std::env::temp_dir().join(format!("pulsar-{tag}-{}-{n}.tmp", std::process::id()))
 }
 
+/// `cmd.output()` with a time limit: a user's own ffmpeg is an unknown build, and a wedged one
+/// must not hang the caller. Past `limit` the process is killed and the result is `TimedOut`.
+pub(crate) fn output_within(cmd: &mut std::process::Command, limit: Duration) -> std::io::Result<std::process::Output> {
+	use std::io::Read;
+	use std::process::Stdio;
+	let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+	fn collect(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+		std::thread::spawn(move || {
+			let mut v = Vec::new();
+			if let Some(mut p) = pipe {
+				let _ = p.read_to_end(&mut v);
+			}
+			v
+		})
+	}
+	let (out, err) = (collect(child.stdout.take()), collect(child.stderr.take()));
+	let until = Instant::now() + limit;
+	let status = loop {
+		if let Some(st) = child.try_wait()? {
+			break st;
+		}
+		if Instant::now() >= until {
+			let _ = child.kill();
+			let _ = child.wait();
+			// The readers are left alone: a launcher shim's own child may still hold the pipes.
+			return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no result in {} s", limit.as_secs())));
+		}
+		std::thread::sleep(Duration::from_millis(5));
+	};
+	Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
+/// The longest one ffmpeg call of a clip / screenshot may take.
+const FFMPEG_LIMIT: Duration = Duration::from_secs(60);
+
 fn ffmpeg(bin: &str, args: &[&str]) -> Result<std::process::Output, String> {
 	let mut c = std::process::Command::new(bin);
-	c.args(args).stdin(std::process::Stdio::null());
+	c.args(args);
 	crate::process::no_window(&mut c);
-	c.output().map_err(|e| format!("ffmpeg could not start ({bin}): {e}"))
+	output_within(&mut c, FFMPEG_LIMIT).map_err(|e| format!("ffmpeg failed ({bin}): {e}"))
 }
 
 fn stderr_tail(o: &std::process::Output) -> String {
@@ -1443,6 +1492,44 @@ mod tests {
 	}
 
 	#[test]
+	fn a_keyframe_without_its_parameter_sets_gets_them_back() {
+		let mut r = Ring::new(VCodec::H264);
+		r.push(Au { ts: 0, key: true, data: vec![0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3] }, 0, usize::MAX);
+		r.push(Au { ts: 3000, key: true, data: vec![0, 0, 0, 1, 0x65, 4] }, 0, usize::MAX);
+		assert_eq!(r.aus.len(), 1);
+		let s = r.snapshot(0);
+		assert_eq!(&s[0].data[..], &[0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 4]);
+	}
+
+	#[test]
+	fn av1_sequence_header_with_an_inter_frame_is_no_keyframe() {
+		let mut a = Assembler::new(VCodec::Av1);
+		// Sized sequence header, then a frame OBU whose frame_type is 1 (inter).
+		let out = a.push(&rtp(1, 7, true, &[0x00, 7, 0x0A, 1, 0xAA, 0x32, 2, 0x20, 1]), 0);
+		assert!(!out[0].key);
+		let out = a.push(&rtp(2, 8, true, &[0x00, 7, 0x0A, 1, 0xAA, 0x32, 2, 0x10, 1]), 0);
+		assert!(out[0].key);
+	}
+
+	#[test]
+	fn a_stuck_process_is_given_up_on() {
+		let mut c = if cfg!(windows) {
+			let mut c = std::process::Command::new("ping");
+			c.args(["-n", "30", "127.0.0.1"]);
+			c
+		} else {
+			let mut c = std::process::Command::new("sleep");
+			c.arg("30");
+			c
+		};
+		crate::process::no_window(&mut c);
+		let t = Instant::now();
+		let e = output_within(&mut c, Duration::from_millis(300)).unwrap_err();
+		assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+		assert!(t.elapsed() < Duration::from_secs(10));
+	}
+
+	#[test]
 	fn timeline_survives_an_encoder_restart() {
 		let mut r = Ring::new(VCodec::H264);
 		r.push(Au { ts: 1000, key: true, data: vec![0, 0, 0, 1, 0x65] }, HZ * 30, usize::MAX);
@@ -1605,7 +1692,7 @@ mod tests {
 		assert_eq!(count_frames(&bin, &ff), frames as usize, "frames in the ffmpeg clip");
 
 		let k = ring.newest_key().unwrap();
-		// Native decode (Windows / macOS) of the newest picture.
+		// Native decode of the newest picture.
 		match crate::video_still::last_picture(codec, &ring.snapshot(k)) {
 			Ok(pic) => {
 				assert_eq!((pic.width, pic.height), (w, h));
