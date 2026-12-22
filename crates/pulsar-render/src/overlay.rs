@@ -1140,7 +1140,18 @@ pub fn draw_recovering(ctx: &egui::Context) {
 /// webview's `.stall` div that is permanently occluded by the native renderer window;
 /// this surfaces the same message inside the renderer where the user can see it.
 pub fn draw_stalled(ctx: &egui::Context) {
-	egui::Area::new(egui::Id::unique("stalled"))
+	warning_card(ctx, "stalled", t("stalled"));
+}
+
+/// The same card in place of the picture when no decoder on this computer shows the stream
+/// (Linux; `codec` = its display name).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn draw_no_decoder(ctx: &egui::Context, codec: &str) {
+	warning_card(ctx, "nodecoder", &t("nodecoder").replace("{codec}", codec));
+}
+
+fn warning_card(ctx: &egui::Context, id: &'static str, text: &str) {
+	egui::Area::new(egui::Id::unique(id))
 		// Background layer: over the video but UNDER the open menu (it used to cover it).
 		.order(egui::Order::Background)
 		.anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1180,7 +1191,7 @@ pub fn draw_stalled(ctx: &egui::Context) {
 						);
 						ui.add_space(6.0);
 						ui.label(
-							egui::RichText::new(t("stalled"))
+							egui::RichText::new(text)
 								.size(13.5)
 								.color(egui::Color32::from_rgb(255, 210, 200)),
 						);

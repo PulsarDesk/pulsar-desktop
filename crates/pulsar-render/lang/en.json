@@ -37,6 +37,7 @@
 	"muted": "Muted",
 	"switching": "Switching screen…",
 	"stalled": "Stream stopped — the host may have stopped screen sharing.",
+	"nodecoder": "This computer has no working {codec} decoder, so the picture cannot be shown. Install the GStreamer codec plugins (bad and libav) and reconnect, or pick another codec.",
 	"recovering": "Recovering connection…",
 	"monitor.title": "Monitor",
 	"monitor.primary": "primary",
