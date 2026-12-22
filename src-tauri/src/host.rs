@@ -202,16 +202,18 @@ fn media_features() -> Vec<String> {
 	#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 	v.push(pulsar_core::service::media::FEAT_PINCH.to_string());
 	// Reference-frame invalidation: the native NVENC path heals a client-reported loss without
-	// a keyframe. Advertised for the whole host, not per stream: a stream whose encoder cannot
-	// (another encoder pick, a fallback encoder, a Wayland window cast) ignores the report —
+	// a keyframe. This is what the machine can do; `limit_loss_features` takes it out of a caps
+	// answer when the encoder that would run cannot. A stream whose encoder still turns out not
+	// to (another encoder pick, a fallback encoder, a Wayland window cast) ignores the report —
 	// `on_rfi` below never answers it with a keyframe, since a hole the client's NACK repair
 	// fills must cost nothing. The client's renderer asks for the keyframe itself once its
 	// repair gave up: at once until this stream has shown a recovery frame, later after its
 	// recovery wait (pulsar-render `stream/rtp.rs` `Depacketizer::rfi_proven`).
 	#[cfg(windows)]
 	v.push(pulsar_core::service::media::FEAT_RFI.to_string());
-	// Linux: the x11grab host's NVENC SDK encoder (pulsar_capture::NvencCuda) — advertised once
-	// the background probe found NVENC on a CUDA device (see `linux_nvenc_sdk`).
+	// Linux: the NVENC SDK encoder (pulsar_capture::NvencCuda) of the Wayland path and of a
+	// `libav` build's X11 path — once the background probe found NVENC on a CUDA device (see
+	// `linux_nvenc_sdk`). The default X11 path encodes in GStreamer, which has neither.
 	#[cfg(target_os = "linux")]
 	if linux_nvenc_sdk() {
 		v.push(pulsar_core::service::media::FEAT_RFI.to_string());
@@ -272,6 +274,112 @@ fn media_features() -> Vec<String> {
 	#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 	v.push(pulsar_core::service::media::FEAT_AUDIO_RAW.to_string());
 	v
+}
+
+/// A feature this host lists beside its caps when it encodes AV1 only through an AMD / Intel
+/// Media Foundation encoder, which never ran on that hardware. AV1 is then left out of
+/// `StreamCaps::codecs`, because every client's automatic pick takes AV1 first; a client that
+/// knows this feature may still offer it as a codec picked by name (the host streams it).
+const FEAT_AV1_BY_REQUEST: &str = "av1-by-request";
+
+/// What the encoder that carries a stream does about a lost frame without a keyframe:
+/// `(reference-frame invalidation, intra refresh)`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn loss_healing(will: HwEncoder, nvenc_sdk: bool, mf_ltr: bool) -> (bool, bool) {
+	match will {
+		HwEncoder::Nvenc => (nvenc_sdk, nvenc_sdk),
+		// Long-term references answer a hole report the same way; no intra wave.
+		HwEncoder::MediaFoundation | HwEncoder::Amf | HwEncoder::Qsv => (mf_ltr, false),
+		_ => (false, false),
+	}
+}
+
+/// Take reference-frame invalidation and intra refresh out of a caps answer when the encoder this
+/// host would really start with (its encoder setting against the families it lists) has neither:
+/// such a client keeps asking for keyframes, which every encoder answers. Reads remembered
+/// probe answers only — never waits on a driver.
+fn limit_loss_features(app: &AppHandle, caps: &mut pulsar_core::service::StreamCaps) {
+	use pulsar_core::service::media::{FEAT_IR, FEAT_RFI};
+	let state = tauri::Manager::state::<AppState>(app);
+	let cfg = state.stream_cfg.lock().unwrap().clone();
+	let pref = encoder_from_str(&cfg.encoder);
+	#[allow(unused_mut)]
+	let mut families: Vec<HwEncoder> = caps.encoders.iter().map(|e| encoder_from_str(e)).collect();
+	#[cfg(windows)]
+	let (rfi, ir) = {
+		// Listed, but not answering right now: the stream starts on the next family.
+		if crate::process::nvenc_codecs_now().is_empty() {
+			families.retain(|e| *e != HwEncoder::Nvenc);
+		}
+		let will = pipeline::resolve(pref, &families);
+		// The GDI capture setting runs in ffmpeg, when there is one.
+		let native = crate::process::native_capture_on()
+			&& (capture_from_str(&cfg.capture) == CaptureMethod::Ddagrab
+				|| !crate::process::ffmpeg_runs(&ffmpeg_bin(app)));
+		// The MFT's long-term references are only measured on Qualcomm; pulsar-capture does not
+		// say whether another vendor's has them.
+		const VENDOR_QUALCOMM: u32 = 0x4D4F_4351;
+		let mf_ltr = native
+			&& will == HwEncoder::MediaFoundation
+			&& handlers::native_mf_wanted(will)
+			&& std::env::var("PULSAR_MF_LTR").map(|v| v != "0").unwrap_or(true)
+			// Probed already (this answer may be the guard's, while the probe is still stuck).
+			&& state.local_caps.lock().unwrap().is_some()
+			&& pulsar_capture::mf_vendor_codecs().iter().any(|(v, c)| *v == VENDOR_QUALCOMM && !c.is_empty());
+		loss_healing(will, native, mf_ltr)
+	};
+	#[cfg(target_os = "linux")]
+	let (rfi, ir) = {
+		let wayland = pulsar_core::capture::is_wayland() && !mock_capture();
+		loss_healing(linux_encoder(pref, &families, wayland), linux_nvenc_sdk() && (wayland || cfg!(feature = "libav")), false)
+	};
+	#[cfg(target_os = "macos")]
+	let (rfi, ir) = {
+		let _ = (pref, &families);
+		(false, false)
+	};
+	caps.features.retain(|f| (rfi || f != FEAT_RFI) && (ir || f != FEAT_IR));
+}
+
+/// The family a Linux stream starts on: the setting when it is listed, else the first listed
+/// (hardware first, `process::pick_gst`). On Wayland a software pick nobody asked for by name
+/// becomes the NVENC SDK where that runs (`nvenc_frames::wanted`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_encoder(pref: HwEncoder, families: &[HwEncoder], wayland: bool) -> HwEncoder {
+	let pick = if families.contains(&pref) { pref } else { families.first().copied().unwrap_or(HwEncoder::Software) };
+	if wayland && pick == HwEncoder::Software && matches!(pref, HwEncoder::Auto | HwEncoder::Nvenc) {
+		return HwEncoder::Nvenc;
+	}
+	pick
+}
+
+#[cfg(test)]
+mod loss_feature_tests {
+	use super::{linux_encoder, loss_healing, HwEncoder as E};
+
+	#[test]
+	fn only_the_encoder_that_runs_counts() {
+		assert_eq!(loss_healing(E::Nvenc, true, false), (true, true));
+		// NVENC through GStreamer or ffmpeg.
+		assert_eq!(loss_healing(E::Nvenc, false, true), (false, false));
+		assert_eq!(loss_healing(E::MediaFoundation, true, true), (true, false));
+		assert_eq!(loss_healing(E::Amf, true, false), (false, false));
+		assert_eq!(loss_healing(E::Software, true, true), (false, false));
+		assert_eq!(loss_healing(E::Vaapi, true, true), (false, false));
+	}
+
+	#[test]
+	fn linux_pick_follows_the_gst_order() {
+		// An Intel + NVIDIA laptop encodes on VA-API unless NVENC is chosen.
+		let hybrid = [E::Vaapi, E::Nvenc, E::Software];
+		assert_eq!(linux_encoder(E::Auto, &hybrid, true), E::Vaapi);
+		assert_eq!(linux_encoder(E::Nvenc, &hybrid, true), E::Nvenc);
+		// x264 left to us on Wayland: the SDK encoder takes it where it runs.
+		assert_eq!(linux_encoder(E::Auto, &[E::Software], true), E::Nvenc);
+		assert_eq!(linux_encoder(E::Software, &[E::Software], true), E::Software);
+		assert_eq!(linux_encoder(E::Auto, &[E::Software], false), E::Software);
+		assert_eq!(linux_encoder(E::Auto, &[], false), E::Software);
+	}
 }
 
 /// Whether this Linux host can encode with the NVENC SDK on CUDA (and so heal a loss with
@@ -2582,14 +2690,13 @@ pub(crate) async fn bring_online(
 							};
 						}
 						if let Some(lc) = probed {
-							let mut encoders: Vec<String> = lc
+							// Empty when nothing encodes here: `software` is only claimed where
+							// a software encoder exists (`process::software_codecs`).
+							let encoders: Vec<String> = lc
 								.encoders
 								.iter()
 								.map(|e| e.id.clone())
 								.collect();
-							if encoders.is_empty() {
-								encoders.push("software".to_string());
-							}
 							let hw_h265 = lc.encoders.iter().any(|e| {
 								e.id != "software" && e.codecs.iter().any(|c| c == "h265")
 							});
@@ -2600,10 +2707,25 @@ pub(crate) async fn bring_online(
 							let hw_av1 = lc.encoders.iter().any(|e| {
 								e.id != "software" && e.codecs.iter().any(|c| c == "av1")
 							});
+							// Only an untested Media Foundation AV1: not for an automatic pick.
+							#[cfg(windows)]
+							let av1_auto = {
+								let ffmpeg = crate::process::ffmpeg_bin(&app_h);
+								lc.encoders.iter().any(|e| {
+									e.id != "software"
+										&& e.codecs.iter().any(|c| c == "av1")
+										&& crate::process::av1_auto_ok(&ffmpeg, encoder_from_str(&e.id))
+								})
+							};
+							#[cfg(not(windows))]
+							let av1_auto = true;
 							// Quality-descending, best-first.
 							let mut codecs = Vec::new();
-							if hw_av1 {
+							let mut features = media_features();
+							if hw_av1 && av1_auto {
 								codecs.push("av1".to_string());
+							} else if hw_av1 {
+								features.push(FEAT_AV1_BY_REQUEST.to_string());
 							}
 							if hw_h265 {
 								codecs.push("h265".to_string());
@@ -2612,7 +2734,7 @@ pub(crate) async fn bring_online(
 							return StreamCaps {
 								codecs,
 								encoders,
-								features: media_features(),
+								features,
 								displays: crate::process::host_displays(),
 							};
 						}
@@ -2643,7 +2765,7 @@ pub(crate) async fn bring_online(
 							let id = e.wire_id().to_string();
 							if !encoders.contains(&id) {
 								// HW families ahead of the terminal software entry.
-								let pos = encoders.len().saturating_sub(1);
+								let pos = encoders.iter().position(|e| e == "software").unwrap_or(encoders.len());
 								encoders.insert(pos, id);
 							}
 						}
@@ -2673,8 +2795,17 @@ pub(crate) async fn bring_online(
 						};
 						// Quality-descending; H.265/AV1 only from validated HW encoders.
 						let mut codecs = Vec::new();
+						let mut features = media_features();
+						#[cfg(windows)]
+						let av1_auto = crate::process::av1_auto_ok(&ffmpeg, encoder);
+						#[cfg(not(windows))]
+						let av1_auto = true;
 						if ffmpeg_hw(VCodec::Av1) {
-							codecs.push("av1".to_string());
+							if av1_auto {
+								codecs.push("av1".to_string());
+							} else {
+								features.push(FEAT_AV1_BY_REQUEST.to_string());
+							}
 						}
 						if ffmpeg_hw(VCodec::H265) || gst_hw_h265 {
 							codecs.push("h265".to_string());
@@ -2684,7 +2815,7 @@ pub(crate) async fn bring_online(
 						StreamCaps {
 							codecs,
 							encoders,
-							features: media_features(),
+							features,
 							displays: crate::process::host_displays(),
 						}
 					}
@@ -2885,8 +3016,10 @@ pub(crate) async fn bring_online(
 					game_art: Box::new(|_: &str| String::new()),
 					stream_caps: Box::new({
 						let answer = crate::caps_guard::guarded(app_h.clone(), media_features, stream_caps);
+						let app_h = app_h.clone();
 						move || {
-							let caps = answer();
+							let mut caps = answer();
+							limit_loss_features(&app_h, &mut caps);
 							// What THIS client was told (the guard may have answered its fallback).
 							#[cfg(windows)]
 							nvenc_told.store(
