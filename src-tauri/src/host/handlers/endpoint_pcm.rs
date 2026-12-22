@@ -102,7 +102,7 @@ pub(super) fn run(
 	let spawned = std::thread::Builder::new().name("audio-endpoint-pcm".into()).spawn(move || {
 		let mut fmt = fmt;
 		loop {
-			let ended = if shape.channels() == 2 {
+			let ended = if shape.is_plain(fmt.channels) {
 				let pcm = EndpointPcm::new(fmt.channels, fmt.float, fmt.rate, &mut sink);
 				pulsar_core::audio::run_loopback_capture_tracking(pcm, pinned.clone(), fmt)
 			} else {

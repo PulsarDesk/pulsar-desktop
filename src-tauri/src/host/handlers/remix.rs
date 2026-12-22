@@ -2,6 +2,10 @@
 //! 48 kHz f32 the encoder takes, in the layout the client asked for: FL FR FC LFE BL BR [SL SR],
 //! the order of WASAPI, SDL and the `parec` channel map used here. Pure.
 //!
+//! Stereo is one of those layouts: letting Windows fold a wide output down costs 13.6 dB (it scales
+//! by what all channels at full scale could add up to). Here the front channels keep their level and
+//! the encoder's limiter catches the rare sum that is too loud.
+//!
 //! The client gets exactly the channel count it asked for (or plain stereo when the PC has
 //! no more, see [`send_layout`]), never a third one: nothing in the stream says which it is, and
 //! a released client asked for 7.1 decodes a 5.1 packet as noise.
@@ -79,7 +83,8 @@ pub(super) fn send_layout(asked: ChannelLayout, channels: u16) -> ChannelLayout 
 }
 
 /// One stream's channels: what is captured and what is sent. `source` is `None` for the stereo
-/// captures (pulsar-core's own stereo format).
+/// captures (pulsar-core's own stereo format); with a stereo `layout` it is a wide output that is
+/// downmixed here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Shape {
 	pub layout: ChannelLayout,
@@ -91,10 +96,17 @@ impl Shape {
 
 	/// The shape for a client that asked for `asked` on an output with `speakers`.
 	pub(super) fn of(asked: ChannelLayout, speakers: Speakers) -> Shape {
-		match send_layout(asked, speakers.channels) {
-			ChannelLayout::Stereo => Shape::STEREO,
-			layout => Shape { layout, source: Some(speakers) },
+		if speakers.channels > 2 {
+			Shape { layout: asked, source: Some(speakers) }
+		} else {
+			Shape::STEREO
 		}
+	}
+
+	/// Whether an endpoint that delivers `channels` needs no [`Remix`]: mono or stereo for a stereo
+	/// stream, pulsar-core's `StereoConverter` does that.
+	pub(super) fn is_plain(&self, channels: u16) -> bool {
+		self.layout == ChannelLayout::Stereo && channels <= 2
 	}
 
 	pub(super) fn channels(&self) -> usize {
@@ -102,7 +114,7 @@ impl Shape {
 	}
 }
 
-/// Where each source channel goes in a 5.1 / 7.1 frame, and how loud.
+/// Where each source channel goes in a stereo / 5.1 / 7.1 frame, and how loud.
 pub(super) struct Remix {
 	/// (source channel, target channel, gain)
 	routes: Vec<(usize, usize, f32)>,
@@ -115,6 +127,9 @@ impl Remix {
 		if mask == 0 {
 			let n = usize::from(from.channels.min(2));
 			return Self { routes: (0..n).map(|c| (c, c, 1.0)).collect() };
+		}
+		if to == ChannelLayout::Stereo {
+			return Self { routes: stereo_routes(mask) };
 		}
 		// 5.1 has one surround pair (4, 5). 7.1 has the back pair there and the side pair at 6, 7;
 		// a source with a single pair goes to the sides of 7.1, where a 5.1 set stands too (and
@@ -157,13 +172,36 @@ impl Remix {
 		Self { routes }
 	}
 
-	/// One frame; `out` has the target's channels.
+	/// One frame; `out` has the target's channels. Not clamped.
 	pub(super) fn frame(&self, src: &[f32], out: &mut [f32]) {
 		out.fill(0.0);
 		for &(from, to, gain) in &self.routes {
 			out[to] += src[from] * gain;
 		}
 	}
+}
+
+/// The usual downmix: front full, centre and surrounds 3 dB down, no LFE (as pulsar-core's
+/// `downmix_frame`, for any speaker mask). A speaker in the middle goes to both sides; one above
+/// others is 3 dB below those.
+fn stereo_routes(mask: u32) -> Vec<(usize, usize, f32)> {
+	const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
+	let mut routes = Vec::new();
+	for (c, bit) in (0..32).map(|b| 1u32 << b).filter(|b| mask & b != 0).enumerate() {
+		let (left, right) = match bit {
+			FL | FLC => (1.0, 0.0),
+			FR | FRC => (0.0, 1.0),
+			FC => (H, H),
+			BL | SL | TFL => (H, 0.0),
+			BR | SR | TFR => (0.0, H),
+			BC | TC | TFC | TBC => (0.5, 0.5),
+			TBL => (0.5, 0.0),
+			TBR => (0.0, 0.5),
+			_ => (0.0, 0.0),
+		};
+		routes.extend([(c, 0, left), (c, 1, right)].into_iter().filter(|r| r.2 != 0.0));
+	}
+	routes
 }
 
 /// Linear-interpolating resampler to 48 kHz for interleaved frames of any width. It has no
@@ -198,9 +236,10 @@ impl To48k {
 	}
 }
 
-/// Capture bytes to 48 kHz f32le in a 5.1 / 7.1 layout, with the volume-compensation gain of the
-/// endpoint loopback (1 when none is set). The surround counterpart of
-/// `pulsar_core::audio::StereoConverter`; a write may end anywhere in a frame.
+/// Capture bytes of a wide output to 48 kHz f32le in the stream's layout, with the
+/// volume-compensation gain of the endpoint loopback (1 when none is set). The counterpart of
+/// `pulsar_core::audio::StereoConverter` past two channels; a write may end anywhere in a frame.
+/// The sum of several channels may pass full scale: the encoder's limiter brings it down.
 pub(super) struct SurroundConverter {
 	channels: usize,
 	float: bool,
@@ -244,13 +283,14 @@ impl SurroundConverter {
 					f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0
 				};
 			}
-			self.remix.frame(&self.src, &mut self.dst);
 			let g = self.gain.next();
 			if g != 1.0 {
 				// Clamped as in the stereo converter: a volume step that reaches the capture before
-				// its gain does must not blast the client.
-				self.dst.iter_mut().for_each(|v| *v = (*v * g).clamp(-1.0, 1.0));
+				// its gain does must not blast the client. Before the channels are summed, or it
+				// would cut the sum off where the limiter should turn it down.
+				self.src.iter_mut().for_each(|v| *v = (*v * g).clamp(-1.0, 1.0));
 			}
+			self.remix.frame(&self.src, &mut self.dst);
 			match &mut self.resample {
 				Some(rs) => rs.push(&self.dst, out),
 				None => out.extend(self.dst.iter().flat_map(|v| v.to_le_bytes())),
@@ -344,7 +384,66 @@ mod tests {
 				assert_eq!(Shape::of(asked, Speakers::new(channels, 0)).layout, asked);
 			}
 		}
-		assert_eq!(Shape::of(Stereo, Speakers::new(8, 0)), Shape::STEREO);
+		// A stereo client: a wide output is downmixed here, a stereo one stays on the stereo capture.
+		assert_eq!(Shape::of(Stereo, Speakers::new(2, 0x3)), Shape::STEREO);
+		assert_eq!(Shape::of(Stereo, Speakers::new(8, 0)), Shape { layout: Stereo, source: Some(Speakers::new(8, 0)) });
+		assert!(Shape::STEREO.is_plain(1) && Shape::STEREO.is_plain(2) && !Shape::STEREO.is_plain(6));
+		assert!(!Shape::of(Surround51, Speakers::new(6, 0)).is_plain(2));
+	}
+
+	/// What each source channel, alone, puts into left and right.
+	fn to_stereo(from: Speakers) -> Vec<[f32; 2]> {
+		(0..usize::from(from.channels))
+			.map(|c| {
+				let mut src = vec![0.0; usize::from(from.channels)];
+				src[c] = 1.0;
+				let mut out = [9.0; 2];
+				Remix::new(from, Stereo).frame(&src, &mut out);
+				out
+			})
+			.collect()
+	}
+
+	#[test]
+	fn every_layout_goes_down_to_stereo() {
+		const L: [f32; 2] = [1.0, 0.0];
+		const R: [f32; 2] = [0.0, 1.0];
+		const C: [f32; 2] = [H, H];
+		const NO: [f32; 2] = [0.0, 0.0];
+		const LS: [f32; 2] = [H, 0.0];
+		const RS: [f32; 2] = [0.0, H];
+		const MID: [f32; 2] = [0.5, 0.5];
+		let of = |channels, mask| to_stereo(Speakers::new(channels, mask));
+		assert_eq!(of(2, 0x3), [L, R]);
+		assert_eq!(of(3, 0), [L, R, NO], "2.1");
+		assert_eq!(of(3, FL | FR | FC), [L, R, C], "3.0");
+		assert_eq!(of(4, 0), [L, R, LS, RS], "quad");
+		assert_eq!(of(4, FL | FR | FC | BC), [L, R, C, MID], "3.1 as Windows names it");
+		assert_eq!(of(5, 0), [L, R, C, LS, RS]);
+		for mask in [0, 0x3f, SIDE_51] {
+			assert_eq!(of(6, mask), [L, R, C, NO, LS, RS], "5.1 {mask:#x}");
+		}
+		assert_eq!(of(7, 0), [L, R, C, NO, MID, LS, RS], "6.1");
+		assert_eq!(of(8, 0x63f), [L, R, C, NO, LS, RS, LS, RS], "7.1");
+		assert_eq!(of(8, 0xff), [L, R, C, NO, LS, RS, L, R], "7.1 with five speakers in front");
+		let heights = of(12, 0);
+		assert_eq!(heights[..8], [L, R, C, NO, LS, RS, LS, RS]);
+		assert_eq!(heights[8..], [LS, RS, [0.5, 0.0], [0.0, 0.5]], "7.1.4");
+		assert_eq!(of(16, 0)[..3], [L, R, NO], "unknown: the first two");
+		// The pad that became the default: no haptics.
+		assert_eq!(to_stereo(Speakers { channels: 4, mask: 0 }), [L, R, NO, NO]);
+	}
+
+	/// The levels pulsar-core's own downmix has, where it knows the layout.
+	#[test]
+	fn the_downmix_is_pulsar_cores() {
+		for channels in [4u16, 6, 8] {
+			let src: Vec<f32> = (0..channels).map(|c| 0.01 * f32::from(c * c + 1)).collect();
+			let mut out = [0.0; 2];
+			Remix::new(Speakers::new(channels, 0), Stereo).frame(&src, &mut out);
+			let (l, r) = pulsar_core::audio::downmix_frame(&src);
+			assert!((out[0] - l).abs() < 1e-6 && (out[1] - r).abs() < 1e-6, "{channels}: {out:?} for {l} {r}");
+		}
 	}
 
 	fn floats(b: &[u8]) -> Vec<f32> {
@@ -371,6 +470,13 @@ mod tests {
 	#[test]
 	fn another_rate_becomes_48k_in_every_channel() {
 		for rate in [44_100u32, 96_000, 192_000] {
+			let mut conv = SurroundConverter::new(Speakers::new(8, 0x63f), true, rate, Stereo);
+			let pcm: Vec<u8> = (0..rate).flat_map(|_| [0.3f32, 0.2, 0., 0., 0., 0., 0., 0.]).flat_map(f32::to_le_bytes).collect();
+			let mut out = Vec::new();
+			conv.convert(&pcm, &mut out);
+			assert!((out.len() / 8).abs_diff(48_000) <= 2, "{rate}: stereo");
+			assert!(floats(&out).chunks_exact(2).all(|f| (f[0] - 0.3).abs() < 1e-6 && (f[1] - 0.2).abs() < 1e-6));
+
 			let mut conv = SurroundConverter::new(Speakers::new(8, 0x63f), true, rate, Surround71);
 			// A ramp per channel: linear interpolation keeps it exact.
 			let pcm: Vec<u8> = (0..rate)
@@ -402,5 +508,15 @@ mod tests {
 		for (got, want) in last.iter().zip([0.4, 0.2, 0.08, 0.04, 0.8, 1.0]) {
 			assert!((got - want).abs() < 1e-3, "{last:?}");
 		}
+	}
+
+	/// The volume compensation of a loud downmix does not cut it off: that is the limiter's work.
+	#[test]
+	fn a_loud_downmix_leaves_whole() {
+		let mut conv = SurroundConverter::new(Speakers::new(8, 0), true, 48_000, Stereo);
+		conv.set_gain(4.0);
+		let mut out = Vec::new();
+		conv.convert(&[0.25f32; 8 * 480].map(f32::to_le_bytes).concat(), &mut out);
+		assert!(floats(&out).iter().all(|v| (v - (1.0 + 3.0 * H)).abs() < 1e-3));
 	}
 }

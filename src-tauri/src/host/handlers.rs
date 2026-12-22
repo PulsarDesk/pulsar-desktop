@@ -17,7 +17,7 @@ mod opus_ms;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod remix;
-/// 5.1 / 7.1 capture on Windows, following the output's channels.
+/// The system sound on Windows in the channels the output has, following them.
 #[cfg(windows)]
 mod surround_win;
 /// A capture device picked by name.
@@ -1752,11 +1752,9 @@ fn start_audio_and_mute(
 			// the app's render stream directly (not an endpoint), and the redirect/mute still keeps
 			// the host's own speakers silent. On older Windows, an unresolved PID, or a spawn
 			// failure we fall through to the default-endpoint loopback unchanged (no regression).
-			let surround = asked.channels() > 2;
 			let process_started = match target_pid {
 				Some(pid)
-					if surround
-						&& pulsar_core::audio::process_loopback_supported()
+					if pulsar_core::audio::process_loopback_supported()
 						&& surround_win::start(&dest, asked, req.audio_quality, Some(pid), pinned.clone(), epoch) =>
 				{
 					true
@@ -1812,12 +1810,13 @@ fn start_audio_and_mute(
 			// the sink's endpoint loopback (below) streamed the client whatever level the host
 			// set it to. Tapping the app streams keeps the client at full level; the redirect
 			// still keeps the host's speakers silent.
-			// A client that asked for 5.1 / 7.1 gets the same through `surround_win`.
-			let surround_started = !running
+			// `surround_win` does that in the channels the output has, and follows them; what comes
+			// after it is the stereo capture alone (an ffmpeg encoder, or before Windows 10 2004).
+			let followed = !running
 				&& system_mix
-				&& surround
+				&& (asked.channels() > 2 || pulsar_core::audio::process_loopback_supported())
 				&& surround_win::start(&dest, asked, req.audio_quality, None, pinned.clone(), epoch);
-			let running = running || surround_started;
+			let running = running || followed;
 			let system_started = !running
 				&& system_mix
 				&& pulsar_core::audio::process_loopback_supported()

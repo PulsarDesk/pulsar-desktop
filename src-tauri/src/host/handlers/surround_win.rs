@@ -1,10 +1,14 @@
-//! 5.1 / 7.1 host sound on Windows, for a client that asked for it (the PS5 app).
+//! The host's sound on Windows, in the layout the client asked for: stereo, or 5.1 / 7.1 (the PS5
+//! app).
 //!
 //! The channels come from the default output: with more than two there, games and players render
-//! more than two and the client gets the layout it asked for ([`remix`](super::remix)); a stereo
-//! output is streamed in stereo by the same captures as for any other client. A watch looks at the
+//! more than two, all of them are captured, and [`remix`](super::remix) makes the client's layout of
+//! them. A stereo output is streamed in stereo by pulsar-core's stereo capture. A watch looks at the
 //! output every second, so speakers set up, plugged in or picked during the session change the
-//! stream's channels without a new request ([`StreamLink`]).
+//! capture without a new request ([`StreamLink`]).
+//!
+//! A stereo client needs this too: a stereo process loopback of a 7.1 output is what Windows folds
+//! down to stereo, 13.6 dB too quiet (measured), the front channels too.
 //!
 //! Capture, in this order:
 //! 1. **Process loopback** in the output's own channels, with everything the stereo capture has:
@@ -13,10 +17,12 @@
 //!    loopback asks for stereo only, so the capture itself is here. The format is ours to pick
 //!    (OBS records 5.1 this way); asking for the output's own channels leaves nothing for Windows
 //!    to fold.
-//! 2. **Endpoint loopback** (`endpoint_pcm`), after the host's volume, when 1 does not start.
+//! 2. **Endpoint loopback** (`endpoint_pcm`), after the host's volume, when 1 does not start. Not
+//!    for a stereo client: it is quieter with 3, but keeps the host's volume and Pulsar's own sound
+//!    out.
 //! 3. Stereo.
 //!
-//! `PULSAR_SURROUND_CAPTURE=process|endpoint` takes only that one, `=0` sends stereo.
+//! `PULSAR_SURROUND_CAPTURE=process|endpoint` takes only that one, `=0` captures stereo.
 //! Measured on Windows 11 with the Steam virtual speakers in 5.1 and 7.1 (one tone per channel, client
 //! side included). Real multichannel speakers, and a DualSense as the default output, are untested.
 
@@ -99,11 +105,20 @@ impl Output {
 
 /// The speakers of output `id`, for a capture that delivers `channels` from it.
 pub(super) fn speakers_of(id: Option<&str>, channels: u16) -> Speakers {
+	if channels == 4 && id.is_none() && is_pad(channels, Output::default().seen().as_ref()) {
+		// The front pair only.
+		return Speakers { channels, mask: 0 };
+	}
 	match output_speakers(id) {
 		Ok(s) if s.channels == channels => s,
 		// It changed in between, or cannot be read: the usual speakers for that many channels.
 		_ => Speakers::new(channels, 0),
 	}
+}
+
+/// A DualSense that became the default output: four channels, but the back pair drives its haptics.
+fn is_pad(channels: u16, seen: Option<&EndpointObservation>) -> bool {
+	channels == 4 && seen.is_some_and(|o| o.is_dualsense)
 }
 
 /// 48 kHz f32 in these channels.
@@ -273,17 +288,17 @@ pub(super) fn run_process_loopback<W: Write>(
 	}
 }
 
-/// Which captures may carry more than stereo (`PULSAR_SURROUND_CAPTURE`): process, endpoint.
-fn allowed(knob: Option<&str>) -> (bool, bool) {
+/// Which captures may take more than two channels (`PULSAR_SURROUND_CAPTURE`): process, endpoint.
+fn allowed(knob: Option<&str>, asked: ChannelLayout) -> (bool, bool) {
 	match knob {
 		Some("process") => (true, false),
 		Some("endpoint") => (false, true),
 		Some("0") => (false, false),
-		_ => (true, true),
+		_ => (true, asked != ChannelLayout::Stereo),
 	}
 }
 
-/// One session's sound for a client that asked for 5.1 / 7.1.
+/// One session's sound.
 struct Session {
 	dest: std::net::SocketAddr,
 	asked: ChannelLayout,
@@ -296,17 +311,15 @@ struct Session {
 	epoch: crate::process::ProcEpoch,
 	born: u64,
 	link: StreamLink,
-	/// The process loopback does not give surround here, only the endpoint loopback does. That one
+	/// The process loopback does not give every channel here, only the endpoint loopback does. That one
 	/// is silent while the output is muted or at volume 0: stereo then.
 	by_endpoint: Cell<bool>,
 }
 
 /// What to stream from an output with `speakers`, seen as `seen`.
 fn shape_for(asked: ChannelLayout, speakers: Speakers, seen: Option<&EndpointObservation>, by_endpoint: bool) -> Shape {
-	// A DualSense that became the default has four channels, but the back pair drives its haptics.
-	let pad = speakers.channels == 4 && seen.is_some_and(|o| o.is_dualsense);
 	let silent = by_endpoint && seen.is_some_and(|o| compensation_gain(o).is_none());
-	if pad || silent {
+	if is_pad(speakers.channels, seen) || silent {
 		Shape::STEREO
 	} else {
 		Shape::of(asked, speakers)
@@ -339,12 +352,12 @@ impl Session {
 
 	/// Start the capture for `shape`; the one before it ends. What runs then, `None` = nothing.
 	fn start(&self, shape: Shape) -> Option<Shape> {
-		let (process, endpoint) = allowed(std::env::var("PULSAR_SURROUND_CAPTURE").ok().as_deref());
+		let (process, endpoint) = allowed(std::env::var("PULSAR_SURROUND_CAPTURE").ok().as_deref(), self.asked);
 		if shape != Shape::STEREO {
 			if process && pulsar_core::audio::process_loopback_supported() {
 				let (sink, codec) = self.sink(shape.layout)?;
 				if super::ds5_route::start(sink, self.pid, self.mode, shape) {
-					tracing::info!(from = ?shape.source, to = ?shape.layout, encoder = codec.name(), mode = ?self.mode, "audio: process loopback in surround");
+					tracing::info!(from = ?shape.source, to = ?shape.layout, encoder = codec.name(), mode = ?self.mode, "audio: process loopback in every channel of the output");
 					self.by_endpoint.set(false);
 					return Some(shape);
 				}
@@ -355,19 +368,23 @@ impl Session {
 				if let Ok(fmt) = pulsar_core::audio::loopback_format(self.pinned.as_deref()) {
 					let (sink, codec) = self.sink(shape.layout)?;
 					if fmt.channels > 2 && super::endpoint_pcm::run(sink, fmt, self.pinned.clone(), shape) {
-						tracing::info!(to = ?shape.layout, encoder = codec.name(), "audio: endpoint loopback in surround (host volume applies)");
+						tracing::info!(to = ?shape.layout, encoder = codec.name(), "audio: endpoint loopback in every channel of the output (host volume applies)");
 						return Some(shape);
 					}
 				}
 			}
-			tracing::warn!(?shape, "audio: no surround capture, streaming stereo");
+			tracing::warn!(?shape, "audio: no capture of every channel, taking stereo from Windows");
 		}
 		if pulsar_core::audio::process_loopback_supported() {
 			let (sink, codec) = self.sink(ChannelLayout::Stereo)?;
 			if super::ds5_route::start(sink, self.pid, self.mode, Shape::STEREO) {
-				tracing::info!(encoder = codec.name(), mode = ?self.mode, "audio: surround asked, the output is stereo: process loopback in stereo");
+				tracing::info!(encoder = codec.name(), mode = ?self.mode, asked = ?self.asked, "audio: process loopback in stereo");
 				return Some(Shape::STEREO);
 			}
+		}
+		if self.asked == ChannelLayout::Stereo {
+			// The caller has more to fall back to.
+			return None;
 		}
 		let fmt = pulsar_core::audio::loopback_format(self.pinned.as_deref()).ok()?;
 		let (sink, _) = self.sink(ChannelLayout::Stereo)?;
@@ -395,7 +412,7 @@ impl Session {
 }
 
 /// When a changed output is worth a new capture: seen twice in a row (a device being set up passes
-/// through other formats), and not a surround one whose capture already failed.
+/// through other formats), and not a wide one whose capture already failed.
 struct Follow {
 	/// What is captured; `None` = nothing, the last start failed altogether.
 	on: Option<Shape>,
@@ -427,7 +444,7 @@ impl Follow {
 	}
 }
 
-/// Start the sound for a client that asked for `asked` (5.1 / 7.1). `target` = one app's process
+/// Start the sound for a client that asked for `asked`. `target` = one app's process
 /// (its tree only), `None` = everything but Pulsar. `false` = nothing started.
 pub(super) fn start(
 	dest: &str,
@@ -537,19 +554,34 @@ mod tests {
 		}
 		assert_eq!(of(6, Some(seen(false, false, 0.5)), true), shape(6));
 		assert_eq!(of(6, None, true), shape(6), "unknown");
+		// A stereo client gets every channel of a wide output, downmixed; the pad's haptics never.
+		let stereo = |channels: u16, o: Option<EndpointObservation>, by_endpoint: bool| {
+			shape_for(ChannelLayout::Stereo, Speakers::new(channels, 0), o.as_ref(), by_endpoint)
+		};
+		for channels in [4, 6, 8] {
+			let want = Shape { layout: ChannelLayout::Stereo, source: Some(Speakers::new(channels, 0)) };
+			assert_eq!(stereo(channels, Some(seen(false, true, 0.0)), false), want);
+		}
+		assert_eq!(stereo(2, None, false), Shape::STEREO);
+		assert_eq!(stereo(4, Some(seen(true, false, 1.0)), false), Shape::STEREO);
+		assert_eq!(stereo(8, Some(seen(false, true, 1.0)), true), Shape::STEREO);
 	}
 
 	#[test]
 	fn the_knob_narrows_the_captures() {
-		assert_eq!(allowed(None), (true, true));
-		assert_eq!(allowed(Some("process")), (true, false));
-		assert_eq!(allowed(Some("endpoint")), (false, true));
-		assert_eq!(allowed(Some("0")), (false, false));
+		assert_eq!(allowed(None, ChannelLayout::Surround51), (true, true));
+		assert_eq!(allowed(None, ChannelLayout::Stereo), (true, false));
+		for asked in [ChannelLayout::Stereo, ChannelLayout::Surround71] {
+			assert_eq!(allowed(Some("process"), asked), (true, false));
+			assert_eq!(allowed(Some("endpoint"), asked), (false, true));
+			assert_eq!(allowed(Some("0"), asked), (false, false));
+		}
 	}
 
 	/// On real hardware, and silent: a tone per channel goes to the sinkless virtual output only
 	/// (Steam Streaming Speakers and the like, set to 5.1 and 7.1 for the test and put back), and
-	/// the process loopback of this process alone must deliver every one in its place. The default
+	/// the process loopback of this process alone must deliver every one in its place, and what a
+	/// stereo client gets of them at the usual levels. The default
 	/// output, its volume and what other programs play are not touched.
 	/// `PULSAR_TEST_SURROUND=1 <test program> --ignored --nocapture process_loopback_delivers`
 	#[test]
@@ -620,10 +652,25 @@ mod tests {
 			unsafe { SDL_DestroyAudioStream(stream) };
 			assert_eq!(ended, Ok(()));
 			let got = got.lock().unwrap();
-			let pcm: Vec<i16> =
-				got.chunks_exact(4).map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * 32767.0) as i16).collect();
+			let i16s = |b: &[u8]| -> Vec<i16> {
+				b.chunks_exact(4).map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * 32767.0) as i16).collect()
+			};
+			let pcm = i16s(&got);
 			let late = &pcm[pcm.len() / 3 / n * n..];
 			let mut wrong = Vec::new();
+			// Half level: the sum of all of them stays under full scale.
+			let half: Vec<u8> = got.chunks_exact(4).flat_map(|b| (f32::from_le_bytes(b.try_into().unwrap()) / 2.0).to_le_bytes()).collect();
+			let mut two = Vec::new();
+			super::super::remix::SurroundConverter::new(now, true, 48_000, ChannelLayout::Stereo).convert(&half, &mut two);
+			let two = i16s(&two);
+			for (c, &(freq, loud)) in TONES[..n].iter().enumerate().filter(|(c, _)| *c != 3) {
+				let want = loud / 2.0 * if c < 2 { 1.0 } else { std::f32::consts::FRAC_1_SQRT_2 };
+				let d = db(level(&two[two.len() / 3 / 2 * 2..], 2, c % 2, freq), want);
+				println!("{layout:?} tone {c} ({freq} Hz) in the stereo downmix: {d:.1} dB off");
+				if d.abs() > 1.0 {
+					wrong.push(format!("tone {c} in the downmix: {d:.1} dB"));
+				}
+			}
 			for (c, &(freq, want)) in TONES[..n].iter().enumerate() {
 				let at: Vec<String> = (0..n).map(|o| format!("{:6.1}", db(level(late, n, o, freq), want))).collect();
 				println!("{layout:?} tone {c} ({freq} Hz) in each channel, dB: {}", at.join(" "));

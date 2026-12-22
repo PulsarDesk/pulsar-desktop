@@ -340,6 +340,7 @@ impl Write for RtpAudioSink {
 
 #[cfg(test)]
 pub(super) mod tests {
+	use super::super::remix::{Converted, Speakers, SurroundConverter};
 	use super::*;
 	use std::sync::atomic::AtomicU64;
 	use std::sync::Arc;
@@ -803,6 +804,180 @@ pub(super) mod tests {
 				assert!(edge < inside * 4.0, "{layout:?} channel {c}: louder where packets meet");
 				assert!(db(inside.sqrt() as f32, loud) < -30.0, "{layout:?} channel {c}");
 			}
+		}
+	}
+
+	/// The output has `from`, the client asked for stereo: the capture's way into the encoder.
+	fn downmix(from: Speakers, sink: &mut RtpAudioSink) -> Converted<&mut RtpAudioSink> {
+		Converted::new(SurroundConverter::new(from, true, RATE, ChannelLayout::Stereo), sink)
+	}
+
+	/// Every channel of a wide output reaches a stereo client on its side and at its level.
+	#[test]
+	fn a_wide_output_reaches_a_stereo_client_at_level() {
+		const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
+		let layouts: [(Speakers, &[(f32, f32)]); 4] = [
+			(Speakers::new(4, 0), &[(1., 0.), (0., 1.), (H, 0.), (0., H)]),
+			(Speakers::new(6, 0x3f), &[(1., 0.), (0., 1.), (H, H), (0., 0.), (H, 0.), (0., H)]),
+			(Speakers::new(6, 0x60f), &[(1., 0.), (0., 1.), (H, H), (0., 0.), (H, 0.), (0., H)]),
+			(Speakers::new(8, 0x63f), &[(1., 0.), (0., 1.), (H, H), (0., 0.), (H, 0.), (0., H), (H, 0.), (0., H)]),
+		];
+		for (from, gains) in layouts {
+			for quality in [AudioQuality::Standard, AudioQuality::High, AudioQuality::Raw] {
+				let n = usize::from(from.channels);
+				let rx = receiver();
+				let mut sink = RtpAudioSink::new(rx.local_addr().unwrap(), Codec::for_quality(quality), epoch()).unwrap();
+				let mut dec = opus::Decoder::new(RATE, opus::Channels::Stereo).unwrap();
+				let mut pcm: Vec<i16> = Vec::new();
+				for block in 0..100 {
+					// Half level: all tones together stay under the limiter's ceiling.
+					let half: Vec<u8> = tones(block * 480, 480, n)
+						.chunks_exact(4)
+						.flat_map(|b| (f32::from_le_bytes(b.try_into().unwrap()) / 2.0).to_le_bytes())
+						.collect();
+					let had = sink.packets;
+					downmix(from, &mut sink).write_all(&half).unwrap();
+					for pkt in received(&rx, sink.packets - had) {
+						if quality == AudioQuality::Raw {
+							pcm.extend(pkt[RTP_HEADER..].chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]])));
+						} else {
+							let mut out = [0i16; 960];
+							let (_, payload) = crate::native_audio::rtp_opus(&pkt).unwrap();
+							assert_eq!(dec.decode(payload, &mut out, false).unwrap(), 480);
+							pcm.extend_from_slice(&out);
+						}
+					}
+				}
+				let late = &pcm[pcm.len() / 2..];
+				for (c, &(left, right)) in gains.iter().enumerate() {
+					let (freq, loud) = TONES[c];
+					for (side, gain) in [(0, left), (1, right)] {
+						let got = level(late, 2, side, freq);
+						let what = format!("{from:?} {quality:?}: channel {c} on side {side}");
+						if gain == 0.0 {
+							assert!(db(got, loud / 2.0) < -35.0, "{what}: {:.1} dB", db(got, loud / 2.0));
+						} else {
+							let off = db(got, loud / 2.0 * gain);
+							assert!(off.abs() < 0.5, "{what}: {off:.2} dB off");
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Plain stereo sound on a wide output: the client gets the very packets a stereo output gives.
+	#[test]
+	fn stereo_on_a_wide_output_is_the_same_stream() {
+		for quality in [AudioQuality::Standard, AudioQuality::High, AudioQuality::Raw] {
+			let run = |from: Option<Speakers>| -> Vec<Vec<u8>> {
+				let rx = receiver();
+				let mut sink = RtpAudioSink::new(rx.local_addr().unwrap(), Codec::for_quality(quality), epoch()).unwrap();
+				let mut payloads = Vec::new();
+				for block in 0..50 {
+					let two = tones(block * 480, 480, 2);
+					let had = sink.packets;
+					match from {
+						None => sink.write_all(&two).unwrap(),
+						Some(from) => {
+							let rest = vec![0; (usize::from(from.channels) - 2) * 4];
+							let wide: Vec<u8> = two.chunks_exact(8).flat_map(|f| [f, &rest[..]].concat()).collect();
+							downmix(from, &mut sink).write_all(&wide).unwrap();
+						}
+					}
+					payloads.extend(received(&rx, sink.packets - had).into_iter().map(|p| p[RTP_HEADER..].to_vec()));
+				}
+				payloads
+			};
+			let stereo = run(None);
+			for from in [Speakers::new(4, 0), Speakers::new(6, 0x60f), Speakers::new(8, 0x63f)] {
+				assert!(run(Some(from)) == stereo, "{quality:?} {from:?}");
+			}
+		}
+	}
+
+	/// Every channel at full scale adds up to three times that: turned down, not cut off.
+	#[test]
+	fn a_downmix_past_full_scale_is_limited_cleanly() {
+		for channels in [6u16, 8] {
+			let rx = receiver();
+			let mut sink = RtpAudioSink::new(rx.local_addr().unwrap(), Codec::L16, epoch()).unwrap();
+			let mut pcm: Vec<i16> = Vec::new();
+			for block in 0..100 {
+				let one = tones(block * 480, 480, 1);
+				let wide: Vec<u8> = one
+					.chunks_exact(4)
+					.flat_map(|b| (f32::from_le_bytes(b.try_into().unwrap()) / TONES[0].1).to_le_bytes().repeat(usize::from(channels)))
+					.collect();
+				downmix(Speakers::new(channels, 0), &mut sink).write_all(&wide).unwrap();
+				for pkt in received(&rx, 2) {
+					pcm.extend(pkt[RTP_HEADER..].chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]])));
+				}
+			}
+			let ceiling = pulsar_core::audio::Limiter::CEILING;
+			let peak = pcm.iter().map(|v| f32::from(v.unsigned_abs()) / 32767.0).fold(0.0, f32::max);
+			assert!(peak <= ceiling + 1e-3, "{channels}: peak {peak}");
+			let late = &pcm[pcm.len() / 2..];
+			let (freq, _) = TONES[0];
+			let tone = level(late, 2, 0, freq);
+			assert!(db(tone, ceiling).abs() < 0.5, "{channels}: {:.2} dB", db(tone, ceiling));
+			for h in 2..10 {
+				let d = db(level(late, 2, 0, freq * h as f32), tone);
+				assert!(d < -40.0, "{channels}: harmonic {h} at {d:.1} dB");
+			}
+		}
+	}
+
+	/// The output changes under a running stereo stream: the client hears the same level throughout.
+	#[test]
+	fn a_stereo_stream_follows_the_output() {
+		use pulsar_core::audio::{AudioRepair, Repaired};
+		let rx = receiver();
+		let link = StreamLink::new();
+		let ep = epoch();
+		let mut repair = AudioRepair::new();
+		let mut dec = opus::Decoder::new(RATE, opus::Channels::Stereo).unwrap();
+		let mut old: Option<RtpAudioSink> = None;
+		for (part, channels) in [2u16, 8, 2, 6, 4, 8, 6, 2].into_iter().enumerate() {
+			let codec = Codec::for_quality(AudioQuality::High);
+			let mut sink =
+				RtpAudioSink::on_link(rx.local_addr().unwrap(), codec, ChannelLayout::Stereo, ep.clone(), &link).unwrap();
+			if let Some(mut old) = old.take() {
+				assert!(old.write_all(&tones(0, 480, 2)).is_err(), "the capture before must end");
+			}
+			let (mut pcm, mut restarts) = (Vec::new(), 0);
+			for block in 0..60 {
+				// Only the front pair plays, as from a stereo program.
+				let mut wide = tones(block * 480, 480, usize::from(channels));
+				for f in wide.chunks_exact_mut(usize::from(channels) * 4) {
+					f[8..].fill(0);
+				}
+				if channels == 2 {
+					sink.write_all(&wide).unwrap();
+				} else {
+					downmix(Speakers::new(channels, 0), &mut sink).write_all(&wide).unwrap();
+				}
+				let now = std::time::Instant::now();
+				repair.push(received(&rx, 1).remove(0), now);
+				while let Some(r) = repair.pop(now, std::time::Duration::from_millis(20)) {
+					match r {
+						Repaired::Packet(rtp) => {
+							let mut out = [0i16; 960];
+							let (_, payload) = crate::native_audio::rtp_opus(&rtp).unwrap();
+							assert_eq!(dec.decode(payload, &mut out, false).unwrap(), 480);
+							pcm.extend_from_slice(&out);
+						}
+						Repaired::Restart => restarts += 1,
+						Repaired::Lost(n) => panic!("{n} packets lost"),
+					}
+				}
+			}
+			assert_eq!((pcm.len(), restarts), (60 * 960, u32::from(part > 0)), "part {part}");
+			for c in 0..2 {
+				let off = db(level(&pcm[pcm.len() / 2..], 2, c, TONES[c].0), TONES[c].1);
+				assert!(off.abs() < 0.5, "part {part}, {channels} channels: side {c} is {off:.2} dB off");
+			}
+			old = Some(sink);
 		}
 	}
 

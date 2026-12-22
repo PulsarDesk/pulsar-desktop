@@ -24,6 +24,9 @@
 //! it doesn't click; the gap is ≤ 5 ms plus the two captures' latency difference. The endpoint
 //! capture is opened only when wanted and switched to once it is up.
 //!
+//! **A wide output, stereo client**: both captures take every channel and downmix them before the
+//! [`Mux`] (`remix.rs`), so everything here is stereo then.
+//!
 //! **5.1 / 7.1** ([`Shape`]): the same routing with every channel. pulsar-core's fader and jitter
 //! buffer are stereo; the fader's gain is applied to whole frames, and the buffer runs once per
 //! channel pair (its decisions depend on frame counts only, so the pairs stay together).
@@ -208,20 +211,21 @@ enum EndpointOut {
 /// The endpoint's PCM to 48 kHz f32 in the stream's channels.
 enum Convert {
 	Stereo(StereoConverter),
-	Surround(SurroundConverter),
+	/// From or to more than two channels.
+	Remix(SurroundConverter),
 }
 
 impl Convert {
 	fn set_gain(&mut self, g: f32) {
 		match self {
 			Convert::Stereo(c) => c.set_gain(g),
-			Convert::Surround(c) => c.set_gain(g),
+			Convert::Remix(c) => c.set_gain(g),
 		}
 	}
 	fn convert(&mut self, input: &[u8], out: &mut Vec<u8>) {
 		match self {
 			Convert::Stereo(c) => c.convert(input, out),
-			Convert::Surround(c) => c.convert(input, out),
+			Convert::Remix(c) => c.convert(input, out),
 		}
 	}
 }
@@ -340,11 +344,11 @@ fn run_endpoint_capture(id: &str, mux: &SharedMux, state: &Arc<EndpointState>, p
 			}),
 		};
 		let sink = EndpointInput {
-			conv: if shape.channels() == 2 {
+			conv: if shape.is_plain(fmt.channels) {
 				Convert::Stereo(StereoConverter::new(fmt.channels, fmt.float, fmt.rate))
 			} else {
 				let from = super::surround_win::speakers_of(Some(id), fmt.channels);
-				Convert::Surround(SurroundConverter::new(from, fmt.float, fmt.rate, shape.layout))
+				Convert::Remix(SurroundConverter::new(from, fmt.float, fmt.rate, shape.layout))
 			},
 			out: Vec::new(),
 			state: state.clone(),

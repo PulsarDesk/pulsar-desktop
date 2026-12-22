@@ -33,39 +33,52 @@ const BLOCK_FRAMES: usize = 480;
 
 /// [`Mixer`] for frames of any even width: one per channel pair. A source's buffering depends on
 /// how much it pushed only, so its pairs join, run dry and drop together.
-struct PairMixer(Vec<Mixer>);
+struct PairMixer {
+	pairs: Vec<Mixer>,
+	/// What goes in is scaled by this, what comes out by its inverse. [`Mixer`] cuts its sum off at
+	/// full scale; a remixed capture alone can be above that, and the encoder's limiter should see
+	/// it whole. A power of two: exact.
+	scale: f32,
+}
+
+/// Room for a remixed sum: 8 times full scale.
+const REMIX_SCALE: f32 = 0.125;
 
 impl PairMixer {
-	fn new(channels: usize) -> Self {
-		Self((0..channels / MIX_CHANNELS).map(|_| Mixer::new()).collect())
+	fn new(shape: Shape) -> Self {
+		Self {
+			pairs: (0..shape.channels() / MIX_CHANNELS).map(|_| Mixer::new()).collect(),
+			scale: if shape.source.is_some() { REMIX_SCALE } else { 1.0 },
+		}
 	}
 
 	/// Whole interleaved frames from source `id`.
 	fn push(&mut self, id: u64, pcm: &[f32]) {
-		let channels = self.0.len() * MIX_CHANNELS;
-		for (p, m) in self.0.iter_mut().enumerate() {
-			if channels == MIX_CHANNELS {
+		let channels = self.pairs.len() * MIX_CHANNELS;
+		let k = self.scale;
+		for (p, m) in self.pairs.iter_mut().enumerate() {
+			if k == 1.0 && channels == MIX_CHANNELS {
 				m.push(id, pcm);
 			} else {
-				let pair: Vec<f32> = pcm.chunks_exact(channels).flat_map(|f| [f[p * 2], f[p * 2 + 1]]).collect();
+				let pair: Vec<f32> = pcm.chunks_exact(channels).flat_map(|f| [f[p * 2] * k, f[p * 2 + 1] * k]).collect();
 				m.push(id, &pair);
 			}
 		}
 	}
 
 	fn remove(&mut self, id: u64) {
-		self.0.iter_mut().for_each(|m| m.remove(id));
+		self.pairs.iter_mut().for_each(|m| m.remove(id));
 	}
 
 	fn pull(&mut self, frames: usize) -> Vec<f32> {
-		let channels = self.0.len() * MIX_CHANNELS;
-		if channels == MIX_CHANNELS {
-			return self.0[0].pull(frames);
+		let channels = self.pairs.len() * MIX_CHANNELS;
+		if self.scale == 1.0 && channels == MIX_CHANNELS {
+			return self.pairs[0].pull(frames);
 		}
 		let mut out = vec![0f32; frames * channels];
-		for (p, m) in self.0.iter_mut().enumerate() {
+		for (p, m) in self.pairs.iter_mut().enumerate() {
 			for (f, s) in out.chunks_exact_mut(channels).zip(m.pull(frames).chunks_exact(MIX_CHANNELS)) {
-				f[p * 2..p * 2 + 2].copy_from_slice(s);
+				(f[p * 2], f[p * 2 + 1]) = (s[0] / self.scale, s[1] / self.scale);
 			}
 		}
 		out
@@ -176,7 +189,7 @@ fn wanted(own: u32) -> Option<Vec<u32>> {
 
 fn control<W: Write + Send + 'static>(out: Arc<Out<W>>, own: u32, whole: Arc<AtomicBool>, shape: Shape) {
 	let mut whole: Option<Arc<AtomicBool>> = Some(whole);
-	let mixer = Arc::new(Mutex::new(PairMixer::new(shape.channels())));
+	let mixer = Arc::new(Mutex::new(PairMixer::new(shape)));
 	let mut apps: HashMap<u32, Arc<AtomicBool>> = HashMap::new();
 	let mut pacer: Option<Arc<AtomicBool>> = None;
 	while !out.dead.load(Ordering::SeqCst) {
@@ -269,11 +282,26 @@ fn start_pacer<W: Write + Send + 'static>(out: Arc<Out<W>>, mixer: Arc<Mutex<Pai
 
 #[cfg(test)]
 mod tests {
+	use super::super::remix::Speakers;
 	use super::*;
+	use pulsar_core::audio::ChannelLayout;
+
+	/// Two apps downmixed from a wide output, louder together than full scale: the sum reaches the
+	/// encoder (and its limiter) whole. A stereo output keeps the mixer's own ceiling.
+	#[test]
+	fn a_downmixed_sum_is_not_cut_off() {
+		let loud = vec![1.3f32; 480 * 2 * 3];
+		for (channels, want) in [(8, 2.6f32), (2, 1.0)] {
+			let mut m = PairMixer::new(Shape::of(ChannelLayout::Stereo, Speakers::new(channels, 0)));
+			m.push(1, &loud);
+			m.push(2, &loud);
+			assert!(m.pull(480).iter().all(|v| *v == want), "{channels}");
+		}
+	}
 
 	#[test]
 	fn eight_channels_are_summed_in_place() {
-		let mut m = PairMixer::new(8);
+		let mut m = PairMixer::new(Shape::of(ChannelLayout::Surround71, Speakers::new(8, 0)));
 		let frames = |k: f32| (0..48 * 30).flat_map(|_| (0..8).map(move |c| k * (c + 1) as f32)).collect::<Vec<f32>>();
 		m.push(1, &frames(0.01));
 		m.push(2, &frames(0.02));
