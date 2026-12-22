@@ -1145,8 +1145,22 @@ pub(crate) async fn bring_online(
 				if !totp && crate::pairing::needs_totp(auth_via, !totp_secret.is_empty()) {
 					trusted_since = Some((totp_check, totp_changes));
 				}
+				// Its pairing was removed while it was connecting (it may have sat at the 2FA prompt).
+				let revoked = || peer_pubkey.as_ref().is_some_and(|k| crate::pairing::revoked_since(k, auth_began));
 				let approved = if approved && totp {
-					crate::auth::host_totp(&mut session, &app_h, &totp_secret, &peer, &src, device).await
+					crate::auth::host_totp(&mut session, &app_h, &totp_secret, &peer, &src, device, revoked).await
+				} else {
+					approved
+				};
+				// Refused here, before it hears that it is in. A removal later than this ends it once
+				// it is listed (`pairing::end_if_revoked`).
+				let approved = if approved && revoked() {
+					// A code accepted at the same moment earns no grace either.
+					if let Some(k) = &peer_pubkey {
+						crate::auth::preauth::forget_recent(k);
+					}
+					tracing::info!(%peer, "the pairing was removed while this session was being let in");
+					false
 				} else {
 					approved
 				};

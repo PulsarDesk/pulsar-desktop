@@ -1137,6 +1137,7 @@ pub(crate) async fn host_totp(
 	peer: &str,
 	src: &throttle::Source,
 	device: Option<crate::twofa::DeviceKey>,
+	revoked: impl Fn() -> bool,
 ) -> bool {
 	if !session.peer_supports_totp().await {
 		tracing::info!(%peer, "2FA: client too old to answer the TOTP challenge — rejecting");
@@ -1155,6 +1156,10 @@ pub(crate) async fn host_totp(
 		};
 		match reply {
 			TotpReply::Code(code) => {
+				if revoked() {
+					tracing::info!(%peer, "2FA: the pairing was removed meanwhile — rejecting");
+					return false;
+				}
 				// Before looking at the code: the answer is the same for a right one.
 				if !throttle::begin(src) {
 					tracing::warn!(%peer, "2FA: throttled — rejecting");

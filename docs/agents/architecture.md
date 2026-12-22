@@ -163,7 +163,7 @@ from a non-Mac (`cargo check --target aarch64-apple-darwin -p pulsar-machine`).
   any other (operator Allow, pre-auth, unattended, or without control) gets a pairing popup (`Approve.svelte`,
   `pw = "pair"`). Settings → Güvenlik lists and revokes paired keys; revoking also ends the
   device's live sessions and its pre-auth (`pairing::revoke`; a session still connecting is
-  caught by `end_if_revoked`). The client unpairs locally and, when the host is reachable,
+  refused, also at the 2FA prompt, `revoked_since`, or caught by `end_if_revoked`). The client unpairs locally and, when the host is reachable,
   sends `Unpair`. Decision logic (`gate`, `needs_totp`, `pair_decision`) is unit-tested.
 - **Guess limits** (`auth::throttle`): every password / 2FA guess is charged before it is
   checked and given back when right. Per source (relay id, IPv4 address, IPv6 /64): 5, then

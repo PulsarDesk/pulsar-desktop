@@ -456,7 +456,13 @@ fn forget(app: &AppHandle, key_hex: &str, take: impl FnOnce(&mut TrustStore) -> 
 /// Keys the host user revoked, and when (see [`end_if_revoked`]).
 static REVOKED: LazyLock<Mutex<HashMap<[u8; 32], Instant>>> = LazyLock::new(Default::default);
 
-fn revoked_since(key: &[u8; 32], began: Instant) -> bool {
+fn mark_revoked(key: &[u8; 32]) {
+	REVOKED.lock().unwrap_or_else(|e| e.into_inner()).insert(*key, Instant::now());
+}
+
+/// Was the device revoked at or after `began`? A session that began connecting then does not
+/// come in on anything it proved: neither at the 2FA prompt nor after it.
+pub(crate) fn revoked_since(key: &[u8; 32], began: Instant) -> bool {
 	let g = REVOKED.lock().unwrap_or_else(|e| e.into_inner());
 	g.get(key).is_some_and(|at| *at >= began)
 }
@@ -625,7 +631,7 @@ pub(crate) fn revoke(app: &AppHandle, key_hex: &str) -> bool {
 	if let Some(k) = &key {
 		// Before the key goes: a session that asks to pair from here on finds itself without
 		// control, one that is still connecting finds the mark.
-		REVOKED.lock().unwrap_or_else(|e| e.into_inner()).insert(*k, Instant::now());
+		mark_revoked(k);
 		crate::state::take_control(&app.state::<crate::state::AppState>().active, k);
 	}
 	let removed = remove(app, key_hex);
@@ -788,6 +794,18 @@ mod tests {
 	}
 
 	/// A block by hand covers every open session of the device, paired or not, and nobody else.
+	/// A session that was connecting when its device was removed is refused; the next one is judged anew.
+	#[test]
+	fn a_removal_counts_for_sessions_that_were_connecting() {
+		let (key, other) = ([0xE3; 32], [0xE4; 32]);
+		let began = Instant::now();
+		assert!(!revoked_since(&key, began));
+		mark_revoked(&key);
+		assert!(revoked_since(&key, began) && !revoked_since(&other, began));
+		std::thread::sleep(std::time::Duration::from_millis(20));
+		assert!(!revoked_since(&key, Instant::now()));
+	}
+
 	#[test]
 	fn a_block_covers_all_sessions_of_an_unpaired_device() {
 		let _g = crate::access::test_lock();
