@@ -71,7 +71,7 @@ fn ensure(exe: &str) {
 }
 
 /// Programs earlier releases bundled; `--firewall-remove` still deletes their rules.
-const LEGACY: [&str; 1] = ["ffplay.exe"];
+const LEGACY: [&str; 2] = ["ffplay.exe", "ffmpeg.exe"];
 
 /// The programs a Pulsar install ships next to `exe` (resources\ or the exe's own folder).
 fn bundled_near(exe: &Path) -> Vec<PathBuf> {

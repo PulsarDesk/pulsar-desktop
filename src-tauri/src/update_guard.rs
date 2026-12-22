@@ -169,6 +169,13 @@ fn is_leftover(name: &str) -> bool {
 pub(crate) fn remove_install_leftovers() {
 	let Ok(me) = std::env::current_exe() else { return };
 	let Some(dir) = me.parent().map(|d| d.to_path_buf()) else { return };
+	// The ffmpeg.exe (130 MB) older releases bundled: only in `resources\`, never a copy the user
+	// put elsewhere. Before anything asks whether there is an ffmpeg here, so not in the
+	// background. Not in dev builds, whose `resources\` is the developer's.
+	#[cfg(not(debug_assertions))]
+	if std::fs::remove_file(dir.join("resources").join("ffmpeg.exe")).is_ok() {
+		tracing::info!("removed the ffmpeg.exe an older release bundled");
+	}
 	std::thread::spawn(move || {
 		let me = std::fs::canonicalize(&me).unwrap_or(me);
 		for d in [dir.clone(), dir.join("resources")] {
