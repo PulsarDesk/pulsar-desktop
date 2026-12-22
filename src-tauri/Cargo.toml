@@ -88,6 +88,8 @@ sdl3-sys = { version = "0.7", default-features = false, features = ["build-from-
 # in-process — the host's Opus/RTP stream is decoded here and played through SDL3
 # (src/native_audio.rs, Moonlight's model) on every desktop platform.
 opus = "0.4"
+# The libopus under `opus`, for its multistream encoder (host 5.1 / 7.1: host/handlers/opus_ms.rs).
+opusic-sys = "0.7"
 # Native host capture+encode (DXGI Desktop Duplication + NVENC SDK → RTP, Sunshine-technique).
 # Replaces the ffmpeg ddagrab hot path on Windows/NVENC; ffmpeg stays as the fallback. Also on
 # Linux/macOS for its cross-platform parts: the screen-adaptation best-fit + xrandr parser and
@@ -152,6 +154,8 @@ windows = { version = "0.62", features = ["Foundation", "Foundation_Collections"
 	"Win32_Foundation", "Win32_System_Com", # COM for WIC / Media Foundation below
 	"Win32_Graphics_Imaging", # avatar.rs: WIC decodes the wallpapers `image` can't (HEIC, JPEG XR, …)
 	"Win32_Media_MediaFoundation", # video_still/win.rs: decode one streamed picture for a screenshot
+	# host/handlers/surround_win.rs: process loopback in 5.1 / 7.1.
+	"Win32_Media_Audio", "Win32_Security", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant",
 ] }
 windows-collections = "0.3" # IIterable<HSTRING> for the watcher property list (same 0.3.2 `windows` pulls in)
 # Self-avatar resolution (avatar.rs): decode the account picture / wallpaper, center-crop

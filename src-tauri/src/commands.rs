@@ -147,12 +147,14 @@ pub(crate) async fn list_audio_sources(app: AppHandle) -> Vec<String> {
 	#[cfg(windows)]
 	let ffmpeg = crate::process::ffmpeg_available(&app).then(|| ffmpeg_bin(&app));
 	tokio::task::spawn_blocking(move || {
-		// Only the ffmpeg dshow capture records a named device (the native capture is the system
-		// mix), so the list is its DirectShow names — and empty without an ffmpeg CLI: a device
-		// offered there would stream the system mix instead (`start_audio_and_mute`).
+		// What the in-process capture records by name (`host/handlers/named_source.rs`), then what
+		// only an installed ffmpeg can: DirectShow filters that are no audio endpoint
+		// (`virtual-audio-capturer`).
 		#[cfg(windows)]
 		{
-			ffmpeg.map(|f| audio_sources_dshow(&f)).unwrap_or_default()
+			let native = crate::audio_devices::devices(crate::audio_devices::Kind::Mic).unwrap_or_default();
+			let filters = ffmpeg.map(|f| audio_sources_dshow(&f)).unwrap_or_default();
+			merge_names(native.into_iter().map(|(_, n)| n), filters)
 		}
 		#[cfg(target_os = "linux")]
 		{
@@ -165,6 +167,28 @@ pub(crate) async fn list_audio_sources(app: AppHandle) -> Vec<String> {
 	})
 	.await
 	.unwrap_or_default()
+}
+
+/// Both lists in order, each name once (the select keys its entries by name).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn merge_names(native: impl IntoIterator<Item = String>, more: Vec<String>) -> Vec<String> {
+	let mut names: Vec<String> = Vec::new();
+	for n in native.into_iter().chain(more) {
+		if !n.trim().is_empty() && !names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+			names.push(n);
+		}
+	}
+	names
+}
+
+#[cfg(test)]
+mod audio_source_tests {
+	#[test]
+	fn native_names_come_first_and_only_once() {
+		let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+		let got = super::merge_names(v(&["Mic (USB)", "Mic (USB)", " "]), v(&["mic (usb)", "virtual-audio-capturer"]));
+		assert_eq!(got, ["Mic (USB)", "virtual-audio-capturer"]);
+	}
 }
 
 /// Windows: enumerate DirectShow audio capture devices via an installed ffmpeg.

@@ -24,6 +24,10 @@
 //! it doesn't click; the gap is ≤ 5 ms plus the two captures' latency difference. The endpoint
 //! capture is opened only when wanted and switched to once it is up.
 //!
+//! **5.1 / 7.1** ([`Shape`]): the same routing with every channel. pulsar-core's fader and jitter
+//! buffer are stereo; the fader's gain is applied to whole frames, and the buffer runs once per
+//! channel pair (its decisions depend on frame counts only, so the pairs stay together).
+//!
 //! Not used (stays process loopback): an Include-mode stream (launched game / picked window)
 //! while another in-process stream runs on this host (same-host co-op: the endpoint loopback
 //! would give each pane the other's game).
@@ -38,6 +42,7 @@ use pulsar_core::audio::{
 };
 
 use super::opus_rtp::RtpAudioSink;
+use super::remix::{Shape, SurroundConverter};
 
 /// How often the controller looks at the pad, the default endpoint's volume and mute.
 const POLL: Duration = Duration::from_millis(20);
@@ -69,19 +74,22 @@ impl Drop for StreamToken {
 struct Mux {
 	sink: RtpAudioSink,
 	fader: SwitchFader,
+	/// Interleaved channels per frame.
+	channels: usize,
 	scratch: Vec<u8>,
 }
 
 impl Mux {
-	fn new(sink: RtpAudioSink) -> Self {
+	fn new(sink: RtpAudioSink, channels: usize) -> Self {
 		Self {
 			sink,
+			channels,
 			fader: SwitchFader::new(RATE, AudioSource::Process),
 			scratch: Vec::new(),
 		}
 	}
 
-	/// 48 kHz stereo f32le from `src`: faded and passed on, or dropped.
+	/// 48 kHz f32le from `src`: faded and passed on, or dropped.
 	fn write(&mut self, src: AudioSource, buf: &[u8]) -> std::io::Result<()> {
 		if self.sink.retired() {
 			return Err(std::io::Error::new(
@@ -93,7 +101,7 @@ impl Mux {
 			.chunks_exact(4)
 			.map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 			.collect();
-		if !self.fader.process(src, &mut frames) {
+		if !fade(&mut self.fader, src, &mut frames, self.channels) {
 			return Ok(());
 		}
 		self.scratch.clear();
@@ -101,6 +109,60 @@ impl Mux {
 			.extend(frames.iter().flat_map(|s| s.to_le_bytes()));
 		use std::io::Write;
 		self.sink.write_all(&self.scratch)
+	}
+}
+
+/// [`SwitchFader::process`] for frames of any width: it fades stereo, so past two channels its gain
+/// is read off a stereo block of ones and applied to every channel.
+fn fade(fader: &mut SwitchFader, src: AudioSource, frames: &mut [f32], channels: usize) -> bool {
+	if channels == 2 {
+		return fader.process(src, frames);
+	}
+	let mut gains = vec![1.0f32; frames.len() / channels * 2];
+	if !fader.process(src, &mut gains) {
+		return false;
+	}
+	for (frame, g) in frames.chunks_exact_mut(channels).zip(gains.chunks_exact(2)) {
+		if g[0] != 1.0 {
+			frame.iter_mut().for_each(|s| *s *= g[0]);
+		}
+	}
+	true
+}
+
+/// [`DriftResampler`] for frames of any even width: one per channel pair.
+struct PairResampler(Vec<DriftResampler>);
+
+impl PairResampler {
+	fn new(channels: usize) -> Self {
+		Self((0..channels / 2).map(|_| DriftResampler::new()).collect())
+	}
+
+	fn push(&mut self, pcm: &[f32]) {
+		let channels = self.0.len() * 2;
+		for (p, rs) in self.0.iter_mut().enumerate() {
+			if channels == 2 {
+				rs.push(pcm);
+			} else {
+				let pair: Vec<f32> = pcm.chunks_exact(channels).flat_map(|f| [f[p * 2], f[p * 2 + 1]]).collect();
+				rs.push(&pair);
+			}
+		}
+	}
+
+	/// Append `frames` whole frames to `out`.
+	fn pull(&mut self, frames: usize, out: &mut Vec<f32>) {
+		let channels = self.0.len() * 2;
+		let at = out.len();
+		out.resize(at + frames * channels, 0.0);
+		let mut pair = Vec::with_capacity(frames * 2);
+		for (p, rs) in self.0.iter_mut().enumerate() {
+			pair.clear();
+			rs.pull(frames, &mut pair);
+			for (f, s) in out[at..].chunks_exact_mut(channels).zip(pair.chunks_exact(2)) {
+				f[p * 2..p * 2 + 2].copy_from_slice(s);
+			}
+		}
 	}
 }
 
@@ -140,12 +202,33 @@ enum EndpointOut {
 	/// Straight to the mux (a real-time endpoint).
 	Direct(MuxInput),
 	/// Into the jitter buffer the pacer drains (the virtual sink).
-	Paced(Arc<Mutex<DriftResampler>>),
+	Paced(Arc<Mutex<PairResampler>>),
 }
 
-/// The endpoint loopback's sink: converts to 48 kHz stereo f32 with the gain applied.
+/// The endpoint's PCM to 48 kHz f32 in the stream's channels.
+enum Convert {
+	Stereo(StereoConverter),
+	Surround(SurroundConverter),
+}
+
+impl Convert {
+	fn set_gain(&mut self, g: f32) {
+		match self {
+			Convert::Stereo(c) => c.set_gain(g),
+			Convert::Surround(c) => c.set_gain(g),
+		}
+	}
+	fn convert(&mut self, input: &[u8], out: &mut Vec<u8>) {
+		match self {
+			Convert::Stereo(c) => c.convert(input, out),
+			Convert::Surround(c) => c.convert(input, out),
+		}
+	}
+}
+
+/// The endpoint loopback's sink: converts to 48 kHz f32 with the gain applied.
 struct EndpointInput {
-	conv: StereoConverter,
+	conv: Convert,
 	out: Vec<u8>,
 	state: Arc<EndpointState>,
 	to: EndpointOut,
@@ -193,14 +276,14 @@ struct EndpointCapture {
 
 impl EndpointCapture {
 	/// `paced`: the endpoint is the non-real-time virtual sink (see the module docs).
-	fn start(id: String, mux: &SharedMux, gain: f32, paced: bool) -> Self {
+	fn start(id: String, mux: &SharedMux, gain: f32, paced: bool, shape: Shape) -> Self {
 		let state = Arc::new(EndpointState::default());
 		state.gain.store(gain.to_bits(), Ordering::Relaxed);
 		let (st, mux, dev) = (state.clone(), mux.clone(), id.clone());
 		let spawned = std::thread::Builder::new()
 			.name("audio-endpoint".into())
 			.spawn(move || {
-				run_endpoint_capture(&dev, &mux, &st, paced);
+				run_endpoint_capture(&dev, &mux, &st, paced, shape);
 				st.ended.store(true, Ordering::SeqCst);
 			});
 		if spawned.is_err() {
@@ -216,7 +299,7 @@ impl EndpointCapture {
 	}
 }
 
-fn run_endpoint_capture(id: &str, mux: &SharedMux, state: &Arc<EndpointState>, paced: bool) {
+fn run_endpoint_capture(id: &str, mux: &SharedMux, state: &Arc<EndpointState>, paced: bool, shape: Shape) {
 	let mut fmt = match pulsar_core::audio::loopback_format(Some(id)) {
 		Ok(f) => f,
 		Err(e) => {
@@ -224,7 +307,7 @@ fn run_endpoint_capture(id: &str, mux: &SharedMux, state: &Arc<EndpointState>, p
 			return;
 		}
 	};
-	let rs = paced.then(|| Arc::new(Mutex::new(DriftResampler::new())));
+	let rs = paced.then(|| Arc::new(Mutex::new(PairResampler::new(shape.channels()))));
 	if let Some(rs) = &rs {
 		// An idle endpoint delivers nothing: the pacer's silence is the stream until it does,
 		// so the switch need not wait for the first packet.
@@ -232,7 +315,7 @@ fn run_endpoint_capture(id: &str, mux: &SharedMux, state: &Arc<EndpointState>, p
 		let (rs, mux, st) = (rs.clone(), mux.clone(), state.clone());
 		let pacer = std::thread::Builder::new()
 			.name("audio-pacer".into())
-			.spawn(move || pace(&rs, &mux, &st));
+			.spawn(move || pace(&rs, &mux, &st, shape.channels()));
 		if pacer.is_err() {
 			return;
 		}
@@ -257,7 +340,12 @@ fn run_endpoint_capture(id: &str, mux: &SharedMux, state: &Arc<EndpointState>, p
 			}),
 		};
 		let sink = EndpointInput {
-			conv: StereoConverter::new(fmt.channels, fmt.float, fmt.rate),
+			conv: if shape.channels() == 2 {
+				Convert::Stereo(StereoConverter::new(fmt.channels, fmt.float, fmt.rate))
+			} else {
+				let from = super::surround_win::speakers_of(Some(id), fmt.channels);
+				Convert::Surround(SurroundConverter::new(from, fmt.float, fmt.rate, shape.layout))
+			},
 			out: Vec::new(),
 			state: state.clone(),
 			to,
@@ -276,11 +364,11 @@ fn run_endpoint_capture(id: &str, mux: &SharedMux, state: &Arc<EndpointState>, p
 
 /// Drain the jitter buffer into the mux at a steady 48 kHz of wall clock, 5 ms per block,
 /// until the capture stops or ends.
-fn pace(rs: &Mutex<DriftResampler>, mux: &SharedMux, state: &EndpointState) {
+fn pace(rs: &Mutex<PairResampler>, mux: &SharedMux, state: &EndpointState, channels: usize) {
 	// The thread stalled (> 200 ms): don't burst the backlog out; resume from now.
 	let mut clock = pulsar_core::audio::BlockClock::new(Instant::now(), RATE, PACE_FRAMES, Duration::from_millis(200));
-	let mut block = Vec::with_capacity(PACE_FRAMES * 2);
-	let mut bytes = Vec::with_capacity(PACE_FRAMES * 8);
+	let mut block = Vec::with_capacity(PACE_FRAMES * channels);
+	let mut bytes = Vec::with_capacity(PACE_FRAMES * channels * 4);
 	let mut next_log = Instant::now() + Duration::from_secs(10);
 	while !state.stop.load(Ordering::SeqCst) && !state.ended.load(Ordering::SeqCst) {
 		for _ in 0..clock.blocks_due(Instant::now()) {
@@ -299,6 +387,7 @@ fn pace(rs: &Mutex<DriftResampler>, mux: &SharedMux, state: &EndpointState) {
 		}
 		if Instant::now() >= next_log {
 			let r = rs.lock().unwrap();
+			let r = &r.0[0];
 			let s = r.stats();
 			tracing::info!(
 				target_ms = r.target_ms(),
@@ -317,9 +406,10 @@ fn pace(rs: &Mutex<DriftResampler>, mux: &SharedMux, state: &EndpointState) {
 
 /// Start the session's system-audio capture into `sink` with the DualSense routing: process
 /// loopback (`pid`, `mode`) now, the endpoint loopback whenever a virtual pad calls for it.
+/// `shape`: the channels captured and sent; `sink` was made for its layout.
 /// `false` = the process loopback did not start (the caller falls back, as before).
-pub(super) fn start(sink: RtpAudioSink, pid: u32, mode: ProcessLoopbackMode) -> bool {
-	let mux: SharedMux = Arc::new(Mutex::new(Mux::new(sink)));
+pub(super) fn start(sink: RtpAudioSink, pid: u32, mode: ProcessLoopbackMode, shape: Shape) -> bool {
+	let mux: SharedMux = Arc::new(Mutex::new(Mux::new(sink, shape.channels())));
 	let process = MuxInput {
 		mux: mux.clone(),
 		src: AudioSource::Process,
@@ -327,8 +417,8 @@ pub(super) fn start(sink: RtpAudioSink, pid: u32, mode: ProcessLoopbackMode) -> 
 	// Everything but Pulsar: through the per-app mix, which is the same single capture until a
 	// client leaves an app out (Audio → App sounds). One app's tree (`Include`): as is.
 	let started = match mode {
-		ProcessLoopbackMode::Exclude => super::app_mix::start(process, pid),
-		ProcessLoopbackMode::Include => super::start_process_capture(process, pid, mode),
+		ProcessLoopbackMode::Exclude => super::app_mix::start(process, pid, shape),
+		ProcessLoopbackMode::Include => super::start_process_capture(process, pid, mode, shape),
 	};
 	if !started {
 		return false;
@@ -338,7 +428,7 @@ pub(super) fn start(sink: RtpAudioSink, pid: u32, mode: ProcessLoopbackMode) -> 
 		.name("audio-route".into())
 		.spawn(move || {
 			let _token = token;
-			control(mux, mode);
+			control(mux, mode, shape);
 		});
 	if let Err(e) = spawned {
 		// Process loopback keeps streaming; only the DualSense routing is missing.
@@ -355,7 +445,7 @@ fn allowed(mode: ProcessLoopbackMode) -> bool {
 	}
 }
 
-fn control(mux: SharedMux, mode: ProcessLoopbackMode) {
+fn control(mux: SharedMux, mode: ProcessLoopbackMode, shape: Shape) {
 	let mut router = SourceRouter::new();
 	let mut watch: Option<pulsar_core::audio::DefaultRenderWatch> = None;
 	let mut capture: Option<EndpointCapture> = None;
@@ -414,6 +504,7 @@ fn control(mux: SharedMux, mode: ProcessLoopbackMode) {
 					&mux,
 					d.gain.unwrap_or(1.0),
 					paced,
+					shape,
 				));
 			}
 			RouteAction::Stop => {
@@ -463,7 +554,7 @@ mod tests {
 			epoch.clone(),
 		)
 		.unwrap();
-		let mux: SharedMux = Arc::new(Mutex::new(Mux::new(sink)));
+		let mux: SharedMux = Arc::new(Mutex::new(Mux::new(sink, 2)));
 		let mut process = MuxInput {
 			mux: mux.clone(),
 			src: AudioSource::Process,
@@ -491,5 +582,35 @@ mod tests {
 		// Teardown ends both captures, active or not.
 		epoch.fetch_add(1, Ordering::SeqCst);
 		assert!(process.write(&packet).is_err() && endpoint.write(&packet).is_err());
+	}
+
+	#[test]
+	fn eight_channels_fade_and_buffer_together() {
+		let mut fader = SwitchFader::new(RATE, AudioSource::Process);
+		fader.switch_to(AudioSource::Endpoint);
+		let mut wide = vec![0.5f32; 480 * 8];
+		let mut two = vec![0.5f32; 480 * 2];
+		assert!(fade(&mut fader.clone(), AudioSource::Process, &mut wide, 8));
+		assert!(fader.process(AudioSource::Process, &mut two));
+		for (w, t) in wide.chunks_exact(8).zip(two.chunks_exact(2)) {
+			assert!(w.iter().all(|v| *v == t[0]));
+		}
+		assert!(wide[0] > 0.45 && wide[479 * 8] == 0.0, "faded out over 5 ms");
+
+		// A bursty source through the per-pair buffers: every channel keeps its place and level.
+		let mut rs = PairResampler::new(8);
+		let mut out = Vec::new();
+		for i in 0..400 {
+			if i % 3 == 0 {
+				rs.push(&(0..720).flat_map(|_| (0..8).map(|c| 0.1 * (c + 1) as f32)).collect::<Vec<f32>>());
+			}
+			rs.pull(PACE_FRAMES, &mut out);
+		}
+		let steady = &out[out.len() / 2..];
+		for f in steady.chunks_exact(8) {
+			let k = f[7] / 0.8; // fades move all channels alike
+			assert!(f.iter().enumerate().all(|(c, v)| (v - k * 0.1 * (c + 1) as f32).abs() < 1e-5), "{f:?}");
+		}
+		assert!((steady[7] - 0.8).abs() < 1e-5);
 	}
 }

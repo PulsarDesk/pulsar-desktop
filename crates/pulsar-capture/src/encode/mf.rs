@@ -211,8 +211,12 @@ impl OutputSide {
 		if key {
 			au = with_parameter_sets(&self.transform, self.codec, au, &mut self.seq_header);
 		}
-		if let (true, Some(m)) = (key, self.hdr.as_ref()) {
-			au = crate::hdr::with_hdr_metadata(self.codec, &au, m);
+		if key {
+			au = match self.hdr.as_ref() {
+				Some(m) => crate::hdr::with_hdr_metadata(self.codec, &au, m),
+				// AMD's encoder takes the colour attributes but leaves the matrix out.
+				None => crate::vui::complete_sdr_colour(self.codec, au),
+			};
 		}
 		if meta.recovery.is_some() && !key {
 			// The client resumes decoding at this tag (same as NVENC's RFI frame).
@@ -1155,11 +1159,13 @@ mod tests {
 
 	/// Colour bars through the display GPU's real MF encoder (the Snapdragon / ARM64 host's
 	/// native path): the media type must take the BT.709 colour attributes or fall back
-	/// without them (never fail the encoder), and with `PULSAR_TEST_FFMPEG=<ffmpeg>` the
-	/// encoded bars are decoded and must be BT.709 limited (red Y 63, not BT.601's 81), the
-	/// VUI tagged when the attributes were taken. Skips without a hardware encoder MFT.
+	/// without them (never fail the encoder), the SPS sent must name BT.709 (`vui.rs` writes what
+	/// the encoder left out), and with `PULSAR_TEST_FFMPEG=<ffmpeg>` the
+	/// encoded bars are decoded and must be BT.709 limited (red Y 63, not BT.601's 81).
+	/// Skips without a hardware encoder MFT.
 	/// Measured 2026-11-15 on the Snapdragon laptop's "QCOM Hardware Encoder" (H.264 + HEVC):
-	/// attributes taken, VUI `tv, bt709`, bars within 4 codes. The access units are read from
+	/// attributes taken, VUI `tv, bt709`, bars within 4 codes; 2026-12-22 on AMD Vega (H.264 +
+	/// HEVC): attributes taken, no matrix from the encoder (before `vui.rs`), bars within 4 codes. The access units are read from
 	/// the output thread's test tap (`State::tap`).
 	#[test]
 	fn mf_encoder_bars_are_bt709_limited() {
@@ -1360,9 +1366,7 @@ mod tests {
 				assert!(near, "{codec:?} bar {i}: got {got:?}, BT.709 limited {want:?}");
 			}
 			eprintln!("{}", info.lines().find(|l| l.contains("Video:")).unwrap_or(""));
-			if tagged {
-				assert!(info.contains("(tv, bt709"), "{codec:?}: VUI not BT.709 limited: {info}");
-			}
+			assert!(info.contains("(tv, bt709"), "{codec:?}: the SPS does not say BT.709 limited: {info}");
 		}
 	}
 }

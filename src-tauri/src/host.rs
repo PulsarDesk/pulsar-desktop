@@ -273,8 +273,8 @@ fn media_features() -> Vec<String> {
 	}
 	// Uncompressed audio (RTP L16) from the in-process encoder: Windows process / endpoint
 	// loopback, macOS ScreenCaptureKit (`spawn_system_audio_mac`), Linux `parec`
-	// (`spawn_pulse_audio_linux`). A host that ends up on an ffmpeg path (surround, a failed
-	// start, no `parec`) sends High Opus instead.
+	// (`spawn_pulse_audio_linux`). A host that ends up on an ffmpeg path (a failed
+	// start, no `parec`) or that sends 5.1 / 7.1 sends High Opus instead.
 	#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 	v.push(pulsar_core::service::media::FEAT_AUDIO_RAW.to_string());
 	v

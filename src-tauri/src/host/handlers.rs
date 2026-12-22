@@ -8,7 +8,21 @@ use super::*;
 /// In-process Opus/RTP encoder for the system-mix audio (Windows process loopback, macOS
 /// ScreenCaptureKit, Linux `parec`) — no ffmpeg in the audio path.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod opus_rtp;
+/// Its multistream encoder, for 5.1 and 7.1.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod opus_ms;
+/// Multichannel PCM to the layout a client asked for.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod remix;
+/// 5.1 / 7.1 capture on Windows, following the output's channels.
+#[cfg(windows)]
+mod surround_win;
+/// A capture device picked by name.
+#[cfg(any(windows, target_os = "macos"))]
+mod named_source;
 
 /// The default endpoint's loopback for the in-process encoder (no ffmpeg on the machine).
 #[cfg(any(windows, test))]
@@ -238,10 +252,9 @@ pub(super) fn spawn_process_loopback_audio(
 ) -> bool {
 	use std::process::Stdio;
 	let fmt = pulsar_core::audio::process_loopback_format();
-	// Process-loopback is stereo (the fixed format we Initialize with), so clamp the encode
-	// layout to the SMALLER of the request and what we actually deliver — never claim more
-	// channels than the 2 the capture produces (a 5.1/7.1 request gets stereo here; the
-	// whole-system default-endpoint path is the one that carries true surround).
+	// This capture is stereo (the fixed format pulsar-core Initializes with), so clamp the encode
+	// layout to the SMALLER of the request and what we actually deliver. 5.1 / 7.1 has its own
+	// (surround_win.rs).
 	let cap_layout = {
 		let endpoint_layout = pulsar_core::audio::ChannelLayout::Stereo;
 		if req_layout.channels() < endpoint_layout.channels() {
@@ -264,13 +277,10 @@ pub(super) fn spawn_process_loopback_audio(
 		None
 	};
 	let encoder = if let Some(sink) = in_process {
-		if !ds5_route::start(sink, pid, mode) {
+		if !ds5_route::start(sink, pid, mode, remix::Shape::STEREO) {
 			return false;
 		}
-		match codec {
-			opus_rtp::Codec::Opus { .. } => "in-process Opus",
-			opus_rtp::Codec::L16 => "in-process raw PCM (L16)",
-		}
+		codec.name()
 	} else {
 		if !crate::process::ffmpeg_runs(ffmpeg) {
 			return false;
@@ -313,7 +323,7 @@ pub(super) fn spawn_process_loopback_audio(
 		};
 		crate::job::assign(&child); // tie ffmpeg to Pulsar's lifetime (job.rs), like spawn_tracked
 		pulsar_prio::boost_child(&child); // audio encoder above the game, no EcoQoS (pulsar-prio)
-		if !start_process_capture(stdin, pid, mode) {
+		if !start_process_capture(stdin, pid, mode, remix::Shape::STEREO) {
 			let _ = child.kill();
 			let _ = child.wait();
 			return false;
@@ -336,7 +346,9 @@ pub(super) fn spawn_process_loopback_audio(
 /// macOS: stream the host's **system mix** — every app except Pulsar — captured by
 /// ScreenCaptureKit (macOS 13+, `pulsar_core::audio::run_system_audio_capture`), the
 /// counterpart of Windows' process loopback in `Exclude` mode. No BlackHole-style virtual device
-/// needed. Stereo (SCK delivers at most two channels): a surround request gets stereo here.
+/// needed. Stereo: ScreenCaptureKit records one or two channels only (Apple's documentation of
+/// `SCStreamConfiguration.channelCount`), so a client that asked for 5.1 / 7.1 gets stereo from a
+/// Mac.
 /// Encoded in-process (Opus, or L16 for `AudioQuality::Raw`); an ffmpeg reading the PCM on its
 /// stdin is the fallback should that encoder not come up. Returns `true` only once the capture is
 /// live, so the caller can fall back to the ffmpeg AVFoundation input. Untested on macOS hardware.
@@ -373,10 +385,7 @@ pub(super) fn spawn_system_audio_mac(
 		if !start_system_audio_capture(sink) {
 			return false;
 		}
-		match codec {
-			opus_rtp::Codec::Opus { .. } => "in-process Opus",
-			opus_rtp::Codec::L16 => "in-process raw PCM (L16)",
-		}
+		codec.name()
 	} else {
 		if !crate::process::ffmpeg_runs(ffmpeg) {
 			return false;
@@ -424,13 +433,16 @@ pub(super) fn spawn_system_audio_mac(
 }
 
 /// Linux: the PulseAudio / PipeWire-pulse source `input` (the default monitor, the host-silent
-/// null sink's `.monitor`, or a user-named source) read by `parec` as raw 48 kHz stereo f32 in
+/// null sink's `.monitor`, or a user-named source) read by `parec` as raw 48 kHz f32 in
 /// 10 ms fragments and encoded by the same in-process Opus / L16 encoder as Windows and macOS
 /// (hidden-gaps 1.11c). ffmpeg's `-f pulse` input took the server's own fragment size (~50 ms)
 /// and could only send Opus; this path also carries `AudioQuality::Raw`.
 ///
-/// `false` (the caller then runs ffmpeg `-f pulse`): a surround request (stereo capture only),
-/// no `parec` on the box (pulseaudio-utils), `PULSAR_LINUX_PAREC=0`. When `parec` starts but
+/// 5.1 / 7.1 for a client that asked for it when the source has more than two channels
+/// ([`pulse_channels`]), decided when the stream starts: the server moves the running `parec` to a
+/// new default output but keeps the channels it asked for.
+///
+/// `false` (the caller then runs ffmpeg `-f pulse`, stereo): no `parec` on the box (pulseaudio-utils), `PULSAR_LINUX_PAREC=0`. When `parec` starts but
 /// ends without delivering a byte (no such source, no pulse server), or delivers nothing for
 /// `PAREC_FIRST_DATA` (a hung server connection: it is killed then), its thread starts that
 /// same ffmpeg fallback itself, under the `procs` lock and only while the stream generation
@@ -449,12 +461,21 @@ fn spawn_pulse_audio_linux(
 	use std::io::{Read, Write};
 	use std::process::Stdio;
 	let pulsar_core::audio::AudioInput::Pulse(src) = input else { return false };
-	if layout.channels() > 2 || std::env::var("PULSAR_LINUX_PAREC").as_deref() == Ok("0") {
+	if std::env::var("PULSAR_LINUX_PAREC").as_deref() == Ok("0") {
 		return false;
 	}
 	let Some(addr) = opus_rtp::rtp_dest(dest) else { return false };
-	let codec = opus_rtp::Codec::for_quality(quality);
-	let mut sink = match opus_rtp::RtpAudioSink::new(addr, codec, epoch.clone()) {
+	// Recorded in 5.1 or 7.1 (whichever the source is nearer to), then put into the client's layout.
+	let source = if layout.channels() > 2 { pulse_channels(src).unwrap_or(2) } else { 2 };
+	let layout = remix::send_layout(layout, source);
+	let channels: u16 = match source {
+		_ if layout.channels() == 2 => 2,
+		8.. => 8,
+		_ => 6,
+	};
+	let codec = opus_rtp::Codec::for_layout(quality, layout);
+	let link = opus_rtp::StreamLink::new();
+	let mut sink = match opus_rtp::RtpAudioSink::on_link(addr, codec, layout, epoch.clone(), &link) {
 		Ok(s) => s,
 		Err(e) => {
 			tracing::warn!("audio: in-process encoder unavailable ({e}) — using ffmpeg -f pulse");
@@ -463,7 +484,7 @@ fn spawn_pulse_audio_linux(
 	};
 	let epoch_at_spawn = epoch.load(std::sync::atomic::Ordering::SeqCst);
 	let mut cmd = std::process::Command::new("parec");
-	cmd.args(parec_args(src)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+	cmd.args(parec_args(src, channels)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
 	// Dies with Pulsar, like every spawn_tracked child: a crashed host must not keep recording.
 	crate::process::die_with_parent(&mut cmd);
 	let mut child = match cmd.spawn() {
@@ -480,7 +501,9 @@ fn spawn_pulse_audio_linux(
 	};
 	let parec_pid = child.id();
 	procs.lock().unwrap().push(child);
-	let (_, fallback) = pulsar_core::audio::audio_command_quality(input, dest, layout, quality);
+	// Stereo whatever was asked: ffmpeg cannot send multistream Opus over RTP.
+	let (_, fallback) =
+		pulsar_core::audio::audio_command_quality(input, dest, pulsar_core::audio::ChannelLayout::Stereo, quality);
 	let procs = procs.clone();
 	let epoch = epoch.clone();
 	let ffmpeg = ffmpeg.to_string();
@@ -506,19 +529,19 @@ fn spawn_pulse_audio_linux(
 			}
 		});
 	}
-	let encoder = match codec {
-		opus_rtp::Codec::Opus { .. } => "in-process Opus",
-		opus_rtp::Codec::L16 => "in-process raw PCM (L16)",
-	};
-	tracing::info!(encoder, source = %src, "audio: pulse source via parec (10 ms fragments)");
+	let encoder = codec.name();
+	tracing::info!(encoder, ?layout, source = %src, "audio: pulse source via parec (10 ms fragments)");
 	let spawned = std::thread::Builder::new().name("audio-parec".into()).spawn(move || {
-		// 10 ms of f32 stereo; parec's own fragments are this size too.
-		let mut buf = vec![0u8; 3840];
+		// 10 ms of f32; parec's own fragments are this size too.
+		let mut buf = vec![0u8; 480 * 4 * usize::from(channels)];
+		let mut conv = (channels > 2)
+			.then(|| remix::SurroundConverter::new(remix::Speakers::new(channels, 0), true, 48_000, layout));
+		let mut mixed = Vec::new();
 		let mut total = 0u64;
 		// A voice call's far end (the client's voice, played here) is in this capture too —
 		// the monitor hears everything the host plays, unlike the Windows / macOS captures that
 		// leave Pulsar's own process out. Cancelled per channel against what was played.
-		let mut echo = CallEchoStereo::default();
+		let mut echo = CallEcho::new(channels);
 		loop {
 			match out.read(&mut buf) {
 				Ok(0) => break,
@@ -527,7 +550,12 @@ fn spawn_pulse_audio_linux(
 						got_data.store(true, std::sync::atomic::Ordering::SeqCst);
 					}
 					total += n as u64;
-					let data = echo.clean(&buf[..n]);
+					let mut data = echo.clean(&buf[..n]);
+					if let Some(conv) = &mut conv {
+						mixed.clear();
+						conv.convert(&data, &mut mixed);
+						std::mem::swap(&mut data, &mut mixed);
+					}
 					// Fails once the stream generation moved on (re-stream / teardown).
 					if sink.write_all(&data).is_err() {
 						break;
@@ -561,33 +589,49 @@ fn spawn_pulse_audio_linux(
 	true
 }
 
-/// Removes a voice call's far end from raw f32le stereo system audio (the Linux monitor
-/// capture). Untouched while no far end plays; whole frames only (a partial frame waits).
+/// Removes a voice call's far end from raw f32le system audio of any width (the Linux monitor
+/// capture), channel by channel; the server mixes the call into any of them, never into the LFE
+/// of 5.1 / 7.1. Untouched while no far end plays; whole frames only (a partial frame waits).
 #[cfg(target_os = "linux")]
-#[derive(Default)]
-struct CallEchoStereo {
-	l: pulsar_core::audio::aec::AecStream,
-	r: pulsar_core::audio::aec::AecStream,
+struct CallEcho {
+	/// One per channel, `None` for the LFE.
+	streams: Vec<Option<pulsar_core::audio::aec::AecStream>>,
 	pending: Vec<u8>,
 }
 
 #[cfg(target_os = "linux")]
-impl CallEchoStereo {
+impl CallEcho {
+	fn new(channels: u16) -> Self {
+		let lfe = |c: u16| channels > 2 && c == 3;
+		Self {
+			streams: (0..channels).map(|c| (!lfe(c)).then(pulsar_core::audio::aec::AecStream::new)).collect(),
+			pending: Vec::new(),
+		}
+	}
+
 	fn clean(&mut self, bytes: &[u8]) -> Vec<u8> {
-		if self.pending.is_empty() && !crate::pcm_out::far_end::active() {
+		let channels = self.streams.len();
+		// A pipe read may end inside a frame (4096 B are no whole number of 5.1 frames): the rest
+		// waits, or a far end that starts next would be cancelled in the wrong channels.
+		let whole = bytes.len() % (channels * 4) == 0;
+		if self.pending.is_empty() && whole && !crate::pcm_out::far_end::active() {
 			return bytes.to_vec();
 		}
 		self.pending.extend_from_slice(bytes);
-		let frames = self.pending.len() / 8;
-		let whole: Vec<u8> = self.pending.drain(..frames * 8).collect();
+		let frames = self.pending.len() / (channels * 4);
+		let whole: Vec<u8> = self.pending.drain(..frames * channels * 4).collect();
 		let Some(far) = crate::pcm_out::far_end::window(std::time::Instant::now(), frames) else {
 			return whole;
 		};
-		let f = |c: &[u8]| f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-		let l: Vec<f32> = whole.chunks_exact(8).map(|c| f(&c[..4])).collect();
-		let r: Vec<f32> = whole.chunks_exact(8).map(|c| f(&c[4..])).collect();
-		let (l, r) = (self.l.process(&far, &l), self.r.process(&far, &r));
-		l.iter().zip(&r).flat_map(|(a, b)| a.to_le_bytes().into_iter().chain(b.to_le_bytes())).collect()
+		let mut pcm: Vec<f32> = whole.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+		for (c, aec) in self.streams.iter_mut().enumerate() {
+			let Some(aec) = aec else { continue };
+			let near: Vec<f32> = pcm.iter().skip(c).step_by(channels).copied().collect();
+			for (s, v) in pcm.iter_mut().skip(c).step_by(channels).zip(aec.process(&far, &near)) {
+				*s = v;
+			}
+		}
+		pcm.iter().flat_map(|v| v.to_le_bytes()).collect()
 	}
 }
 
@@ -596,20 +640,52 @@ impl CallEchoStereo {
 #[cfg(target_os = "linux")]
 const PAREC_FIRST_DATA: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// `parec` arguments for pulse source `src`: raw 48 kHz stereo f32le, 10 ms latency (its
-/// record fragment). "default" / empty = the server's default source (no `--device`).
+/// How many channels pulse source `src` has; `None` = `pactl` is missing or does not know it.
+#[cfg(target_os = "linux")]
+fn pulse_channels(src: &str) -> Option<u16> {
+	let pactl = |args: &[&str]| {
+		let mut cmd = std::process::Command::new("pactl");
+		// The labels of `pactl info` are translated otherwise.
+		cmd.args(args).env("LC_ALL", "C").stdin(std::process::Stdio::null());
+		let (tx, rx) = std::sync::mpsc::channel();
+		// A hung server must not hold the stream start.
+		std::thread::spawn(move || {
+			let _ = tx.send(cmd.output());
+		});
+		let out = rx.recv_timeout(std::time::Duration::from_secs(2)).ok()?.ok()?;
+		out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+	};
+	source_channels(src, &pactl(&["info"])?, &pactl(&["list", "short", "sources"])?)
+}
+
+/// The channel count of `src` in the output of `pactl list short sources` (tab-separated: index,
+/// name, driver, sample spec, state), with the default names resolved through `pactl info`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parec_args(src: &str) -> Vec<String> {
-	let mut a: Vec<String> = [
-		"--raw",
-		"--format=float32le",
-		"--rate=48000",
-		"--channels=2",
-		"--latency-msec=10",
-	]
-	.iter()
-	.map(|s| s.to_string())
-	.collect();
+fn source_channels(src: &str, info: &str, sources: &str) -> Option<u16> {
+	let named = |label: &str| info.lines().find_map(|l| l.trim().strip_prefix(label)).map(|v| v.trim().to_string());
+	let name = match src.trim() {
+		"@DEFAULT_MONITOR@" => format!("{}.monitor", named("Default Sink:")?),
+		"" | "default" | "@DEFAULT_SOURCE@" => named("Default Source:")?,
+		s => s.to_string(),
+	};
+	let line = sources.lines().find(|l| l.split('\t').nth(1) == Some(name.as_str()))?;
+	line.split('\t').nth(3)?.split_whitespace().find_map(|w| w.strip_suffix("ch")?.parse().ok())
+}
+
+/// `parec` arguments for pulse source `src`: raw 48 kHz f32le in `channels` (2, 6 or 8; past
+/// stereo with the order of `remix.rs` spelled out, the server matches it by name), 10 ms latency
+/// (its record fragment). "default" / empty = the server's default source (no `--device`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parec_args(src: &str, channels: u16) -> Vec<String> {
+	const MAP: &str = "front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right";
+	let mut a: Vec<String> =
+		["--raw", "--format=float32le", "--rate=48000"].iter().map(|s| s.to_string()).collect();
+	a.push(format!("--channels={channels}"));
+	if channels > 2 {
+		let map: Vec<&str> = MAP.split(',').take(usize::from(channels)).collect();
+		a.push(format!("--channel-map={}", map.join(",")));
+	}
+	a.push("--latency-msec=10".into());
 	let src = src.trim();
 	if !src.is_empty() && src != "default" {
 		a.push(format!("--device={src}"));
@@ -906,12 +982,13 @@ fn notify_screen_permission(app_h: &AppHandle, out: &tokio::sync::mpsc::Sender<D
 /// Run the process-loopback capture into `sink` on its own thread, until the sink stops taking
 /// data (ffmpeg's pipe broke / the in-process encoder's stream was retired) or WASAPI errors.
 /// Waits for the activation (milliseconds) so a failure falls back instead of leaving the
-/// session silent; `false` = it did not start.
+/// session silent; `false` = it did not start. `shape` = the channels to capture and hand on.
 #[cfg(windows)]
 fn start_process_capture<W: std::io::Write + Send + 'static>(
 	sink: W,
 	pid: u32,
 	mode: pulsar_core::audio::ProcessLoopbackMode,
+	shape: remix::Shape,
 ) -> bool {
 	let (live_tx, live_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 	// Set when we stop waiting: the caller then starts a fallback capture, so a late
@@ -925,9 +1002,16 @@ fn start_process_capture<W: std::io::Write + Send + 'static>(
 		// the user toggles) can re-stream. No re-init loop: process-loopback has no
 		// default-endpoint-change recovery to do.
 		let started = live_tx.clone();
-		let r = pulsar_core::audio::run_process_loopback_capture_mode(sink, pid, mode, move || {
+		let live = move || {
 			let _ = started.send(Ok(()));
-		});
+		};
+		let r = match shape.source {
+			None => pulsar_core::audio::run_process_loopback_capture_mode(sink, pid, mode, live),
+			Some(from) => {
+				let conv = remix::SurroundConverter::new(from, true, 48_000, shape.layout);
+				surround_win::run_process_loopback(remix::Converted::new(conv, sink), pid, mode, from, live)
+			}
+		};
 		if let Err(e) = r {
 			tracing::warn!(pid, ?mode, "process-loopback capture ended: {e}");
 			let _ = live_tx.send(Err(e)); // ignored once the capture was live
@@ -1359,7 +1443,7 @@ fn avfoundation_input_index(ffmpeg: &str, target: &str) -> Option<u32> {
 /// to `module-null-sink` so the null sink and its `.monitor` are created at the right
 /// channel count (a null sink defaults to stereo, so without this a 5.1/7.1 request
 /// would get a 2-channel monitor and ffmpeg would upmix stereo into a fake-surround
-/// container). Mirrors the Windows path's `set_render_device_format(neg_layout)` call.
+/// container). Mirrors the Windows path's `set_render_device_format(asked)` call.
 ///
 /// Returns `true` when no sinkless device could be armed and an endpoint-mute fallback
 /// is WANTED — the caller (`start_audio_and_mute`) must then apply `unix_mute_fallback(true)`
@@ -1606,34 +1690,16 @@ fn start_audio_and_mute(
 	// ships it through the encrypted session). Transmit + host-silent are driven by
 	// the session-menu toggles in the request.
 	let acfg = pulsar_core::Config::load(config_path(app_h));
-	// Negotiated channel layout = the SMALLER of what the client requested
-	// (`req.audio_layout`) and what the host is configured to capture/encode
-	// (`acfg.audio_settings().layout`): the host never claims more channels than it can
-	// deliver, and the client never receives more than it asked for. Used to set the
-	// virtual sink's device format (Windows host-silent), to pin/clamp the loopback
-	// encode layout, and as the dshow/pulse fallback's layout.
-	let host_layout = acfg.audio_settings().layout;
-	let neg_layout = if req.audio_layout.channels() < host_layout.channels() {
-		req.audio_layout
-	} else {
-		host_layout
-	};
-	// Surround and a capture device picked by name are recorded by the ffmpeg CLI only. Without
-	// one: the system mix, in stereo.
+	// The layout the client asked for (stereo, except the PS5 app with Surround on). It is sent
+	// where the captured output has more than two channels, stereo otherwise; the captures decide.
+	// The virtual sink of host-silent is set to it. `Config.audio_layout` is not asked: it has no
+	// setting in the app and its stereo default kept every client at stereo.
+	let asked = req.audio_layout;
+	let stereo = pulsar_core::audio::ChannelLayout::Stereo;
 	let have_ffmpeg = crate::process::ffmpeg_runs(ffmpeg);
-	let neg_layout = if !have_ffmpeg && neg_layout.channels() > 2 {
-		tracing::info!(asked = neg_layout.channels(), "audio: surround needs an ffmpeg CLI — streaming stereo");
-		pulsar_core::audio::ChannelLayout::Stereo
-	} else {
-		neg_layout
-	};
+	// A capture device picked by name, instead of the system mix.
 	#[cfg(any(windows, target_os = "macos"))]
-	let system_mix = acfg.audio_loopback() || {
-		if !have_ffmpeg {
-			tracing::warn!(device = %acfg.audio_input, "audio: a named capture device needs an ffmpeg CLI — streaming the system mix");
-		}
-		!have_ffmpeg
-	};
+	let named = !acfg.audio_loopback();
 	// Resolve host audio policy (game-mode override: forces transmit ON).
 	// mute_host: OR — either the client's host-silent request (game mode) OR the host
 	// owner's explicit config can arm host-silent; neither side can prevent the other
@@ -1651,7 +1717,7 @@ fn start_audio_and_mute(
 	// fallback — which we DEFER until after the loopback capture is spawned (muting at
 	// capture-open latches silence into the WASAPI loopback on post-mute codecs).
 	#[cfg(windows)]
-	let want_mute_fallback = set_redirect_request(sid, mute_host, neg_layout);
+	let want_mute_fallback = set_redirect_request(sid, mute_host, asked);
 	// Host-silent (Linux/macOS): arm the capture-source redirect BEFORE building the
 	// capture command below, so the audio ffmpeg taps the redirected monitor (a null
 	// sink on Linux) instead of the real default — the client gets audio while the
@@ -1662,13 +1728,13 @@ fn start_audio_and_mute(
 	// to after the capture is spawned (a muted `@DEFAULT_SINK@` silences its `.monitor`
 	// too, so opening the capture into the mute would latch silence).
 	#[cfg(not(windows))]
-	let want_mute_fallback = set_unix_silent_request(sid, mute_host, ffmpeg, neg_layout);
+	let want_mute_fallback = set_unix_silent_request(sid, mute_host, ffmpeg, asked);
 	if transmit && audio_dest.port() > 0 {
 		let dest = format!("rtp://{audio_dest}");
 		// Windows: prefer WASAPI loopback — it taps whatever is playing on the
 		// (possibly just-redirected) default output, so it works with NO
 		// virtual-audio-capturer / Stereo Mix device installed. Falls back to the
-		// dshow command if it can't start or a specific capture device name was configured.
+		// dshow command if it can't start or a configured capture device is not found.
 		// When host-silent is active, pin the loopback to the redirected virtual sink's
 		// id (re-asserted on every reinit — review HIGH-2) so a default-endpoint flip
 		// can't make it tap the host's real speakers.
@@ -1683,14 +1749,22 @@ fn start_audio_and_mute(
 			// the app's render stream directly (not an endpoint), and the redirect/mute still keeps
 			// the host's own speakers silent. On older Windows, an unresolved PID, or a spawn
 			// failure we fall through to the default-endpoint loopback unchanged (no regression).
+			let surround = asked.channels() > 2;
 			let process_started = match target_pid {
+				Some(pid)
+					if surround
+						&& pulsar_core::audio::process_loopback_supported()
+						&& surround_win::start(&dest, asked, req.audio_quality, Some(pid), pinned.clone(), epoch) =>
+				{
+					true
+				}
 				Some(pid) if pulsar_core::audio::process_loopback_supported() => {
 					spawn_process_loopback_audio(
 						procs,
 						ffmpeg,
 						&dest,
 						pid,
-						neg_layout,
+						stereo,
 						pulsar_core::audio::ProcessLoopbackMode::Include,
 						req.audio_quality,
 						epoch,
@@ -1714,6 +1788,17 @@ fn start_audio_and_mute(
 			// program audio) and the client would hear silence or the wrong source. Prefer the
 			// loopback-of-redirected-sink path; only if that fails too, fall through to dshow.
 			let pinned_active = pinned.is_some();
+			let named = named && !pinned_active;
+			let named_started = named
+				&& !process_started
+				&& named_source::start(&dest, &acfg.audio_input, asked, req.audio_quality, epoch);
+			// A named device that does not open here: ffmpeg's DirectShow capture when there is one,
+			// else the system mix rather than nothing.
+			let system_mix = !named || !have_ffmpeg;
+			if named && !named_started && !process_started && !have_ffmpeg {
+				tracing::warn!(device = %acfg.audio_input, "audio: streaming the system mix instead");
+			}
+			let running = process_started || named_started;
 			// Whole desktop: capture every process except Pulsar via process loopback. The
 			// default-endpoint loopback taps AFTER the endpoint's volume and mute, so a host
 			// muted or at 0 % streamed pure silence (measured: Realtek host muted at 0 %,
@@ -1724,37 +1809,55 @@ fn start_audio_and_mute(
 			// the sink's endpoint loopback (below) streamed the client whatever level the host
 			// set it to. Tapping the app streams keeps the client at full level; the redirect
 			// still keeps the host's speakers silent.
-			// Stereo only (fixed capture format): a surround request keeps the endpoint path,
-			// as does a user-named capture device (when not redirecting).
-			let system_started = !process_started
-				&& (pinned_active || system_mix)
-				&& neg_layout.channels() <= 2
+			// A client that asked for 5.1 / 7.1 gets the same through `surround_win`.
+			let surround_started = !running
+				&& system_mix
+				&& surround
+				&& surround_win::start(&dest, asked, req.audio_quality, None, pinned.clone(), epoch);
+			let running = running || surround_started;
+			let system_started = !running
+				&& system_mix
 				&& pulsar_core::audio::process_loopback_supported()
 				&& spawn_process_loopback_audio(
 					procs,
 					ffmpeg,
 					&dest,
 					std::process::id(),
-					neg_layout,
+					stereo,
 					pulsar_core::audio::ProcessLoopbackMode::Exclude,
 					req.audio_quality,
 					epoch,
 				);
-			process_started
+			running
 				|| system_started
-				|| ((pinned_active || system_mix)
-					&& spawn_loopback_audio(procs, ffmpeg, &dest, pinned, neg_layout, req.audio_quality, epoch))
+				|| (system_mix && spawn_loopback_audio(procs, ffmpeg, &dest, pinned, stereo, req.audio_quality, epoch))
 		};
 		// macOS: the system mix through ScreenCaptureKit (all apps but Pulsar) whenever the user
 		// did not name an AVFoundation device — also with a host-silent redirect armed (SCK taps
 		// the apps, not the output device, so the redirected-to virtual output does not matter).
-		// Stereo only; a surround request, macOS < 13 or a refused start keep the ffmpeg
-		// AVFoundation input below.
+		// Always stereo, whatever was asked (see `spawn_system_audio_mac`). macOS < 13 or a refused
+		// start: the virtual output's own recording side when one is armed, then the ffmpeg
+		// AVFoundation input below. A named device is recorded with SDL3; an AVFoundation index is
+		// exact in ffmpeg only, so an installed one keeps it.
 		#[cfg(target_os = "macos")]
-		let started_audio = (system_mix || UNIX_SILENT_SOURCE.lock().unwrap().is_some())
-			&& neg_layout.channels() <= 2
-			&& pulsar_core::audio::system_audio_supported()
-			&& spawn_system_audio_mac(procs, ffmpeg, &dest, neg_layout, req.audio_quality, epoch);
+		let started_audio = {
+			let armed = UNIX_SILENT_SOURCE.lock().unwrap().clone();
+			let device = acfg.audio_input.trim();
+			let index = device.parse::<u32>().is_ok();
+			let named = named && armed.is_none();
+			let named_started = named
+				&& !(index && have_ffmpeg)
+				&& named_source::start(&dest, device, asked, req.audio_quality, epoch);
+			let system_mix = !named || !have_ffmpeg;
+			if named && !named_started && !have_ffmpeg {
+				tracing::warn!(device, "audio: streaming the system mix instead");
+			}
+			named_started
+				|| (system_mix
+					&& pulsar_core::audio::system_audio_supported()
+					&& spawn_system_audio_mac(procs, ffmpeg, &dest, stereo, req.audio_quality, epoch))
+				|| armed.is_some_and(|out| named_source::start(&dest, &out, asked, req.audio_quality, epoch))
+		};
 		// Linux: the pulse source through `parec` into the in-process encoder (10 ms
 		// fragments, Raw-capable); ffmpeg `-f pulse` below when it can't start.
 		#[cfg(target_os = "linux")]
@@ -1763,7 +1866,7 @@ fn start_audio_and_mute(
 			ffmpeg,
 			&effective_audio_input(acfg.audio_input()),
 			&dest,
-			neg_layout,
+			asked,
 			req.audio_quality,
 			epoch,
 		);
@@ -1773,9 +1876,8 @@ fn start_audio_and_mute(
 			tracing::error!("audio: {NO_AUDIO}");
 			note = Some(NO_AUDIO);
 		} else if !started_audio {
-			// Direct-capture (dshow / pulse `.monitor` / avfoundation) fallback. Honor the
-			// NEGOTIATED channel layout so a 5.1/7.1 source is encoded as multistream Opus
-			// (the loopback path above derives the layout from the live endpoint instead).
+			// Direct-capture (dshow / pulse `.monitor` / avfoundation) fallback, always stereo:
+			// ffmpeg cannot send multistream Opus over RTP.
 			// On Linux/macOS, when host-silent armed a redirect, capture the redirected
 			// device (Linux: the null sink's `.monitor`; macOS: the virtual output device's
 			// AVFoundation input) instead of the user's configured device, so the stream
@@ -1789,7 +1891,7 @@ fn start_audio_and_mute(
 			#[cfg(not(windows))]
 			let input = effective_audio_input(acfg.audio_input());
 			let (_, aargs) =
-				pulsar_core::audio::audio_command_quality(&input, &dest, neg_layout, req.audio_quality);
+				pulsar_core::audio::audio_command_quality(&input, &dest, stereo, req.audio_quality);
 			if let Err(e) = spawn_tracked(procs, ffmpeg, &aargs) {
 				tracing::error!("audio: {e}");
 				note = Some(NO_AUDIO);
@@ -5693,17 +5795,55 @@ fn native_codec(codec: pipeline::VCodec) -> pulsar_capture::Codec {
 
 #[cfg(test)]
 mod parec_tests {
-	use super::parec_args;
+	use super::{parec_args, source_channels};
+
+	/// Reads as a pipe gives them (pages): only whole frames come out, and nothing is lost.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_call_echo_stage_keeps_frames_whole() {
+		for channels in [2u16, 6, 8] {
+			let frame = usize::from(channels) * 4;
+			let pcm: Vec<u8> = (0..480 * 10 * u32::from(channels)).flat_map(|i| (i as f32).to_le_bytes()).collect();
+			let mut echo = super::CallEcho::new(channels);
+			let mut out = Vec::new();
+			for read in pcm.chunks(4096) {
+				let got = echo.clean(read);
+				assert_eq!(got.len() % frame, 0, "{channels} channels");
+				out.extend(got);
+			}
+			assert_eq!(out.len(), pcm.len(), "{channels} channels");
+		}
+	}
 
 	#[test]
 	fn parec_reads_raw_stereo_f32_in_10ms_fragments() {
-		let a = parec_args("@DEFAULT_MONITOR@");
+		let a = parec_args("@DEFAULT_MONITOR@", 2);
 		for want in ["--raw", "--format=float32le", "--rate=48000", "--channels=2", "--latency-msec=10"] {
 			assert!(a.iter().any(|x| x == want), "{want} in {a:?}");
 		}
 		assert_eq!(a.last().unwrap(), "--device=@DEFAULT_MONITOR@");
 		// The server default needs no device argument.
-		assert!(!parec_args("default").iter().any(|x| x.starts_with("--device")));
-		assert!(!parec_args(" ").iter().any(|x| x.starts_with("--device")));
+		assert!(!parec_args("default", 2).iter().any(|x| x.starts_with("--device")));
+		assert!(!parec_args(" ", 2).iter().any(|x| x.starts_with("--device")));
+		assert!(!a.iter().any(|x| x.starts_with("--channel-map")), "stereo is asked for as before");
+		let has = |n: u16, x: &str| parec_args("s", n).iter().any(|a| a == x);
+		assert!(has(6, "--channels=6") && has(8, "--channels=8"));
+		assert!(has(6, "--channel-map=front-left,front-right,front-center,lfe,rear-left,rear-right"));
+		assert!(has(8, "--channel-map=front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right"));
+	}
+
+	#[test]
+	fn a_pulse_source_tells_its_channels() {
+		let info = "Server Name: PulseAudio (on PipeWire 1.2.7)\nDefault Sink: alsa_output.hdmi\nDefault Source: mic\n";
+		let sources = "56\talsa_output.hdmi.monitor\tPipeWire\ts32le 8ch 48000Hz\tRUNNING\n\
+			57\tmic\tPipeWire\ts16le 1ch 44100Hz\tSUSPENDED\n\
+			58\tpulsar_silent.monitor\tPipeWire\tfloat32le 6ch 48000Hz\tIDLE\n";
+		let of = |s: &str| source_channels(s, info, sources);
+		assert_eq!(of("@DEFAULT_MONITOR@"), Some(8));
+		assert_eq!(of(""), Some(1));
+		assert_eq!(of("default"), Some(1));
+		assert_eq!(of("pulsar_silent.monitor"), Some(6));
+		assert_eq!(of("pulsar_silent"), None, "whole names only");
+		assert_eq!(source_channels("@DEFAULT_MONITOR@", "", sources), None);
 	}
 }

@@ -553,6 +553,9 @@ pub mod display_mode;
 // HDR10 metadata (SEI / AV1 OBUs) + the CPU reference of the scRGB → PQ P010 conversion; pure,
 // every OS. The Windows HDR capture + GPU conversion use it (dxgi/hdr.rs, encode/hdr_conv.rs).
 pub mod hdr;
+// The BT.709 description an encoder left out of an SDR stream's SPS; pure, every OS. Used by the
+// Media Foundation encoders (encode/mf.rs, encode/mf_sw.rs).
+pub mod vui;
 
 // ===========================================================================
 // Windows implementation
