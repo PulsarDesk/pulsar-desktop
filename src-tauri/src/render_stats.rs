@@ -298,17 +298,11 @@ pub(crate) fn start_render_reader(
 					}
 				}
 			} else if let Some(rest) = line.strip_prefix("vidsink-nodec ") {
-				// Nothing on this computer decodes the stream. The session's video error ("!" on
-				// `host-stats`): a session still connecting ends with it instead of waiting for a
-				// first picture that never comes.
-				let name = match rest.trim() {
-					"h265" => "HEVC (H.265)",
-					"av1" => "AV1",
-					_ => "H.264",
-				};
-				tracing::error!(id = cur_id, codec = name, "the renderer has no decoder for this stream");
-				let label = format!("!This computer has no working {name} decoder. Choose another codec, or install the decoder.");
-				let _ = app.emit("host-stats", crate::events::PlayStats { id: cur_id, label });
+				// Nothing on this computer decodes the stream: go on in another codec, or end
+				// with a translated message when there is none.
+				crate::play::decoder::failed(&app, cur_id, rest.trim());
+			} else if let Some(rest) = line.strip_prefix("vidsink-decsw ") {
+				crate::play::decoder::on_cpu(&app, cur_id, rest.trim());
 			} else if let Some(rest) = line.strip_prefix("vidsink-dec ") {
 				// The renderer's ACTUAL decoder ("vidsink-dec <name> <hw|sw|na>") — the UI
 				// shows it read-only; there is no decoder picker (selection is automatic).

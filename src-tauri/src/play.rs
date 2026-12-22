@@ -22,6 +22,7 @@ use crate::state::{AppState, PlaySession, RenderSeed, Restream};
 use crate::util::{client_auto_fps, connect_target};
 use crate::viewer;
 
+pub(crate) mod decoder;
 mod hold;
 
 /// Linux-only: the ONE resident `pulsar-render` child kept alive across session boundaries
@@ -427,6 +428,9 @@ pub(crate) async fn start_remote_play(
 	{
 		allowed.push(codec.clone());
 	}
+	decoder::hint_store(&app, &probed_decoders, &host_caps.codecs, &allowed);
+	// A codec whose decoder failed here a moment ago is not tried again at once.
+	let allowed = decoder::without_failed(&allowed);
 	// Codecs this renderer decodes AND presents in 4:4:4 (startup probe), within the negotiated
 	// set; travels in every request so the host encodes 4:4:4 only in one of them. Narrowed to
 	// the session's pixel rate below (`yuv444_fits`) once that is known.
@@ -2711,13 +2715,10 @@ pub(crate) async fn stop_stream(
 	Ok(())
 }
 
-/// The codecs a decoder probe reports as usable (`ok`) AND decoded in hardware (`hw`).
+/// The codecs a decoder probe reports as usable (`ok`) AND decoded in hardware (`hw`), the
+/// display's GPU first (`decoder::hw_codecs`).
 pub(crate) fn hw_decoded_codecs(decoders: &[crate::caps::DecoderCap]) -> Vec<String> {
-	decoders
-		.iter()
-		.filter(|d| d.ok && d.hw)
-		.map(|d| d.codec.clone())
-		.collect()
+	decoder::hw_codecs(decoders)
 }
 
 /// The codec to actually stream for a requested one against the negotiated set

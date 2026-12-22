@@ -68,7 +68,7 @@ unsafe fn texture(dev: &ID3D11Device, staging: bool) -> ID3D11Texture2D {
 /// Decode `stream`, present it, and return the decoder's colour + the RGB at each bar's centre.
 /// `apply` = false leaves the processor's default colour spaces (the old behaviour).
 unsafe fn run(dev: &ID3D11Device, stream: &[u8], apply: bool) -> Option<(Colour, Vec<[u8; 3]>)> {
-	let mut dec = Decoder::new(dev, Codec::H264, W, H, 30).ok()?;
+	let mut dec = Decoder::open(dev, Codec::H264, W, H, 30, crate::win::health::Path::Gpu).ok()?;
 	let au = AccessUnit { data: stream.to_vec(), pts_90k: 0, key: true, conceal: false };
 	let mut frames = Vec::new();
 	for i in 0..8u32 {

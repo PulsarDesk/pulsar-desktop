@@ -10,6 +10,7 @@ import { recordGamePlay, addPlayTime } from '#lib/couchStore.svelte.js';
 import { PORTAL_PICK } from '#lib/api.types.js';
 import { ui, saveUi } from '#lib/settings.svelte.js';
 import { t } from '#lib/i18n.svelte.js';
+import { statsVideoError } from '#lib/screens/Session/media.svelte.js';
 import type { Game } from '#lib/games.svelte.js';
 
 export type Target = { name: string; id: string };
@@ -72,6 +73,9 @@ export type GroupMove = {
 	sessions: Session[];
 };
 
+/** `play-codec-fallback` (play/decoder.rs). */
+type CodecFallback = { id: number; from: string; to: string };
+
 const STREAM_PORT = 9000;
 
 // A connect attempt that neither resolves nor rejects (e.g. the host accepted the
@@ -88,6 +92,34 @@ const CONNECT_TIMEOUT = 'connect-timed-out';
 // timing out the post-auth handshake. Separate from CONNECT_TIMEOUT_MS because the
 // full 45 s is generous for a network handshake but auth itself is unbounded.
 const POST_AUTH_TIMEOUT_MS = 30_000;
+
+/** How long a session that is still connecting outlives a stream error of the host. The host tries
+ * a failed start again after 5 and 15 s and reports only the first failure, so ending at that
+ * line threw away sessions whose second try worked. */
+export const HOST_RETRY_GRACE_MS = 25_000;
+
+/** Store extensions already offered on this computer (codec ids, comma-separated). */
+const STORE_HINT_KEY = 'pulsar.storeHint.v1';
+const CODEC_NAMES: Record<string, string> = { h264: 'H.264', h265: 'HEVC (H.265)', av1: 'AV1' };
+const codecName = (id: string) => CODEC_NAMES[id] ?? id;
+
+/** The first codec of `missing` whose Store extension was not offered yet; it counts as offered
+ * from now on. */
+export function nextStoreHint(missing: string[], store: Pick<Storage, 'getItem' | 'setItem'>): string | null {
+	const told = (store.getItem(STORE_HINT_KEY) ?? '').split(',').filter(Boolean);
+	const codec = missing.find((c) => !told.includes(c));
+	if (!codec) return null;
+	store.setItem(STORE_HINT_KEY, [...told, codec].join(','));
+	return codec;
+}
+
+/** Texts for a Store extension this PC lacks; Rust asks with them (`play/decoder.rs`). */
+export function storeQuestion(codec: string) {
+	const name = codecName(codec);
+	// Microsoft sells the HEVC one; the AV1 one is free.
+	const text = codec === 'h265' ? 'store.codecTextPaid' : 'store.codecText';
+	return { codec, title: t('store.codecTitle', { codec: name }), text: t(text, { codec: name }) };
+}
 
 // Known core connect errors arrive as raw English Rust strings (ConnError) — map them
 // to friendly copy IN THE ACTIVE UI LANGUAGE for the connect flash (substring match
@@ -448,8 +480,12 @@ export class SessionManager {
 		this.#deps = deps;
 		// The Connecting screen holds until the stream is REALLY up (first decoded
 		// frames — `play-ready`), so the user never lands on a black session.
-		onPlayReady((playId) => this.#activateByPlayId(playId));
+		onPlayReady((playId) => {
+			this.#clearHostError(playId);
+			this.#activateByPlayId(playId);
+		});
 		onPlayOptimizing((playId) => {
+			this.#clearHostError(playId);
 			this.sessions = this.sessions.map((s) => (s.playId === playId ? { ...s, optimizing: true } : s));
 		});
 		// The HOST's pushed identity (image + name) lands at stream start, keyed by play id —
@@ -485,13 +521,59 @@ export class SessionManager {
 			if (reason === 'hostSilent') this.connectErr = t('connErr.hostSilent');
 		});
 		onPlayStats((e) => {
-			if (!e.label.startsWith('!')) return;
 			const s = this.sessions.find((x) => x.playId === e.id);
 			if (!s || s.phase !== 'connecting') return;
-			this.connectErr = e.label.slice(1);
-			this.endSession(s.tabId);
+			const err = statsVideoError(e.label, t);
+			if (err === null) {
+				// The host streams again. Only the native renderer reports a first picture; the
+				// in-page player has nothing but these stats.
+				if (!s.native && !s.embedded && this.#hostErrors.has(e.id)) {
+					this.#clearHostError(e.id);
+					this.#activateByPlayId(e.id);
+				}
+				return;
+			}
+			const end = () => {
+				this.#clearHostError(e.id);
+				const still = this.sessions.find((x) => x.playId === e.id && x.phase === 'connecting');
+				if (!still) return;
+				this.connectErr = err;
+				this.endSession(still.tabId);
+			};
+			// "!@…" is the app's own, final one (no renderer, no decoder); the host's may pass.
+			if (e.label.startsWith('!@')) return end();
+			clearTimeout(this.#hostErrors.get(e.id));
+			this.#hostErrors.set(e.id, setTimeout(end, HOST_RETRY_GRACE_MS));
 		});
+		if (isTauri) {
+			import('@tauri-apps/api/event')
+				.then(({ listen, emit }) => {
+					void listen<CodecFallback>('play-codec-fallback', (e) => this.codecFallback(e.payload));
+					void listen<string[]>('store-codec-missing', (e) => {
+						const codec = nextStoreHint(e.payload, localStorage);
+						if (codec) void emit('store-codec-ask', storeQuestion(codec));
+					});
+				})
+				.catch(() => {});
+		}
 	}
+
+	/** Host stream errors of sessions still connecting (play id → the timer that ends them). */
+	#hostErrors = new Map<number, ReturnType<typeof setTimeout>>();
+
+	#clearHostError(playId: number) {
+		clearTimeout(this.#hostErrors.get(playId));
+		this.#hostErrors.delete(playId);
+	}
+
+	/** Rust moved a session to another codec because this computer does not decode the first: say
+	 * so on the picture and take the failed one out of the session's codec choice. */
+	codecFallback = ({ id, from, to }: CodecFallback) => {
+		const s = this.sessions.find((x) => x.playId === id);
+		if (!s) return;
+		if (s.hostCodecs) this.#patch(s.tabId, { hostCodecs: s.hostCodecs.filter((c) => c !== from) });
+		api.renderToast(id, t('session.codecFallback', { from: codecName(from), to: codecName(to) })).catch(() => {});
+	};
 
 	/** The machine goes to sleep (suspend, display off): every session it is viewing ends —
 	 * a connected session keeps the machine awake (its audio stream) and the host encoding —
@@ -760,7 +842,10 @@ export class SessionManager {
 			}
 			// Fallback only: native Windows sessions reveal on their own once the stream has
 			// settled (≤ ~8 s after the first frame), so this must not cut that short.
-			setTimeout(() => this.#activateByPlayId(pid), 14_000);
+			// Nor may it show an empty session while the host tries a failed start again.
+			setTimeout(() => {
+				if (!this.#hostErrors.has(pid)) this.#activateByPlayId(pid);
+			}, 14_000);
 			recordConnection(
 				target.id,
 				target.name,
@@ -987,7 +1072,9 @@ export class SessionManager {
 					api.tabPlayReady(pid)
 						.then((up) => up && this.#activateByPlayId(pid))
 						.catch(() => {});
-				setTimeout(() => this.#activateByPlayId(pid), 14_000);
+				setTimeout(() => {
+					if (!this.#hostErrors.has(pid)) this.#activateByPlayId(pid);
+				}, 14_000);
 			}
 		}
 		// Shown at once — over a shown split too (the group parks; its tab brings it back).
