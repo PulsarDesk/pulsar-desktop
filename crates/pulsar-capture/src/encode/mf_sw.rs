@@ -22,7 +22,8 @@
 //! work as in `mf.rs`. No reference invalidation: the client asks for a keyframe when its repair
 //! fails. [`limits`] bounds size and frame rate to what a CPU can keep up with.
 //!
-//! UNTESTED: written against the documented contract, no frame has been encoded with it yet.
+//! Run on Windows 11 x64 (Ryzen with Vega, 2026-12-22): 1080p30 and 762p60 hold their frame rate at
+//! 6-9 ms and 70-80 % of one core. The stream carries no colour description and no range flag.
 //!
 //! Knobs: `PULSAR_MF_SOFTWARE=0` (not offered), `PULSAR_MF_SW_CPU_CONVERT=1` (convert on the
 //! CPU), `PULSAR_MF_VBV_FRAMES`, `PULSAR_MF_RC`, `PULSAR_MF_QVS`, `PULSAR_IDR_SEC`.

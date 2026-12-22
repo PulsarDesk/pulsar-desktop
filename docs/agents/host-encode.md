@@ -2,7 +2,13 @@
 
 Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
-## Encoder order (2026-12-22, nothing of it run on hardware)
+## Encoder order (2026-12-22, run on one Windows host)
+
+Run on a Windows 11 host with the monitor on an AMD Vega and an RTX 3080, client = a test program
+that checks the stream: NVENC, then the Vega through Media Foundation, then software H.264, and the
+error that names H.264 when HEVC has nothing left (NVENC removed before the app started, and between
+the caps answer and the stream). Not run: "another GPU" through Media Foundation, Intel and
+Qualcomm hosts, a monitor on NVIDIA, and Linux and macOS.
 
 One rule on every OS: the GPU that shows the picture, then another GPU, then the CPU. Every step
 has to encode the codec the client decodes; the host never sends another codec by itself. The
@@ -545,7 +551,7 @@ Host column = what `auto` resolves to, in fallback order (each step falls back t
 | OS | GPU | Host encode (auto order) | Client decode (`pulsar-render`) |
 | --- | --- | --- | --- |
 | Windows x64 | NVIDIA | native NVENC SDK (DXGI or WGC, `path.rs`; a hybrid panel may pick the iGPU's MF encoder) → another GPU's MFT → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_nvenc` → libx264. H.264 / HEVC / AV1 (AV1 on RTX 40+); HDR10 (HEVC / AV1, monitor in HDR mode) and 4:4:4 (H.264 / HEVC) only on the native path. **Measured** (RTX 3080 Laptop) | Media Foundation, synchronous MFT on the default adapter. `hw` per codec = the MFT is D3D11-aware AND the adapter has the DXVA profile (`win/decode.rs::probe_json`). HEVC needs the HEVC Video Extensions, AV1 the AV1 Video Extension. **Measured**: the RTX 3080 Laptop + Vega box opens the Vega as default adapter → H.264/HEVC hw, AV1 software |
-| Windows x64 | AMD | native Media Foundation path (DXGI / WGC → VideoProcessor → AMD's MFT in-process, SDR 4:2:0; "Windows without NVENC" above) → another GPU's encoder → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_amf` (CPU bounce to NV12, SDR 4:2:0: HDR10 and 4:4:4 are native-NVENC only) → libx264. The native MF path never ran on AMD; only the hybrid box's Vega iGPU ran AMF (failover from a hung NVENC); a discrete-AMD-only host never ran | same MF probe; hw where the GPU has the DXVA profile |
+| Windows x64 | AMD | native Media Foundation path (DXGI / WGC → VideoProcessor → AMD's MFT in-process, SDR 4:2:0; "Windows without NVENC" above) → another GPU's encoder → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_amf` (CPU bounce to NV12, SDR 4:2:0: HDR10 and 4:4:4 are native-NVENC only) → libx264. The native MF path ran on the hybrid box's Vega iGPU (H.264 and HEVC, 1080p60, 2026-12-22; the driver leaves the BT.709 matrix out of the VUI); a discrete-AMD-only host never ran | same MF probe; hw where the GPU has the DXVA profile |
 | Windows x64 | Intel | native Media Foundation path (Intel's MFT, SDR 4:2:0) → another GPU's encoder → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `*_qsv` (fully on GPU, SDR 4:2:0) → libx264. Never run on hardware | same MF probe |
 | Windows ARM64 | Qualcomm Adreno | native Media Foundation path (Qualcomm MFT in-process, SDR 4:2:0, LTR loss recovery; measured headless, untested in a real session) → software MFT (H.264) → an installed ffmpeg: `ddagrab` + `h264_mf` / `hevc_mf` (Qualcomm MFT; NV12 CPU bounce, SDR 4:2:0) → libx264. **Measured**: the Snapdragon laptop has been a daily host + client since 2026-11-07 (on the ffmpeg CLI) | MF: **measured** H.264/HEVC hw (DXVA); AV1 not available (no AV1 MFT installed) |
 | macOS | Apple silicon / Intel | native ScreenCaptureKit (a display or one window) → VideoToolbox (H.264/HEVC) → an installed ffmpeg: `avfoundation` + `*_videotoolbox` → libx264; AV1 = software SVT-AV1 via ffmpeg only. Never run on hardware | VideoToolbox; `--probe` asks `VTIsHardwareDecodeSupported` (`mac/decode.rs`): H.264/HEVC always ok (hw or not), AV1 only in hardware (M3+). Never run on hardware |
