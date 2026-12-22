@@ -348,7 +348,7 @@ export const api = {
 	setStreamSettings: (cfg: Record<string, unknown>) =>
 		invoke<void>('set_stream_settings', { cfg }),
 	/**
-	 * Client: connect to a host, open its video (ffplay window), and optionally
+	 * Client: connect to a host, open its video (native renderer), and optionally
 	 * stream local controller input — over one session held open until stopStream.
 	 * Returns the transport used (`direct`/`relay`).
 	 *
@@ -461,7 +461,7 @@ export const api = {
 		invoke<void>('set_play_quality', { id, quality }),
 	/** Toggle Moonlight-style frame pacing on the native renderer (pulsar-render on
 	 * Windows, Linux and macOS; client-local, no host re-encode). No-op when only the
-	 * mpv/ffplay fallback runs. */
+	 * mpv fallback runs. */
 	setFramePacing: (id: number, on: boolean) => invoke<void>('set_frame_pacing', { id, on }),
 	/** Toggle the always-on mini stats HUD on the native renderer (persisted in ui). */
 	setStatsHud: (id: number, on: boolean) => invoke<void>('set_stats_hud', { id, on }),

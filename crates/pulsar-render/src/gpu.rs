@@ -46,6 +46,7 @@ type QueryDeviceString = unsafe extern "C" fn(*mut c_void, i32) -> *const libc::
 static GPU: OnceLock<DisplayGpu> = OnceLock::new();
 
 /// The display GPU if detection already ran (never triggers it).
+#[cfg_attr(not(feature = "libav"), allow(dead_code))]
 pub fn known() -> Option<&'static DisplayGpu> {
 	GPU.get()
 }

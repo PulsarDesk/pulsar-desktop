@@ -89,10 +89,11 @@ if [ -n "${PULSAR_UPDATER_ENDPOINT:-}" ]; then
 	'
 fi
 cargo build --release -p pulsar-render
-# The bundle ships the renderer and an ffmpeg next to the app (tauri.linux.conf.json).
+# The bundle ships the renderer next to the app (tauri.linux.conf.json). No ffmpeg: the app
+# uses the system one (the board image installs the PPA's; the .deb recommends it) only as a
+# fallback.
 mkdir -p src-tauri/resources
 cp target/release/pulsar-render src-tauri/resources/pulsar-render
-cp "$(command -v ffmpeg)" src-tauri/resources/ffmpeg
 if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
 	bun run tauri build --bundles deb
 else

@@ -56,7 +56,7 @@ pulsar-desktop/
     lib/screens/          #   Home, Devices, Settings/(4 tabs), Connecting, Session/,
                           #     Gaming/(6 comps), Games/, Approve, Connections,
                           #     FilesWindow, HostChat
-  scripts/                # fetch-ffmpeg.mjs, fetch-drivers.mjs, fetch-player.mjs,
+  scripts/                # fetch-drivers.mjs, fetch-ffmpeg.mjs (dev/tests only),
                           #   gen-update-manifest.mjs, bump-version.mjs,
                           #   rkmpp/ (Rockchip renderer variant for linux-arm64)
 ```

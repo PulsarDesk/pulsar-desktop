@@ -1,8 +1,8 @@
 //! Windows Firewall rules for the installed programs, through ONE UAC prompt.
 //!
 //! The app itself does the work (`pulsar.exe --firewall-setup` / `--firewall-remove`, see the
-//! app's firewall.rs): one inbound allow rule per shipped program (pulsar, pulsar-render,
-//! ffmpeg, ffplay), named "Pulsar (<file>)". The installer only checks whether they are already
+//! app's firewall.rs): one inbound allow rule per shipped program (pulsar, pulsar-render, and
+//! ffmpeg when one is bundled), named "Pulsar (<file>)". The installer only checks whether they are already
 //! there (reading rules needs no elevation) and runs the app elevated when they are not, so a
 //! fresh install asks once instead of Windows asking once per program on first use.
 //! Never fatal: declined → Windows asks per program as before.

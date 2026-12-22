@@ -58,7 +58,6 @@ jobs:
         shell: bash
         run: |
           bun install --frozen-lockfile && bun run build
-          bun scripts/fetch-ffmpeg.mjs
           cargo build --locked -p pulsar-render
           mkdir -p src-tauri/resources && cp target/debug/pulsar-render src-tauri/resources/pulsar-render
       - name: libav tests one at a time, under gdb for a backtrace

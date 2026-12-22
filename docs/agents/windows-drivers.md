@@ -81,7 +81,8 @@ and `client` are `fixed`, `vcredist` is kept because `usbip.exe` needs the VC++ 
   into the setup payload.
 
 **Windows Firewall (both installers):** Windows asks "allow access?" once per program that
-listens (pulsar, pulsar-render, ffmpeg, ffplay). Instead the app adds one inbound allow rule
+listens (pulsar, pulsar-render, and an ffmpeg if one is bundled — releases no longer ship
+ffmpeg or ffplay; `--firewall-remove` still deletes an old `ffplay.exe` rule). Instead the app adds one inbound allow rule
 per program, named `Pulsar (<file>)` and scoped to its path: `pulsar.exe --firewall-setup` /
 `--firewall-remove` (`src-tauri/src/firewall.rs`, needs elevation). NSIS runs them in its
 post-install / pre-uninstall hooks (already elevated). pulsar-setup checks the rule
@@ -109,6 +110,11 @@ before `install()` the frontend calls `launch_update_window`, which copies
 build runs in the same session. If the installer never starts (UAC declined) or the app
 does not come back, it offers "Pulsar'ı aç", which passes `--update-failed` so the stale
 update marker does not block the launch. CI builds it in the "Build update window" step.
+Leftovers: the NSIS post-install hook deletes files older releases shipped (`resources\ffmpeg.exe`,
+`resources\ffplay.exe`) and `pulsar.old-*.exe`; at every start the app itself deletes
+`pulsar.old-*` / `*.old` exes and `ffplay.exe` next to it (`update_guard::remove_install_leftovers`,
+best effort, never the running exe; needs write access, so a non-elevated start in Program Files
+leaves them for the next elevated one).
 A local full `tauri build` needs it too:
 `cargo build --release -p pulsar-setup && cp target/release/pulsar-setup.exe src-tauri/resources/pulsar-update.exe`.
 Mock run for screenshots: `pulsar-setup --updating 0.0.0 --mock-updating`.

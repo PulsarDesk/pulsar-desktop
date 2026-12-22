@@ -6,7 +6,18 @@
 //! Desktop GPUs take the same road when the decoder sits on the display GPU: VAAPI's
 //! two-layer NV12 dmabuf as two TEXTURE_2D EGLImages, CUDA frames via CUDA↔GL interop.
 
+// The decode backend (Cargo features): `libav` = libavcodec in this file (+ decode.rs), else
+// GStreamer (`video_gst.rs`, a child module so it shares the mailbox / flags below). Both hand
+// the presenter the same frame shapes; without libav `avshim` provides them.
+#[cfg(feature = "libav")]
 use ffmpeg_sys_next as ff;
+#[cfg(not(feature = "libav"))]
+use crate::avshim as ff;
+#[cfg(not(feature = "libav"))]
+#[path = "video_gst.rs"]
+mod gst_backend;
+#[cfg(not(feature = "libav"))]
+use gst_backend::decode_once;
 use std::collections::VecDeque;
 use std::ffi::{c_void, CString};
 use std::os::raw::c_int;
@@ -151,6 +162,7 @@ pub fn hold_for_ms(ms: u64) {
 	}
 }
 
+#[cfg(feature = "libav")]
 /// `max_delay` to open the demuxer with: the env pin, else the app-derived value if it
 /// already arrived, else 100 ms (the pre-Phase-0 default; LAN-sized).
 fn open_max_delay_us() -> u64 {
@@ -198,6 +210,7 @@ pub fn request_reopen(sdp_path: &str) {
 	SWITCH_DEADLINE_MS.store(mono_ms() + SWITCH_TIMEOUT_MS, Ordering::Relaxed);
 }
 
+#[cfg(feature = "libav")]
 /// libav interrupt callback: abort a blocked demuxer read on stop/reopen, or once a switch
 /// has waited past its deadline, so the decode loop can't hang waiting for packets that will
 /// never come (e.g. the host already switched codecs / monitors and the new RTP flow stayed
@@ -348,6 +361,7 @@ pub fn set_pace_ceiling(n: usize) {
 /// (incl. the PQ transfer tag) kept, so the presenter's tone-mapping programs take it. The
 /// code values stay PQ; only the precision drops (the GL upload path is 8-bit). Null when the
 /// format is neither or allocation fails.
+#[cfg(feature = "libav")]
 pub(crate) unsafe fn ten_bit_to_8(src: *const ff::AVFrame) -> *mut ff::AVFrame {
 	use ff::AVPixelFormat::*;
 	let f = (*src).format;
@@ -390,10 +404,12 @@ pub(crate) unsafe fn ten_bit_to_8(src: *const ff::AVFrame) -> *mut ff::AVFrame {
 	dst
 }
 
+#[cfg(feature = "libav")]
 pub fn is_displayable_sw(f: c_int) -> bool {
 	is_planar_yuv(f) || f == ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int
 }
 
+#[cfg(feature = "libav")]
 /// Planar 8-bit YUV formats the software presenter can upload (3 separate planes; the
 /// chroma plane size is derived per format in `Presenter::draw`). A High-4:4:4 stream
 /// (e.g. a host that forgot to pin 4:2:0) offers ONLY yuv444p here — rejecting it is a
@@ -513,6 +529,7 @@ pub fn start_decode(sdp_path: &str) {
 	});
 }
 
+#[cfg(feature = "libav")]
 /// Where a decode pass gets its compressed video from.
 enum Source {
 	/// libavformat's RTP/SDP demux on the loopback UDP port (`PULSAR_LINUX_DEMUX=ffmpeg`, or
@@ -524,6 +541,7 @@ enum Source {
 	Rtp(RtpFeed),
 }
 
+#[cfg(feature = "libav")]
 /// Outcome of one [`Source::read`].
 enum Read {
 	/// `pkt` holds a video packet.
@@ -553,6 +571,7 @@ const AU_QCAP: usize = 32;
 /// from it there asked an intra-refreshed stream for a keyframe it otherwise never needs.
 const AU_HARD_CAP: usize = 64;
 
+#[cfg(feature = "libav")]
 struct RtpFeed {
 	par: *mut ff::AVCodecParameters,
 	q: std::sync::Arc<AuQueue>,
@@ -563,6 +582,7 @@ struct RtpFeed {
 	last_ts: Option<u32>,
 }
 
+#[cfg(feature = "libav")]
 impl Source {
 	unsafe fn par(&self) -> *const ff::AVCodecParameters {
 		match self {
@@ -640,6 +660,7 @@ impl Source {
 	}
 }
 
+#[cfg(feature = "libav")]
 /// The decode source for `sdp`: the Rust RTP path when the app named a Unix video socket in
 /// the SDP (the Linux default), else libavformat's demux. None = could not open (logged).
 unsafe fn open_source(sdp: &CString) -> Option<Source> {
@@ -656,9 +677,9 @@ unsafe fn open_source(sdp: &CString) -> Option<Source> {
 
 /// Start the Rust RTP receive thread on the app's Unix video socket `name` (see
 /// `stream::rtp::recv_loop_unix`); the codec comes from the SDP's rtpmap.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "libav"))]
 unsafe fn open_rtp(path: &str, name: &str) -> Option<Source> {
-	use crate::stream::{rtp, Codec};
+	use crate::stream::Codec;
 	let codec = match crate::stream::parse_sdp(path) {
 		Ok((_, c)) => c,
 		Err(e) => {
@@ -676,6 +697,21 @@ unsafe fn open_rtp(path: &str, name: &str) -> Option<Source> {
 		Codec::H265 => ff::AVCodecID::AV_CODEC_ID_HEVC,
 		Codec::Av1 => ff::AVCodecID::AV_CODEC_ID_AV1,
 	};
+	let (q, stop, thread) = spawn_rtp_feed(name, codec);
+	Some(Source::Rtp(RtpFeed { par, q, stop, thread, pts: 0, last_ts: None }))
+}
+
+/// Start the Rust RTP receive thread on the app's Unix video socket `name` (see
+/// `stream::rtp::recv_loop_unix`): access units of `codec` land in the returned queue, bounded
+/// by the Windows overflow rule; a lost reference asks the app for an IDR / reports the hole for
+/// RFI. Shared by both decode backends (libav `open_rtp`, GStreamer `video_gst.rs`). Set the
+/// flag and join the handle to stop it.
+#[cfg(target_os = "linux")]
+fn spawn_rtp_feed(
+	name: &str,
+	codec: crate::stream::Codec,
+) -> (std::sync::Arc<AuQueue>, std::sync::Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>) {
+	use crate::stream::rtp;
 	let q = std::sync::Arc::new(AuQueue { q: Mutex::new(VecDeque::new()), cv: std::sync::Condvar::new() });
 	let stop = std::sync::Arc::new(AtomicBool::new(false));
 	let (q2, stop2, name) = (q.clone(), stop.clone(), name.to_string());
@@ -737,9 +773,10 @@ unsafe fn open_rtp(path: &str, name: &str) -> Option<Source> {
 			);
 		})
 		.ok();
-	Some(Source::Rtp(RtpFeed { par, q, stop, thread, pts: 0, last_ts: None }))
+	(q, stop, thread)
 }
 
+#[cfg(feature = "libav")]
 /// Open libavformat's RTP/SDP demuxer on `sdp` (the pre-Unix-socket path).
 unsafe fn open_demux(sdp: &CString) -> Option<Source> {
 	{
@@ -909,6 +946,7 @@ unsafe fn open_demux(sdp: &CString) -> Option<Source> {
 	}
 }
 
+#[cfg(feature = "libav")]
 /// One decode pass over `sdp` — runs until stop, reopen, EOF or a fatal error. (The body of
 /// the old inline decode thread; extracted so a live reopen can run it again on a new SDP.)
 unsafe fn decode_once(sdp: &CString) {
@@ -1364,6 +1402,7 @@ unsafe fn decode_once(sdp: &CString) {
 	}
 }
 
+#[cfg(feature = "libav")]
 /// `chroma_format_idc` of the SPS the keyframe in `pkt` carries (H.264 / HEVC Annex-B; 3 =
 /// 4:4:4). `None`: no in-band SPS (e.g. `PULSAR_LINUX_DEMUX=ffmpeg` keeps it in the SDP), AV1.
 unsafe fn keyframe_chroma(codec_id: ff::AVCodecID, pkt: *const ff::AVPacket) -> Option<u32> {
@@ -1379,6 +1418,7 @@ unsafe fn keyframe_chroma(codec_id: ff::AVCodecID, pkt: *const ff::AVPacket) -> 
 	crate::stream::chroma::au_chroma_format(codec, data)
 }
 
+#[cfg(feature = "libav")]
 /// Allocate + open a codec context for `sel` on the stream parameters `par` (the decoder the
 /// tier walk picked). Null on failure (the failure is already logged). Shared by the initial
 /// open and the runtime zero-output fallback so both configure the context identically.
@@ -1426,6 +1466,7 @@ unsafe fn open_decoder(
 	dc
 }
 
+#[cfg(feature = "libav")]
 /// Tell the app (stdout) and the HUD which decoder is REALLY in use — the UI shows it
 /// read-only; there is no decoder picker, selection is always automatic.
 fn announce_decoder(sel: &crate::decode::Selected) {
@@ -2669,7 +2710,7 @@ fn bytemuck_cast(f: &[f32]) -> &[u8] {
 	unsafe { std::slice::from_raw_parts(f.as_ptr() as *const u8, f.len() * 4) }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "libav"))]
 mod hdr_tests {
 	use super::*;
 

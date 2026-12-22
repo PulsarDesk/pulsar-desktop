@@ -300,7 +300,8 @@ fn mics(app: &AppHandle, key: CallKey, on: bool) {
 				let _ = tx.try_send(DataMsg::AudioEnd);
 				return;
 			}
-			match crate::mic_capture::start(tx, crate::process::ffmpeg_bin(app), None) {
+			let ffmpeg = crate::process::ffmpeg_available(app).then(|| crate::process::ffmpeg_bin(app));
+			match crate::mic_capture::start(tx, ffmpeg, None) {
 				Ok(mic) => with_calls(|m| m.entry(key).or_default().host_mic = Some(mic)),
 				Err(e) => tracing::warn!(?key, "call: host mic failed to start: {e}"),
 			}
@@ -369,7 +370,9 @@ pub(crate) fn call_states(app: AppHandle) -> Vec<CallState> {
 /// Settings: the ringtone choice (`ui.ringtone` / `ui.ringtonePath`).
 #[tauri::command]
 pub(crate) fn set_ringtone(app: AppHandle, tone: String, path: String) {
-	crate::ringtone::set(&tone, &path, crate::process::ffmpeg_bin(&app));
+	// The ffmpeg CLI only as a fallback for formats the native decoder lacks, when there is one.
+	let ffmpeg = crate::process::ffmpeg_available(&app).then(|| crate::process::ffmpeg_bin(&app));
+	crate::ringtone::set(&tone, &path, ffmpeg);
 }
 
 /// Settings: pick a custom ringtone file (`None` = cancelled).

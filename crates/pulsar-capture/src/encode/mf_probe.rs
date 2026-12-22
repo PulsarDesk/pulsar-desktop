@@ -114,27 +114,95 @@ pub(crate) unsafe fn mft_for_vendor(mfts: Vec<HwMft>, vendor: u32, only_gpu: boo
 }
 
 /// The codecs a non-NVIDIA display GPU of this machine encodes through Media Foundation
-/// (H.264 / HEVC / AV1; NVIDIA's own MFT is left to NVENC). Cached for the process.
+/// (H.264 / HEVC / AV1; NVIDIA's own MFT is left to NVENC): the union of [`mf_vendor_codecs`].
+/// Cached for the process.
 pub fn mf_codecs() -> &'static [Codec] {
 	use std::sync::OnceLock;
 	static CACHE: OnceLock<Vec<Codec>> = OnceLock::new();
+	CACHE.get_or_init(|| {
+		[Codec::H264, Codec::H265, Codec::Av1]
+			.into_iter()
+			.filter(|c| mf_vendor_codecs().iter().any(|(_, cs)| cs.contains(c)))
+			.collect()
+	})
+}
+
+/// Per hardware adapter vendor (DXGI vendor id: `0x1002` AMD, `0x8086` Intel, `0x4D4F4351`
+/// Qualcomm, …; NVIDIA left out — NVENC serves it), the codecs its Media Foundation encoder
+/// takes: the MFT the native path would pick for that vendor (`mft_for_vendor`) is activated
+/// and must accept an 8-bit output type and an NV12 input type, as `MfEncoder::new` sets them.
+/// This is the host's encode-caps probe for the MF family (it replaced the ffmpeg one-frame
+/// `h264_mf` / `*_amf` / `*_qsv` probes). Cached for the process.
+pub fn mf_vendor_codecs() -> &'static [(u32, Vec<Codec>)] {
+	use std::sync::OnceLock;
+	static CACHE: OnceLock<Vec<(u32, Vec<Codec>)>> = OnceLock::new();
 	CACHE.get_or_init(|| unsafe {
 		let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
 		if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
 			return Vec::new();
 		}
-		let vendors: Vec<u32> = hardware_vendors().into_iter().filter(|v| *v != 0x10DE).collect();
-		let only = hardware_vendors().len() == 1;
+		let all = hardware_vendors();
+		let only = all.len() == 1;
 		let mut out = Vec::new();
-		for codec in [Codec::H264, Codec::H265, Codec::Av1] {
-			if vendors.iter().any(|&ven| mft_for_vendor(hardware_mfts(codec), ven, only).is_some()) {
-				out.push(codec);
+		for ven in all.into_iter().filter(|v| *v != 0x10DE) {
+			let mut codecs = Vec::new();
+			for codec in [Codec::H264, Codec::H265, Codec::Av1] {
+				let Some(m) = mft_for_vendor(hardware_mfts(codec), ven, only) else { continue };
+				match sdr_types(&m, codec) {
+					Ok(()) => codecs.push(codec),
+					Err(e) => super::cap_dbg(&format!("mf: {codec:?} on {ven:04X} refused ({}: {e})", m.name)),
+				}
+				let _ = m.activate.ShutdownObject();
 			}
+			out.push((ven, codecs));
 		}
 		let _ = MFShutdown();
-		super::cap_dbg(&format!("mf_codecs: {out:?} (adapters {vendors:04X?})"));
+		super::cap_dbg(&format!("mf_vendor_codecs: {out:04X?}"));
 		out
 	})
+}
+
+/// An 8-bit 4:2:0 output type of `codec` + an NV12 input type on a fresh instance of `m` (shut
+/// down after): the type negotiation `MfEncoder::new` does, without a device or a frame.
+unsafe fn sdr_types(m: &HwMft, codec: Codec) -> Result<(), String> {
+	let t: IMFTransform = m.activate.ActivateObject().map_err(|e| format!("activate: {e}"))?;
+	if let Ok(a) = t.GetAttributes() {
+		let _ = a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+	}
+	let r = (|| -> Result<(), String> {
+		let (w, h, fps) = (1920u32, 1080u32, 60u32);
+		let pack = |hi: u32, lo: u32| ((hi as u64) << 32) | lo as u64;
+		let out = MFCreateMediaType().map_err(|e| e.to_string())?;
+		out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+		out.SetGUID(&MF_MT_SUBTYPE, &subtype(codec)).map_err(|e| e.to_string())?;
+		out.SetUINT32(&MF_MT_AVG_BITRATE, 10_000_000).map_err(|e| e.to_string())?;
+		out.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)).map_err(|e| e.to_string())?;
+		out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1)).map_err(|e| e.to_string())?;
+		out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1)).map_err(|e| e.to_string())?;
+		out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
+		match codec {
+			Codec::H264 => {
+				let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+			}
+			Codec::H265 => {
+				let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32);
+			}
+			Codec::Av1 => {}
+		}
+		t.SetOutputType(0, &out, 0).map_err(|e| format!("output type: {e}"))?;
+		let inp = MFCreateMediaType().map_err(|e| e.to_string())?;
+		inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+		inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.to_string())?;
+		inp.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)).map_err(|e| e.to_string())?;
+		inp.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1)).map_err(|e| e.to_string())?;
+		inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
+		t.SetInputType(0, &inp, 0).map_err(|e| format!("NV12 input type: {e}"))?;
+		Ok(())
+	})();
+	if let Ok(s) = t.cast::<IMFShutdown>() {
+		let _ = s.Shutdown();
+	}
+	r
 }
 
 /// Whether a non-NVIDIA display GPU of this machine encodes HEVC Main10 from P010 through Media
@@ -319,6 +387,19 @@ unsafe fn attr_string(a: &IMFActivate, key: &windows::core::GUID) -> Option<Stri
 #[cfg(test)]
 mod tests {
 	use super::vendor_matches;
+
+	/// This machine's MF encode caps (printed): every vendor's codecs, and `mf_codecs` = their union.
+	#[test]
+	fn vendor_codecs_report() {
+		let v = super::mf_vendor_codecs();
+		eprintln!("mf_vendor_codecs: {v:04X?}");
+		for c in super::mf_codecs() {
+			assert!(v.iter().any(|(_, cs)| cs.contains(c)));
+		}
+		for (_, cs) in v {
+			assert!(cs.iter().all(|c| super::mf_codecs().contains(c)));
+		}
+	}
 
 	#[test]
 	fn vendor_attribute_matching() {

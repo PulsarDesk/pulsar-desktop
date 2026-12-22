@@ -483,8 +483,8 @@ pub(crate) async fn start_remote_play(
 	// only when its audio policy says transmit (game mode always does).
 	let audio_port = view.audio_port;
 
-	// Native external player (opt-in): a hardware-decoded fullscreen player (ffplay on
-	// Windows, mpv on Linux/macOS) fed by its own RTP port + SDP, instead of the in-webview
+	// Native external player (opt-in): a hardware-decoded fullscreen player (mpv on
+	// Linux/macOS) fed by its own RTP port + SDP, instead of the in-webview
 	// WebCodecs canvas; the host then streams video to that port. The DEFAULT is the
 	// embedded webview canvas â€” on Windows WebView2 WebCodecs is GPU-accelerated, and on
 	// Linux WebKitGTK's WebCodecs hardware-decodes via the installed GStreamer decoder
@@ -494,13 +494,14 @@ pub(crate) async fn start_remote_play(
 	let id = state.next_play.fetch_add(1, Ordering::SeqCst);
 	// Settings â†’ "Optimize the stream before showing it" (Windows native renderer).
 	let pre_optimize = cfg!(windows) && state.config.lock().unwrap().pre_optimize_stream;
+	#[allow(unused_mut)] // assigned only by the Linux/macOS mpv / vidsink paths
 	let mut native_child: Option<Child> = None;
 	let mut video_port = media_port;
 	#[allow(unused_mut)]
 	let mut single_surface = false;
 	// JSON-IPC socket for the embedded `--wid` mpv child (Faz 3 pause + Faz 4 stats share
 	// ONE deterministic per-id path). Set only when that mpv child is actually spawned;
-	// stays None for Windows ffplay and the single-surface renderer.
+	// stays None on Windows and for the single-surface renderer.
 	#[allow(unused_mut)]
 	let mut mpv_ipc_sock: Option<PathBuf> = None;
 	// Faz 3 overlay: SDP + window id so set_overlay can kill+respawn the `--wid` mpv child
@@ -546,7 +547,7 @@ pub(crate) async fn start_remote_play(
 	// All platforms render natively now (Moonlight-style, NO webview video â€” it was too slow).
 	// Linux: pulsar-render (rkmpp). Windows: pulsar-render (Media Foundation + D3D11, embedded).
 	// macOS: pulsar-render too (VideoToolbox decode + Metal, in a panel kept over the window;
-	// mpv / ffplay only when it fails to start).
+	// a system mpv only when it fails to start).
 	let use_native = true;
 	if use_native {
 		// TODO(port-toctou): free_udp_port() binds an ephemeral UDP port, reads it, and
@@ -558,20 +559,20 @@ pub(crate) async fn start_remote_play(
 		if let Some(vport) = native_view::free_udp_port() {
 			match native_view::write_sdp(vport, &codec) {
 				Ok(sdp) => {
-					// Track for teardown on every platform (Windows ffplay/render path
+					// Track for teardown on every platform (the Windows render path
 					// below never stores `mpv_sdp`, so this is the only handle to it).
 					sdp_files.lock().unwrap().push(sdp.clone());
 					#[cfg(any(windows, target_os = "macos"))]
 					{
 						// macOS uses the same path: `pulsar-render` decodes with VideoToolbox and
 						// presents with Metal in a panel it keeps over this window (`--wid` = the
-						// window's windowNumber, see process::window_hwnd). mpv / ffplay are only
+						// window's windowNumber, see process::window_hwnd). A system mpv is only
 						// the fallback when it can't start.
 						// DEFAULT Windows renderer: `pulsar-render` â€” Media Foundation HW decode +
 						// D3D11 present in a CHILD HWND of the app window (`--wid`), replacing the
 						// webview WebCodecs path (too slow). stdout: `vidsink-fps â€¦`/`ov â€¦`; stdin:
-						// `stat â€¦`/`pace 0|1`. Falls back to ffplay (separate window) if the binary
-						// is missing. Embedding needs the Tauri window's HWND.
+						// `stat â€¦`/`pace 0|1`. Without it there is no video: the
+						// session shows `session.rendererFailed`. Embedding needs the Tauri window's HWND.
 						let hwnd = process::window_hwnd(&app);
 						let pace_default = std::env::var("PULSAR_PACE")
 							.map(|v| v == "1" || v == "on" || v == "true")
@@ -657,22 +658,25 @@ pub(crate) async fn start_remote_play(
 								render_seed.lock().unwrap().audio = Some((true, game_mode, false));
 							}
 						} else {
+							// Windows has no other renderer: say so as
+							// the session's video error ("!" on `host-stats`; "!@<key>" = an i18n key the UI
+							// translates, see media.svelte.ts) rather than leaving a silent black session.
+							// The overlay + control channel still come up, so this is degraded-not-fatal.
 							#[cfg(windows)]
 							{
-								if let Some(c) = native_view::spawn_ffplay(&process::ffplay_bin(&app), &sdp) {
-									// Fallback: separate fullscreen ffplay window.
-									tracing::warn!(pid = c.id(), port = vport, "pulsar-render failed, ffplay fallback window");
-									native_child = Some(c);
-									video_port = vport;
-								} else {
-									tracing::error!("both pulsar-render and ffplay failed to spawn - no video renderer");
-								}
+								tracing::error!("the built-in renderer (pulsar-render) failed to start - video unavailable");
+								let _ = app.emit(
+									"host-stats",
+									crate::events::PlayStats {
+										id,
+										label: "!@session.rendererFailed".to_string(),
+									},
+								);
 							}
 							#[cfg(target_os = "macos")]
 							{
-								// Fallback: the mpv child (VideoToolbox, its own window), else the
-								// bundled ffplay (software decode).
-								tracing::warn!(port = vport, "macOS: pulsar-render failed, mpv / ffplay fallback window");
+								// Fallback: a system-installed mpv child (VideoToolbox, its own window).
+								tracing::warn!(port = vport, "macOS: pulsar-render failed, mpv fallback window");
 								let ipc = std::env::temp_dir().join(format!("pulsar-mpv-{id}.sock"));
 								match native_view::spawn_mpv(&sdp, None, &ipc) {
 									Some(c) => {
@@ -684,42 +688,21 @@ pub(crate) async fn start_remote_play(
 									// mpv missing/unrunnable used to be SILENTLY swallowed (the old
 									// `Err(_) => {}`), leaving the user on a black session with no idea why.
 									// Surface it now: a clear `tracing::error` AND a translated video error on
-									// `host-stats` (below). The session still proceeds — the overlay below +
-									// the control channel come up; only the video is missing — so this is a
+									// `host-stats` ("!@<key>" = an i18n key the UI translates, see
+									// media.svelte.ts). The session still proceeds — the overlay + the control
+									// channel come up; only the video is missing — so this is a
 									// degraded-not-fatal notice, NOT a `play-ended` teardown.
 									None => {
-										// No mpv: fall back to the BUNDLED ffplay (software decode, its own
-										// window) so a fresh Mac shows video with nothing installed. mpv stays
-										// the preferred player (VideoToolbox zero-copy) whenever it is present.
-										let ffplay = process::ffplay_bin(&app);
-										match native_view::spawn_ffplay(&ffplay, &sdp) {
-											Some(c) => {
-												tracing::warn!(
-													pid = c.id(),
-													port = vport,
-													"macOS: mpv unavailable — bundled ffplay renders the video (software decode)"
-												);
-												native_child = Some(c);
-												video_port = vport;
-											}
-											None => {
-												// pulsar-render, mpv and the bundled ffplay all failed. Say so as the
-												// session's video error ("!" on `host-stats`; "!@<key>" = an i18n key
-												// the UI translates, see media.svelte.ts) rather than leaving a
-												// silent black session; the overlay + control channel still come up,
-												// so this is degraded-not-fatal.
-												tracing::error!(
-													"macOS: the built-in renderer (pulsar-render) failed to start and neither mpv nor the bundled ffplay could be spawned — video unavailable"
-												);
-												let _ = app.emit(
-													"host-stats",
-													crate::events::PlayStats {
-														id,
-														label: "!@session.rendererFailed".to_string(),
-													},
-												);
-											}
-										}
+										tracing::error!(
+											"macOS: the built-in renderer (pulsar-render) failed to start and mpv could not be spawned — video unavailable"
+										);
+										let _ = app.emit(
+											"host-stats",
+											crate::events::PlayStats {
+												id,
+												label: "!@session.rendererFailed".to_string(),
+											},
+										);
 									}
 								}
 							}
@@ -1362,7 +1345,7 @@ pub(crate) async fn start_remote_play(
 	// conceals the lost reference). Windows and macOS heal a loss by reference-frame
 	// invalidation instead (`host_rfi`, with pulsar-render; the 2026-11-08 IR attempt on Windows
 	// overflowed the AU queue — see stream/rtp.rs IR_MODE); their flip is the short GOP, which an
-	// RFI host absorbs, and only the mpv / ffplay fallback (no RFI) really gets one. On Linux the
+	// RFI host absorbs, and only the mpv fallback (no RFI) really gets one. On Linux the
 	// controller's intra-refresh flip becomes the short GOP while RFI reaches the current codec
 	// (`hold.rs` `flip_recovery`, re-derived on a codec switch): a flip to intra refresh turns
 	// RFI off (`rfi 0`) while a host that cannot start a rolling intra wave mid-session keeps its
@@ -2391,7 +2374,7 @@ pub(crate) async fn start_remote_play(
 			running,
 			restream_tx,
 			codecs: allowed.clone(),
-			ffplay: native_child,
+			player: native_child,
 			audio_native,
 			mpv_ipc: mpv_ipc_sock,
 			sdp_files,
@@ -2564,11 +2547,11 @@ pub(crate) async fn stop_stream(
 		play.viewer.stop();
 		// Stops the capture thread (and a fallback recorder process) and waits for it.
 		drop(play.mic.lock().unwrap().take());
-		// Close the ffplay fallback renderer (Windows/Linux mpv-fallback), if any. GRACEFUL
+		// Close the external player (Linux/macOS mpv fallback, Linux vidsink), if any. GRACEFUL
 		// (SIGTERM-first, see stop_render_child) â€” kills a separate window process cleanly.
 		// The pulsar-render child is handled separately below (Linux: kept resident).
 		// Fire-and-forget: teardown does not need to complete before stop_stream returns.
-		if let Some(child) = play.ffplay.take() {
+		if let Some(child) = play.player.take() {
 			stop_render_child_blocking(child);
 		}
 		// Linux `pulsar-render` (embedded `--wid` renderer): keep it RESIDENT between sessions
@@ -2652,8 +2635,8 @@ pub(crate) async fn stop_stream(
 			// If the child was dead, resident_container_kept stays false â†’ the container is
 			// destroyed below (it will be re-created on the next fresh spawn).
 		}
-		// Non-Linux (Windows/macOS) or mpv/ffplay fallback on Linux (render_child is None
-		// there; the ffplay child is handled via play.ffplay above):
+		// Non-Linux (Windows/macOS) or the mpv fallback on Linux (render_child is None
+		// there; the mpv child is handled via play.player above):
 		// Fire-and-forget: teardown does not need to complete before stop_stream returns.
 		#[cfg(not(all(unix, not(target_os = "macos"))))]
 		if let Some(child) = play.render_child.take() {
@@ -2878,7 +2861,7 @@ mod hdr_tests {
 /// part — pulsar-render (`pulsar_render`; its `stream/rtp.rs` reports a hole as `vidsink-rfi` and
 /// resumes at the recovery tag), on Linux only through its Rust RTP path (`rust_rtp`: the app's
 /// Unix video socket; `PULSAR_LINUX_DEMUX=ffmpeg` = libavformat's demux, which does neither). An
-/// mpv / ffplay fallback never reports a hole, and the app skips the keyframe request on an
+/// mpv fallback never reports a hole, and the app skips the keyframe request on an
 /// unrepaired loss when RFI is on (`hold.rs` `rfi_reach`) — such a session must not ask for RFI.
 /// `env` = `PULSAR_RFI` (`0` keeps the keyframe recovery, A/B).
 fn rfi_client(host_cap: bool, pulsar_render: bool, linux: bool, rust_rtp: bool, env: Option<&str>) -> bool {
@@ -2900,7 +2883,7 @@ mod rfi_tests {
 	#[test]
 	fn no_rfi_without_the_renderer_side_or_the_host() {
 		assert!(!rfi_client(false, true, false, false, None), "host without FEAT_RFI");
-		assert!(!rfi_client(true, false, false, false, None), "mpv / ffplay fallback");
+		assert!(!rfi_client(true, false, false, false, None), "mpv fallback");
 		assert!(!rfi_client(true, true, true, false, None), "Linux libavformat demux");
 		assert!(!rfi_client(true, true, false, false, Some("0")), "PULSAR_RFI=0");
 		assert!(rfi_client(true, true, false, false, Some("1")));

@@ -24,16 +24,18 @@
 //! time window instead and the written stream gets the last parameter sets in front, so it
 //! decodes after one refresh period.
 //!
-//! Saving writes the buffered units to an IVF file with their 90 kHz RTP timestamps (IVF
-//! carries a 64-bit pts per frame and ffmpeg's demuxer takes the H264 / HEVC / AV01 fourccs),
-//! then the bundled ffmpeg remuxes it `-c copy` into MP4: the clip plays at the speed it was
-//! streamed, variable frame rate included. Video only (the audio is a separate Opus stream
-//! that is not buffered yet). A screenshot decodes from the newest keyframe to the newest
-//! complete frame and writes the last frame as PNG (an HDR10 stream is tone-mapped to SDR when
-//! the ffmpeg build has zscale + tonemap, else saved as decoded).
+//! Saving writes the buffered units straight into an MP4 (`mp4mux.rs`, no re-encode, no
+//! ffmpeg) with their 90 kHz RTP timestamps: the clip plays at the speed it was streamed,
+//! variable frame rate included. Video only (the audio is a separate Opus stream that is not
+//! buffered yet). A screenshot decodes from the newest keyframe to the newest complete frame
+//! with the OS decoder (`video_still.rs`: Media Foundation on Windows, VideoToolbox on macOS)
+//! and writes the last picture as PNG (HDR10 / HLG tone-mapped to SDR).
 //!
-//! Same code on Windows, macOS and Linux: it only needs the session's RTP and the bundled
-//! ffmpeg CLI.
+//! The ffmpeg CLI is only a fallback, used when the user has one (`process::ffmpeg_available`):
+//! for a clip the MP4 writer cannot make (no parameter sets in the buffer) and for screenshots
+//! where no native decoder works — always on Linux (this crate has no in-process decoder there),
+//! and AV1 on macOS / HEVC or AV1 on a Windows without the codec extension. Without ffmpeg those
+//! cases fail with a message.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
@@ -377,7 +379,7 @@ fn split_aggregate(mut b: &[u8], out: &mut Vec<Vec<u8>>) {
 	}
 }
 
-fn read_leb128(d: &[u8], pos: usize) -> (usize, usize) {
+pub(crate) fn read_leb128(d: &[u8], pos: usize) -> (usize, usize) {
 	let mut v = 0usize;
 	let mut n = 0usize;
 	for i in 0..8 {
@@ -430,7 +432,7 @@ fn nal_is_param(codec: VCodec, n: &[u8]) -> bool {
 }
 
 /// AV1 OBUs of a low-overhead temporal unit: (type, whole OBU bytes).
-fn av1_obus(tu: &[u8]) -> Vec<(u8, &[u8])> {
+pub(crate) fn av1_obus(tu: &[u8]) -> Vec<(u8, &[u8])> {
 	let mut out = Vec::new();
 	let mut p = 0usize;
 	while p < tu.len() {
@@ -456,8 +458,8 @@ fn av1_obus(tu: &[u8]) -> Vec<(u8, &[u8])> {
 	out
 }
 
-const OBU_SEQ: u8 = 1;
-const OBU_TD: u8 = 2;
+pub(crate) const OBU_SEQ: u8 = 1;
+pub(crate) const OBU_TD: u8 = 2;
 const OBU_FRAME_HEADER: u8 = 3;
 const OBU_FRAME: u8 = 6;
 
@@ -698,7 +700,7 @@ impl Ring {
 }
 
 /// NAL payloads of an Annex-B buffer (start codes stripped).
-fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
 	let mut starts = Vec::new();
 	let mut i = 0usize;
 	while i + 3 <= d.len() {
@@ -898,8 +900,9 @@ fn stderr_tail(o: &std::process::Output) -> String {
 	lines[lines.len().saturating_sub(3)..].join(" | ")
 }
 
-/// Remux the units into `out` (MP4; Matroska when `out` ends in .mkv) without re-encoding.
-pub fn save_clip_file(bin: &str, codec: VCodec, aus: &[Stored], out: &Path) -> Result<(), String> {
+/// ffmpeg fallback: remux the units into `out` (MP4; Matroska when `out` ends in .mkv) without
+/// re-encoding.
+pub fn save_clip_ffmpeg(bin: &str, codec: VCodec, aus: &[Stored], out: &Path) -> Result<(), String> {
 	if aus.is_empty() {
 		return Err("nothing buffered yet".into());
 	}
@@ -943,9 +946,9 @@ fn has_tonemap(bin: &str) -> bool {
 	v
 }
 
-/// Decode the units and write the LAST decoded picture as PNG. Returns whether the picture
-/// was tone-mapped from HDR.
-pub fn save_shot_file(bin: &str, codec: VCodec, aus: &[Stored], out: &Path) -> Result<bool, String> {
+/// ffmpeg fallback: decode the units and write the LAST decoded picture as PNG. Returns whether
+/// the picture was tone-mapped from HDR.
+pub fn save_shot_ffmpeg(bin: &str, codec: VCodec, aus: &[Stored], out: &Path) -> Result<bool, String> {
 	if aus.is_empty() {
 		return Err("no picture buffered yet".into());
 	}
@@ -1175,17 +1178,43 @@ fn clip_blocking(app: &AppHandle, id: Option<u64>) -> Result<String, String> {
 	}
 	let dir = out_dir(app, false)?;
 	let out = unique_path(&dir, &file_name(&host_label(&sh), &chrono::Local::now(), "mp4"));
+	let native = match crate::mp4mux::write(&out, codec, &aus) {
+		Ok(()) => return Ok(out.to_string_lossy().into_owned()),
+		Err(e) => e,
+	};
+	if !crate::process::ffmpeg_available(app) {
+		return Err(format!("could not write the clip: {native}"));
+	}
+	tracing::warn!(error = %native, "replay: MP4 writer failed, trying the ffmpeg CLI");
 	let bin = crate::process::ffmpeg_bin(app);
-	match save_clip_file(&bin, codec, &aus, &out) {
+	match save_clip_ffmpeg(&bin, codec, &aus, &out) {
 		Ok(()) => Ok(out.to_string_lossy().into_owned()),
 		// AV1 in MP4 depends on the ffmpeg build; Matroska always takes it.
 		Err(e) if codec == VCodec::Av1 => {
 			tracing::warn!(error = %e, "replay: AV1 MP4 remux failed, trying Matroska");
 			let out = out.with_extension("mkv");
-			save_clip_file(&bin, codec, &aus, &out).map(|_| out.to_string_lossy().into_owned())
+			save_clip_ffmpeg(&bin, codec, &aus, &out).map(|_| out.to_string_lossy().into_owned())
 		}
 		Err(e) => Err(e),
 	}
+}
+
+/// Native decode → PNG, else the ffmpeg CLI when there is one.
+fn save_shot(app: &AppHandle, codec: VCodec, aus: &[Stored], out: &Path) -> Result<(), String> {
+	let native = match crate::video_still::last_picture(codec, aus) {
+		Ok(pic) => {
+			if pic.tone_mapped {
+				tracing::info!("replay: HDR screenshot tone-mapped to SDR");
+			}
+			return crate::video_still::save_png(&pic, out);
+		}
+		Err(e) => e,
+	};
+	if !crate::process::ffmpeg_available(app) {
+		return Err(format!("could not decode the picture: {native}"));
+	}
+	tracing::info!(reason = %native, "replay: no native decode, screenshot through the ffmpeg CLI");
+	save_shot_ffmpeg(&crate::process::ffmpeg_bin(app), codec, aus, out).map(|_| ())
 }
 
 fn shot_blocking(app: &AppHandle, id: Option<u64>) -> Result<String, String> {
@@ -1212,7 +1241,7 @@ fn shot_blocking(app: &AppHandle, id: Option<u64>) -> Result<String, String> {
 	}
 	let dir = out_dir(app, true)?;
 	let out = unique_path(&dir, &file_name(&host_label(&sh), &chrono::Local::now(), "png"));
-	save_shot_file(&crate::process::ffmpeg_bin(app), codec, &aus, &out)?;
+	save_shot(app, codec, &aus, &out)?;
 	Ok(out.to_string_lossy().into_owned())
 }
 
@@ -1440,11 +1469,12 @@ mod tests {
 		if p.is_file() && ffmpeg(&p.to_string_lossy(), &["-hide_banner", "-version"]).is_ok_and(|o| o.status.success()) {
 			return Some(p.to_string_lossy().into_owned());
 		}
-		None
+		// Else one on PATH.
+		ffmpeg("ffmpeg", &["-hide_banner", "-version"]).is_ok_and(|o| o.status.success()).then(|| "ffmpeg".to_string())
 	}
 
 	/// Encode `frames` of testsrc at 30 fps with AUDs, split into access units.
-	fn encode(bin: &str, codec: VCodec, frames: u32, dir: &Path, hdr: bool) -> Vec<Vec<u8>> {
+	fn encode(bin: &str, codec: VCodec, frames: u32, dir: &Path, hdr: bool, size: &str) -> Vec<Vec<u8>> {
 		let (enc, params, fmt, ext): (&str, &[&str], &str, &str) = match codec {
 			VCodec::H264 => ("libx264", &["-x264-params", "aud=1:keyint=60:bframes=0"], "h264", "h264"),
 			VCodec::Hevc if hdr => (
@@ -1459,7 +1489,8 @@ mod tests {
 		let out = dir.join(format!("src.{ext}"));
 		let o = out.to_string_lossy().into_owned();
 		let n = frames.to_string();
-		let mut a: Vec<&str> = vec!["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30", "-frames:v", &n, "-c:v", enc];
+		let src = format!("testsrc=size={size}:rate=30");
+		let mut a: Vec<&str> = vec!["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &src, "-frames:v", &n, "-c:v", enc];
 		a.extend(params);
 		a.extend(["-pix_fmt", if hdr { "yuv420p10le" } else { "yuv420p" }, "-f", fmt, &o]);
 		let r = ffmpeg(bin, &a).unwrap();
@@ -1511,15 +1542,21 @@ mod tests {
 	}
 
 	fn end_to_end(codec: VCodec, hdr: bool) {
+		end_to_end_sized(codec, hdr, 320, 240);
+	}
+
+	/// ffmpeg encodes the source and checks the results (skipped without one); the clip is
+	/// written natively, the screenshot decoded natively where this OS can.
+	fn end_to_end_sized(codec: VCodec, hdr: bool, w: u32, h: u32) {
 		let Some(bin) = test_ffmpeg() else {
-			eprintln!("SKIPPED: no src-tauri/resources/ffmpeg[.exe] (run scripts/fetch-ffmpeg.mjs)");
+			eprintln!("SKIPPED: no ffmpeg in src-tauri/resources or on PATH (run scripts/fetch-ffmpeg.mjs)");
 			return;
 		};
-		let dir = std::env::temp_dir().join(format!("pulsar-replay-test-{codec:?}-{hdr}-{}", std::process::id()));
+		let dir = std::env::temp_dir().join(format!("pulsar-replay-test-{codec:?}-{hdr}-{w}x{h}-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
 		let frames = 90u32;
-		let src = encode(&bin, codec, frames, &dir, hdr);
+		let src = encode(&bin, codec, frames, &dir, hdr, &format!("{w}x{h}"));
 		assert_eq!(src.len(), frames as usize, "source access units");
 
 		// Packetize exactly like the host: the native RTP sender, over loopback UDP.
@@ -1550,26 +1587,55 @@ mod tests {
 		assert_eq!(ring.aus.len(), frames as usize);
 		assert!(ring.aus[0].key);
 
-		let clip = dir.join(if codec == VCodec::Av1 { "clip.mkv" } else { "clip.mp4" });
-		let mut ok = save_clip_file(&bin, codec, &ring.snapshot(0), &clip);
-		if codec == VCodec::Av1 {
-			let mp4 = dir.join("clip.mp4");
-			let r = save_clip_file(&bin, codec, &ring.snapshot(0), &mp4);
-			eprintln!("AV1 in MP4: {r:?}");
-			ok = ok.and(r.map(|_| ()).or(Ok(())));
-		}
-		ok.unwrap();
+		// Native MP4 writer; ffmpeg reads it back frame for frame.
+		let clip = dir.join("clip.mp4");
+		crate::mp4mux::write(&clip, codec, &ring.snapshot(0)).unwrap();
 		assert_eq!(count_frames(&bin, &clip), frames as usize, "frames in the clip");
 		let d = duration_s(&bin, &clip);
 		assert!((d - frames as f64 / 30.0).abs() < 0.1, "clip duration {d}");
+		let probe = String::from_utf8_lossy(&ffmpeg(&bin, &["-hide_banner", "-nostdin", "-i", &clip.to_string_lossy()]).unwrap().stderr).into_owned();
+		assert!(probe.contains(&format!("{w}x{h}")), "size in the MP4: {probe}");
+		let info = crate::mp4mux::stream_info(codec, &ring.snapshot(0)).unwrap();
+		assert_eq!((info.width, info.height), (w, h));
+		assert_eq!(info.bit_depth, if hdr { 10 } else { 8 });
+
+		// The ffmpeg CLI fallback still works.
+		let ff = dir.join(if codec == VCodec::Av1 { "clip_ff.mkv" } else { "clip_ff.mp4" });
+		save_clip_ffmpeg(&bin, codec, &ring.snapshot(0), &ff).unwrap();
+		assert_eq!(count_frames(&bin, &ff), frames as usize, "frames in the ffmpeg clip");
+
+		let k = ring.newest_key().unwrap();
+		// Native decode (Windows / macOS) of the newest picture.
+		match crate::video_still::last_picture(codec, &ring.snapshot(k)) {
+			Ok(pic) => {
+				assert_eq!((pic.width, pic.height), (w, h));
+				assert_eq!(pic.tone_mapped, hdr);
+				let png = dir.join("native.png");
+				crate::video_still::save_png(&pic, &png).unwrap();
+				// The last testsrc frame matches ffmpeg's own decode (mean abs difference).
+				let ffpng = dir.join("ff_last.png");
+				let o = ffmpeg(&bin, &["-hide_banner", "-loglevel", "error", "-y", "-i", &clip.to_string_lossy(), "-vf", "select='gte(n\\,89)',format=rgb24", "-update", "1", "-f", "image2", &ffpng.to_string_lossy()]).unwrap();
+				assert!(o.status.success(), "{}", stderr_tail(&o));
+				let theirs = image::open(&ffpng).unwrap().to_rgb8();
+				let diff: f64 = theirs.as_raw().iter().zip(&pic.rgb).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / pic.rgb.len() as f64;
+				eprintln!("{codec:?} hdr={hdr}: native vs ffmpeg mean abs diff {diff:.2}");
+				if !hdr {
+					// Not 0: ffmpeg converts an untagged stream as BT.601, Pulsar as BT.709.
+					assert!(diff < 10.0, "native picture differs from ffmpeg's ({diff})");
+				}
+			}
+			Err(e) => {
+				eprintln!("{codec:?}: no native decode here: {e}");
+				assert!(!(cfg!(any(windows, target_os = "macos")) && codec == VCodec::H264), "H.264 must decode natively: {e}");
+			}
+		}
 
 		let shot = dir.join("shot.png");
-		let k = ring.newest_key().unwrap();
-		let mapped = save_shot_file(&bin, codec, &ring.snapshot(k), &shot).unwrap();
+		let mapped = save_shot_ffmpeg(&bin, codec, &ring.snapshot(k), &shot).unwrap();
 		let png = std::fs::read(&shot).unwrap();
 		assert!(png.starts_with(b"\x89PNG"), "PNG written");
-		// IHDR: 320x240, 8-bit RGB.
-		assert_eq!(&png[16..24], &[0, 0, 1, 64, 0, 0, 0, 240]);
+		// IHDR: w x h, 8-bit RGB.
+		assert_eq!(&png[16..24], &[w.to_be_bytes(), h.to_be_bytes()].concat()[..]);
 		assert_eq!((png[24], png[25]), (8, 2));
 		if hdr {
 			assert_eq!(mapped, has_tonemap(&bin), "HDR10 tone-mapped when the build can");
@@ -1593,6 +1659,11 @@ mod tests {
 	#[test]
 	fn end_to_end_hevc_hdr10() {
 		end_to_end(VCodec::Hevc, true);
+	}
+
+	#[test]
+	fn end_to_end_h264_1080_cropped() {
+		end_to_end_sized(VCodec::H264, false, 1920, 1080);
 	}
 
 	#[test]

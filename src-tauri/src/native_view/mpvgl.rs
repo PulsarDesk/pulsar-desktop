@@ -6,11 +6,196 @@
 
 use gtk::glib;
 use gtk::prelude::*;
-use libmpv_sys as mpv;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr;
 use std::rc::Rc;
+
+/// The slice of libmpv's client + render API this renderer uses, loaded at runtime (dlopen)
+/// instead of linked: a linked binary needs the exact soname it was built against
+/// (`libmpv.so.1` on the Ubuntu 22.04 builder), which newer distros no longer ship (issue #24).
+/// Everything used here is identical in client API 1.x (`.so.1`) and 2.x (`.so.2`).
+/// Types and values mirror mpv's `client.h` / `render.h` / `render_gl.h`.
+#[allow(non_camel_case_types, non_upper_case_globals)]
+mod mpv {
+	use std::ffi::{c_char, c_int, c_void};
+	use std::sync::OnceLock;
+
+	#[repr(C)]
+	pub struct mpv_handle {
+		_private: [u8; 0],
+	}
+	#[repr(C)]
+	pub struct mpv_render_context {
+		_private: [u8; 0],
+	}
+	pub type mpv_event_id = u32;
+	pub type mpv_format = u32;
+	pub type mpv_render_param_type = u32;
+	pub const mpv_event_id_MPV_EVENT_NONE: mpv_event_id = 0;
+	pub const mpv_format_MPV_FORMAT_DOUBLE: mpv_format = 5;
+	pub const mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE: mpv_render_param_type = 1;
+	pub const mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: mpv_render_param_type = 2;
+	pub const mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO: mpv_render_param_type = 3;
+	pub const mpv_render_param_type_MPV_RENDER_PARAM_FLIP_Y: mpv_render_param_type = 4;
+	pub const mpv_render_param_type_MPV_RENDER_PARAM_X11_DISPLAY: mpv_render_param_type = 8;
+	pub const MPV_RENDER_API_TYPE_OPENGL: &[u8; 7] = b"opengl\0";
+
+	#[repr(C)]
+	pub struct mpv_event {
+		pub event_id: mpv_event_id,
+		pub error: c_int,
+		pub reply_userdata: u64,
+		pub data: *mut c_void,
+	}
+	#[repr(C)]
+	pub struct mpv_render_param {
+		pub type_: mpv_render_param_type,
+		pub data: *mut c_void,
+	}
+	/// `extra_exts` is gone from client API 2.x; 1.x still reads it. Keeping it as the
+	/// trailing field (always null) suits both: 2.x never looks past `get_proc_address_ctx`.
+	#[repr(C)]
+	pub struct mpv_opengl_init_params {
+		pub get_proc_address:
+			Option<unsafe extern "C" fn(ctx: *mut c_void, name: *const c_char) -> *mut c_void>,
+		pub get_proc_address_ctx: *mut c_void,
+		pub extra_exts: *const c_char,
+	}
+	#[repr(C)]
+	pub struct mpv_opengl_fbo {
+		pub fbo: c_int,
+		pub w: c_int,
+		pub h: c_int,
+		pub internal_format: c_int,
+	}
+	pub type mpv_render_update_fn = Option<unsafe extern "C" fn(cb_ctx: *mut c_void)>;
+
+	pub struct Api {
+		create: unsafe extern "C" fn() -> *mut mpv_handle,
+		initialize: unsafe extern "C" fn(*mut mpv_handle) -> c_int,
+		terminate_destroy: unsafe extern "C" fn(*mut mpv_handle),
+		set_option_string: unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int,
+		request_log_messages: unsafe extern "C" fn(*mut mpv_handle, *const c_char) -> c_int,
+		wait_event: unsafe extern "C" fn(*mut mpv_handle, f64) -> *mut mpv_event,
+		command: unsafe extern "C" fn(*mut mpv_handle, *mut *const c_char) -> c_int,
+		get_property: unsafe extern "C" fn(*mut mpv_handle, *const c_char, mpv_format, *mut c_void) -> c_int,
+		render_context_create:
+			unsafe extern "C" fn(*mut *mut mpv_render_context, *mut mpv_handle, *mut mpv_render_param) -> c_int,
+		render_context_set_update_callback:
+			unsafe extern "C" fn(*mut mpv_render_context, mpv_render_update_fn, *mut c_void),
+		render_context_render: unsafe extern "C" fn(*mut mpv_render_context, *mut mpv_render_param) -> c_int,
+		render_context_free: unsafe extern "C" fn(*mut mpv_render_context),
+		/// Keeps the library mapped for the fn pointers above (never unloaded: `api()` is static).
+		_lib: libloading::Library,
+	}
+
+	fn load_from(name: &str) -> Option<Api> {
+		let lib = unsafe { libloading::Library::new(name) }.ok()?;
+		macro_rules! sym {
+			($s:literal) => {
+				*unsafe { lib.get(concat!($s, "\0").as_bytes()) }.ok()?
+			};
+		}
+		Some(Api {
+			create: sym!("mpv_create"),
+			initialize: sym!("mpv_initialize"),
+			terminate_destroy: sym!("mpv_terminate_destroy"),
+			set_option_string: sym!("mpv_set_option_string"),
+			request_log_messages: sym!("mpv_request_log_messages"),
+			wait_event: sym!("mpv_wait_event"),
+			command: sym!("mpv_command"),
+			get_property: sym!("mpv_get_property"),
+			render_context_create: sym!("mpv_render_context_create"),
+			render_context_set_update_callback: sym!("mpv_render_context_set_update_callback"),
+			render_context_render: sym!("mpv_render_context_render"),
+			render_context_free: sym!("mpv_render_context_free"),
+			_lib: lib,
+		})
+	}
+
+	/// libmpv, loaded on first use: `None` when no usable libmpv is installed.
+	pub fn api() -> Option<&'static Api> {
+		static API: OnceLock<Option<Api>> = OnceLock::new();
+		API.get_or_init(|| {
+			let found = ["libmpv.so.2", "libmpv.so.1", "libmpv.so"]
+				.into_iter()
+				.find_map(|name| load_from(name).map(|api| (name, api)));
+			match found {
+				Some((name, api)) => {
+					tracing::info!(lib = name, "single-surface renderer: libmpv loaded");
+					Some(api)
+				}
+				None => {
+					tracing::warn!("single-surface renderer: no usable libmpv (libmpv.so.2 / .so.1)");
+					None
+				}
+			}
+		})
+		.as_ref()
+	}
+
+	/// Only reached once `MpvGl::new` has checked `api()`.
+	fn a() -> &'static Api {
+		api().expect("libmpv call before MpvGl::new checked that it loaded")
+	}
+
+	// Same names and signatures as the libmpv-sys bindings this module replaced.
+	pub unsafe fn mpv_create() -> *mut mpv_handle {
+		(a().create)()
+	}
+	pub unsafe fn mpv_initialize(h: *mut mpv_handle) -> c_int {
+		(a().initialize)(h)
+	}
+	pub unsafe fn mpv_terminate_destroy(h: *mut mpv_handle) {
+		(a().terminate_destroy)(h)
+	}
+	pub unsafe fn mpv_set_option_string(h: *mut mpv_handle, k: *const c_char, v: *const c_char) -> c_int {
+		(a().set_option_string)(h, k, v)
+	}
+	pub unsafe fn mpv_request_log_messages(h: *mut mpv_handle, level: *const c_char) -> c_int {
+		(a().request_log_messages)(h, level)
+	}
+	pub unsafe fn mpv_wait_event(h: *mut mpv_handle, timeout: f64) -> *mut mpv_event {
+		(a().wait_event)(h, timeout)
+	}
+	pub unsafe fn mpv_command(h: *mut mpv_handle, args: *mut *const c_char) -> c_int {
+		(a().command)(h, args)
+	}
+	pub unsafe fn mpv_get_property(
+		h: *mut mpv_handle,
+		name: *const c_char,
+		format: mpv_format,
+		data: *mut c_void,
+	) -> c_int {
+		(a().get_property)(h, name, format, data)
+	}
+	pub unsafe fn mpv_render_context_create(
+		res: *mut *mut mpv_render_context,
+		h: *mut mpv_handle,
+		params: *mut mpv_render_param,
+	) -> c_int {
+		(a().render_context_create)(res, h, params)
+	}
+	pub unsafe fn mpv_render_context_set_update_callback(
+		ctx: *mut mpv_render_context,
+		cb: mpv_render_update_fn,
+		cb_ctx: *mut c_void,
+	) {
+		(a().render_context_set_update_callback)(ctx, cb, cb_ctx)
+	}
+	pub unsafe fn mpv_render_context_render(ctx: *mut mpv_render_context, params: *mut mpv_render_param) -> c_int {
+		(a().render_context_render)(ctx, params)
+	}
+	pub unsafe fn mpv_render_context_free(ctx: *mut mpv_render_context) {
+		(a().render_context_free)(ctx)
+	}
+}
+
+/// Whether a usable libmpv is installed (loads it on the first call).
+pub fn available() -> bool {
+	mpv::api().is_some()
+}
 
 const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 
@@ -103,6 +288,9 @@ impl MpvGl {
 	/// Create + initialize the core (main thread, before the GLArea realizes). `vo=libmpv`
 	/// routes frames to the render API; options mirror the proven `spawn_mpv` flags.
 	pub fn new() -> Result<*mut mpv::mpv_handle, String> {
+		if !available() {
+			return Err("libmpv not installed".into());
+		}
 		// mpv requires LC_NUMERIC=C; GTK's gtk_init() sets the system locale (e.g.
 		// en_US.UTF-8), under which mpv_create() refuses. Force it back to C.
 		unsafe {
@@ -354,3 +542,15 @@ pub unsafe fn destroy_handle(handle: *mut mpv::mpv_handle) {
 
 /// Main-thread-only handle to the live renderer (it is `!Send`).
 pub type SharedMpv = Rc<RefCell<Option<MpvGl>>>;
+
+#[cfg(test)]
+mod tests {
+	/// Where a libmpv is installed, every symbol the renderer needs must resolve from it.
+	#[test]
+	fn installed_libmpv_provides_every_symbol() {
+		let installed = ["libmpv.so.2", "libmpv.so.1"]
+			.into_iter()
+			.any(|name| unsafe { libloading::Library::new(name) }.is_ok());
+		assert_eq!(super::available(), installed);
+	}
+}

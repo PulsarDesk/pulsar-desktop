@@ -2,7 +2,7 @@
 //! encoder (`pulsar_core::capture::FrameEncoder`): the portal's frames, converted to NV12 by
 //! GStreamer, are encoded here and sent as RTP to the session's video port — so a Wayland host
 //! on an NVIDIA GPU heals a client-reported loss with reference-frame invalidation, like the
-//! Windows host and the X11 (libav) host. When the encoder cannot be built, pulsar-core runs the
+//! Windows host and the X11 (libav) host (`libav` feature builds). When the encoder cannot be built, pulsar-core runs the
 //! gst encoder pipeline on the same portal session instead. Untested on Linux hardware.
 
 #![cfg(target_os = "linux")]
@@ -15,7 +15,7 @@ use pulsar_capture::{Codec, Nv12Frame, NvencCuda, NvencCudaParams};
 use pulsar_core::capture::{FrameEncoder, FrameEncoderFactory, RawFrame};
 use pulsar_core::pipeline::gst::GstEncoder;
 
-use super::libav::EncoderHeals;
+use super::nvenc_sdk::EncoderHeals;
 
 /// Use the SDK encoder for this Wayland stream? The gst pick is NVIDIA's own plugin, or software
 /// x264 while the client left the encoder to us / asked for NVENC (an NVIDIA host whose gst
@@ -96,7 +96,7 @@ struct SdkFrames {
 impl FrameEncoder for SdkFrames {
 	fn encode(&mut self, f: &RawFrame<'_>) -> Result<(), String> {
 		let frame = Nv12Frame { y: f.y, y_pitch: f.y_stride, uv: f.uv, uv_pitch: f.uv_stride };
-		self.enc.encode(&frame, super::libav::rtp_ts_90k(self.t0.elapsed())).map(|_| ())
+		self.enc.encode(&frame, super::nvenc_sdk::rtp_ts_90k(self.t0.elapsed())).map(|_| ())
 	}
 
 	fn set_bitrate(&mut self, kbps: u32) -> bool {

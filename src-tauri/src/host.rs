@@ -106,8 +106,16 @@ pub(crate) mod takeover;
 // Per-window capture off Windows (X11 / Wayland portal / macOS ScreenCaptureKit).
 #[cfg(not(windows))]
 pub(crate) mod window_src;
-#[cfg(target_os = "linux")]
+// In-process libav X11 encode: only with the `libav` cargo feature (nothing links FFmpeg by
+// default — issue #24); otherwise a stand-in whose engine never exists (`libav_off.rs`).
+#[cfg(all(target_os = "linux", feature = "libav"))]
 mod libav;
+#[cfg(all(target_os = "linux", not(feature = "libav")))]
+#[path = "host/libav_off.rs"]
+mod libav;
+// NVENC SDK helpers shared by the Wayland raw-frame encoder and the libav engine.
+#[cfg(target_os = "linux")]
+mod nvenc_sdk;
 // Capture-time RTP timestamps for the libav host (pure; tested on every OS).
 mod capture_clock;
 // libav.rs's VA-API / QSV rate + graph rules: compiled everywhere so they are tested on every OS.
@@ -279,7 +287,7 @@ fn linux_nvenc_sdk() -> bool {
 		let spawned = std::thread::Builder::new().name("nvenc-sdk-probe".into()).spawn(|| {
 			// The encoders' own switch (`0` / `false` / `off`): a host whose SDK encoder is off must
 			// not advertise RFI — its clients would wait out every recovery tag that never comes.
-			let ok = pulsar_capture::nvenc_supported() && libav::sdk_enabled(std::env::var("PULSAR_NVENC_SDK").ok().as_deref());
+			let ok = pulsar_capture::nvenc_supported() && nvenc_sdk::sdk_enabled(std::env::var("PULSAR_NVENC_SDK").ok().as_deref());
 			tracing::info!(codecs = ?pulsar_capture::nvenc_codecs(), ok, "Linux NVENC SDK (CUDA) probe");
 			STATE.store(if ok { 3 } else { 2 }, Ordering::SeqCst);
 		});

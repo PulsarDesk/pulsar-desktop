@@ -106,11 +106,12 @@ pub(crate) async fn forget_peer(
 	Ok(())
 }
 
-/// Available hardware encoders detected via ffmpeg (kebab-case values).
+/// Available encoder families (kebab-case values): the native ones (Windows NVENC / Media
+/// Foundation, macOS VideoToolbox) plus what an ffmpeg CLI lists, if there is one.
 #[tauri::command]
 pub(crate) async fn available_encoders(app: AppHandle) -> Vec<String> {
-	// `detect_encoders` shells out to ffmpeg (`-encoders`), which can take a second
-	// or more — run it off the async runtime so it doesn't block a tokio worker.
+	// `detect_encoders` may shell out to ffmpeg (`-encoders`, once) and probe the native
+	// encoders (once) — run it off the async runtime so it doesn't block a tokio worker.
 	let ffmpeg = ffmpeg_bin(&app);
 	tokio::task::spawn_blocking(move || {
 		let mut ids: Vec<String> = detect_encoders(&ffmpeg)
@@ -139,14 +140,21 @@ pub(crate) async fn available_encoders(app: AppHandle) -> Vec<String> {
 #[tauri::command]
 pub(crate) async fn list_audio_sources(app: AppHandle) -> Vec<String> {
 	let _ = &app;
-	// Device enumeration shells out (ffmpeg `-list_devices` / `pactl`) and can take a
-	// second or more, so run it off the async runtime to avoid blocking a tokio worker.
+	// Device enumeration (WASAPI / ffmpeg `-list_devices` / `pactl`) can take a second or
+	// more, so run it off the async runtime to avoid blocking a tokio worker.
 	#[cfg(windows)]
-	let ffmpeg = ffmpeg_bin(&app);
+	let ffmpeg = crate::process::ffmpeg_available(&app).then(|| ffmpeg_bin(&app));
 	tokio::task::spawn_blocking(move || {
+		// The stored name is consumed by the ffmpeg dshow capture (the WASAPI loopback path
+		// ignores it): with an ffmpeg CLI list its DirectShow names (they can differ from the
+		// endpoint names — WaveIn-era drivers truncate to 31 chars), else the WASAPI capture
+		// endpoints.
 		#[cfg(windows)]
 		{
-			audio_sources_dshow(&ffmpeg)
+			match ffmpeg.map(|f| audio_sources_dshow(&f)).filter(|v| !v.is_empty()) {
+				Some(names) => names,
+				None => pulsar_capture::audio_capture_devices(),
+			}
 		}
 		#[cfg(target_os = "linux")]
 		{

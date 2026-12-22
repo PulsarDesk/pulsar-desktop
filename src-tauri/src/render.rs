@@ -322,6 +322,11 @@ pub(crate) fn install_single_surface(
 	use gtk::prelude::*;
 	use native_view::mpvgl::{MpvGl, SharedMpv};
 
+	// Check before the webview is reparented below: without libmpv the caller falls back to the
+	// `pulsar-render` child, and the window must be left exactly as it was.
+	if !native_view::mpvgl::available() {
+		return Err("libmpv not installed".into());
+	}
 	let w = app.get_webview_window("main").ok_or("no main window")?;
 	let vbox = w.default_vbox().map_err(|e| e.to_string())?;
 
@@ -713,7 +718,7 @@ pub(crate) fn apply_vidsink_rotation(app: &AppHandle, id: u64, host_deg: u32) {
 		return; // already applied
 	}
 	if let Some(p) = state.plays.lock().unwrap().get_mut(&id) {
-		if let Some(mut c) = p.ffplay.take() {
+		if let Some(mut c) = p.player.take() {
 			let _ = c.kill();
 			let _ = c.wait();
 		}
@@ -726,7 +731,7 @@ pub(crate) fn apply_vidsink_rotation(app: &AppHandle, id: u64, host_deg: u32) {
 	}
 	if let Some(c) = child {
 		if let Some(p) = state.plays.lock().unwrap().get_mut(&id) {
-			p.ffplay = Some(c);
+			p.player = Some(c);
 			p.vidsink_rotate = target;
 		}
 	}

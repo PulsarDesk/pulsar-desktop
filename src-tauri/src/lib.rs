@@ -104,6 +104,10 @@ mod pip;
 mod play;
 // Client-side instant replay (last 30 s) + screenshots of a streamed session.
 mod replay;
+// Replay clip MP4 writer + screenshot picture decode + Desktop-card thumbnail (no ffmpeg CLI).
+mod mp4mux;
+mod video_still;
+mod desk_thumb;
 mod pad_notice;
 mod input_notice;
 mod play_notice;
@@ -466,6 +470,10 @@ pub fn run() {
 		update_guard::notify_blocked();
 		return;
 	}
+	// The old exe an update renamed aside (`pulsar.old-<n>.exe`, ~30 MB) and programs older
+	// releases bundled (ffplay.exe): delete them now that this build runs (best effort).
+	#[cfg(windows)]
+	update_guard::remove_install_leftovers();
 	#[cfg(windows)]
 	unsafe {
 		// Children inherit the error mode: a crashing ffmpeg encoder probe (h264_vulkan

@@ -8,7 +8,7 @@
 //     can stream its audio while staying SILENT, Sunshine-style) — signed
 //     inf/sys/cat, plus nefconw to create the device node + install the driver
 //
-// Mirrors scripts/fetch-ffmpeg.mjs: run once before `tauri build` (CI runs it
+// Run once before `tauri build` (CI runs it
 // automatically) so a dev clone needs no manual driver download. Files land in
 // src-tauri/resources/ (git-ignored, except the small committed interception.dll
 // fallback). No-op on non-Windows hosts.
@@ -21,7 +21,7 @@
 //
 // Usage: bun scripts/fetch-drivers.mjs [--arch x64|arm64]
 //   --arch picks the per-arch payloads (usbip-win2); default = this machine's arch.
-//   CI passes the matrix's `--os windows --arch arm64` for the cross-built ARM64 job.
+//   CI passes the matrix's `--arch arm64` (fetch_args) for the cross-built ARM64 job.
 // See desktop-app/CLAUDE.md → "Windows drivers".
 
 import { mkdir, writeFile, access, rm, readdir, copyFile, readFile } from 'node:fs/promises';
@@ -102,8 +102,7 @@ async function download(url, dest) {
 }
 
 // Some shells (e.g. Steam) leak env vars containing NUL bytes, which node's
-// spawn rejects. Build a clean copy that drops any such values (mirrors
-// scripts/fetch-ffmpeg.mjs).
+// spawn rejects. Build a clean copy that drops any such values.
 function cleanEnv() {
 	const out = {};
 	for (const [k, v] of Object.entries(process.env)) {

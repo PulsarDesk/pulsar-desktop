@@ -42,8 +42,8 @@ pub(crate) fn data_url(img: &[u8]) -> String {
 pub(crate) fn avatar_png(app: &tauri::AppHandle, mode: &str) -> Option<Vec<u8>> {
 	match mode {
 		"anonymous" => None,
-		// Wallpaper formats the `image` crate can't decode (JXL/AVIF — modern distro
-		// defaults) fall through to the bundled ffmpeg.
+		// Wallpaper formats neither the `image` crate nor (Windows) WIC can decode
+		// (JXL/AVIF — modern distro defaults) fall through to the ffmpeg CLI, if there is one.
 		"wallpaper" => wallpaper_png().or_else(|| wallpaper_via_ffmpeg(app)),
 		// "user" (and any unknown value — fail open to the default behavior).
 		_ => self_avatar_png().or_else(|| wallpaper_via_ffmpeg(app)),
@@ -94,7 +94,67 @@ fn load_image(path: &std::path::Path) -> Option<image::DynamicImage> {
 	// AccountsService icons carry no extension, so sniff the format from the bytes
 	// instead of trusting the path.
 	let bytes = std::fs::read(path).ok()?;
-	image::load_from_memory(&bytes).ok()
+	let img = image::load_from_memory(&bytes).ok();
+	// Windows: WIC reads what `image` can't (HEIC / AVIF with the Store extensions, JPEG XR,
+	// TIFF, GIF, ICO, …) — the formats Windows lets a user set as a wallpaper.
+	#[cfg(target_os = "windows")]
+	let img = img.or_else(|| wic::decode(path));
+	img
+}
+
+/// Windows Imaging Component decode, downscaled on the way (an avatar is 96 px; a 6K
+/// wallpaper need not be expanded at full size).
+#[cfg(target_os = "windows")]
+mod wic {
+	use windows::core::HSTRING;
+	use windows::Win32::Foundation::GENERIC_READ;
+	use windows::Win32::Graphics::Imaging::*;
+	use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+
+	/// Longest edge kept from the source.
+	const MAX_EDGE: u32 = 1024;
+
+	pub fn decode(path: &std::path::Path) -> Option<image::DynamicImage> {
+		// SAFETY: plain COM calls; the pixel buffer outlives CopyPixels; a successful
+		// CoInitializeEx is balanced below.
+		unsafe {
+			let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+			let r = (|| -> windows::core::Result<image::DynamicImage> {
+				let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+				let decoder = factory.CreateDecoderFromFilename(
+					&HSTRING::from(path.as_os_str()),
+					None,
+					GENERIC_READ,
+					WICDecodeMetadataCacheOnDemand,
+				)?;
+				let frame = decoder.GetFrame(0)?;
+				let (mut w, mut h) = (0u32, 0u32);
+				frame.GetSize(&mut w, &mut h)?;
+				if w == 0 || h == 0 {
+					return Err(windows::core::Error::empty());
+				}
+				let k = (MAX_EDGE as f64 / w.max(h) as f64).min(1.0);
+				let (nw, nh) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
+				let scaler = factory.CreateBitmapScaler()?;
+				scaler.Initialize(&frame, nw, nh, WICBitmapInterpolationModeFant)?;
+				let conv = factory.CreateFormatConverter()?;
+				conv.Initialize(&scaler, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+				let mut px = vec![0u8; nw as usize * nh as usize * 4];
+				conv.CopyPixels(std::ptr::null(), nw * 4, &mut px)?;
+				image::RgbaImage::from_raw(nw, nh, px).map(image::DynamicImage::ImageRgba8).ok_or_else(windows::core::Error::empty)
+			})();
+			if com {
+				CoUninitialize();
+			}
+			match r {
+				Ok(img) => Some(img),
+				Err(e) => {
+					tracing::debug!(path = %path.display(), "avatar: WIC cannot decode: {e}");
+					None
+				}
+			}
+		}
+	}
 }
 
 /// The OS account photo, if the user has one set.
@@ -189,7 +249,7 @@ fn wallpaper_candidates() -> Vec<std::path::PathBuf> {
 /// The main display's wallpaper: KDE Plasma's appletsrc first (the desktop this
 /// project is developed on), then gsettings (GNOME and schema-followers). A
 /// candidate the `image` crate can't decode (JXL/AVIF defaults on modern distros)
-/// falls through to the bundled-ffmpeg path in `wallpaper_via_ffmpeg`.
+/// falls through to the ffmpeg CLI fallback in `wallpaper_via_ffmpeg` (when there is one).
 #[cfg(target_os = "linux")]
 fn wallpaper_candidates() -> Vec<std::path::PathBuf> {
 	let mut out = Vec::new();
@@ -238,10 +298,9 @@ fn wallpaper_image() -> Option<image::DynamicImage> {
 		.find_map(|p| load_image(&p))
 }
 
-/// Decode + square-crop a wallpaper the `image` crate can't read (JXL/AVIF…, and on
-/// Windows the JPEG-XR/HEIC oddballs) with the BUNDLED ffmpeg — it ships the codecs,
-/// so any wallpaper a desktop can set, we can avatar. Produces the final small JPEG
-/// directly (scale+crop in-filter).
+/// Last resort: decode + square-crop a wallpaper neither `image` nor (Windows) WIC can read
+/// (JXL/AVIF…) with the ffmpeg CLI — only when the user has one (nothing is bundled any more);
+/// otherwise no avatar. Produces the final small JPEG directly (scale+crop in-filter).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn wallpaper_via_ffmpeg(app: &tauri::AppHandle) -> Option<Vec<u8>> {
 	// Unique scratch file per call so concurrent callers (self_avatar UI, host
@@ -253,6 +312,9 @@ fn wallpaper_via_ffmpeg(app: &tauri::AppHandle) -> Option<Vec<u8>> {
 		N.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
 	));
 
+	if !crate::process::ffmpeg_available(app) {
+		return None;
+	}
 	let ffmpeg = crate::process::ffmpeg_bin(app);
 	for p in wallpaper_candidates() {
 		// JPEG output (mjpeg) so a photographic wallpaper fits the wire budget; try
@@ -395,4 +457,31 @@ pub(crate) fn device_user_name() -> String {
 #[tauri::command]
 pub(crate) fn device_host_name() -> String {
 	crate::util::machine_hostname().unwrap_or_default()
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+	/// WIC decodes (and downscales) the stock Windows wallpaper; the avatar pipeline fits it in
+	/// the wire budget. Skipped when the file is missing.
+	#[test]
+	fn wic_decodes_the_stock_wallpaper() {
+		let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+		let p = std::path::Path::new(&windir).join(r"Web\Wallpaper\Windows\img0.jpg");
+		if !p.is_file() {
+			eprintln!("SKIPPED: no {}", p.display());
+			return;
+		}
+		let img = super::wic::decode(&p).expect("WIC decode");
+		assert!(img.width().max(img.height()) <= 1024 && img.width() > 0);
+		let out = super::encode_avatar(img).expect("encoded");
+		assert!(out.len() <= super::MAX_AVATAR_BYTES);
+	}
+
+	#[test]
+	fn wic_rejects_garbage() {
+		let p = std::env::temp_dir().join(format!("pulsar-avatar-bad-{}.heic", std::process::id()));
+		std::fs::write(&p, b"definitely not an image").unwrap();
+		assert!(super::wic::decode(&p).is_none());
+		let _ = std::fs::remove_file(&p);
+	}
 }

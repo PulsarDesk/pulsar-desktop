@@ -58,3 +58,14 @@ pulsar-relay = { git = "https://github.com/PulsarDesk/relay" }
 vigem-client = { git = "https://github.com/PulsarDesk/pulsar-core" }
 # reed-solomon-erasure 6.0.0 with lru bumped (RUSTSEC-2026-0253) — vendored in pulsar-core.
 reed-solomon-erasure = { git = "https://github.com/PulsarDesk/pulsar-core" }
+
+# Release builds ship to users: whole-program LTO + one codegen unit for the smallest, fastest
+# binaries, and no symbol table. Unwinding stays on (no `panic = "abort"`): ui_start.rs and
+# pulsar-capture's VideoToolbox callback rely on catch_unwind, and logging.rs's panic hook
+# logs the panic before the thread unwinds. Stripping removes function names from the
+# backtraces that hook writes (addresses only); use `strip = "debuginfo"` to keep them.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

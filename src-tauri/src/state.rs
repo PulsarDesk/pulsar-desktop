@@ -346,14 +346,15 @@ pub(crate) struct PlaySession {
 	/// The negotiated codec set (host encodes ∩ this client decodes). A live codec switch is
 	/// resolved against it, so the renderer's SDP always matches what the host will send.
 	pub(crate) codecs: Vec<String>,
-	/// Native renderer (ffplay) child, when the native player is in use — killed on
-	/// stop so the fullscreen window closes.
-	pub(crate) ffplay: Option<Child>,
+	/// External player child (the mpv fallback on Linux/macOS, or the Linux `pulsar-vidsink`),
+	/// when one is in use — killed on stop so its window closes. `pulsar-render` is tracked
+	/// separately.
+	pub(crate) player: Option<Child>,
 	/// The native audio player (libopus + SDL3, every platform); dropped on stop.
 	pub(crate) audio_native: Option<crate::native_audio::NativeAudio>,
 	/// Unix socket of the embedded `--wid` mpv's JSON IPC server (deterministic per-id
 	/// path, `temp_dir/pulsar-mpv-<id>.sock`). Drives BOTH the overlay pause (Faz 3) and
-	/// the stats poller (Faz 4). `None` on Windows (ffplay) and the single-surface path.
+	/// the stats poller (Faz 4). `None` on Windows and the single-surface path.
 	#[allow(dead_code)]
 	pub(crate) mpv_ipc: Option<std::path::PathBuf>,
 	/// Every SDP temp file this session has written (`write_sdp`, video). The port-based filenames are essentially unique
@@ -371,7 +372,7 @@ pub(crate) struct PlaySession {
 	pub(crate) mpv_wid: Option<u64>,
 	/// Native zero-copy renderer (`pulsar-vidsink`) binary path, when it — not mpv — is the
 	/// active Linux renderer. `set_overlay` respawns this on overlay-close (instead of mpv);
-	/// `None` → mpv/ffplay path.
+	/// `None` → mpv path.
 	#[allow(dead_code)]
 	pub(crate) vidsink_bin: Option<String>,
 	/// Current vidsink display rotation (degrees CW) — set from the host's DisplayRotation

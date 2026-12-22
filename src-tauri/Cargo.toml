@@ -16,6 +16,11 @@ description = "Pulsar desktop app — Tauri shell bridging the SvelteKit UI to p
 name = "pulsar"
 path = "src/main.rs"
 
+[features]
+# The in-process libav X11 host encode (host/libav.rs, links FFmpeg's libraries). Off by
+# default: X11 hosts use the in-process GStreamer pipeline (x11_gst.rs) and libav_off.rs.
+libav = ["dep:ffmpeg-sys-next"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -88,6 +93,9 @@ pulsar-capture = { path = "../crates/pulsar-capture" }
 # Session thread / process priority on every OS: the async runtime's workers, the host's media
 # children and threads, Windows EcoQoS opt-out, macOS App Nap (crates/pulsar-prio).
 pulsar-prio = { path = "../crates/pulsar-prio" }
+# Custom ringtone files (ringtone.rs) decoded in-process, no ffmpeg CLI: pure Rust, MPL-2.0
+# (GPL-compatible). Ogg Opus goes through the `opus` crate above.
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "alac", "flac", "vorbis", "pcm", "wav", "aiff", "ogg", "isomp4", "mkv", "caf", "adpcm"] }
 
 # Raw Win32 for true taskbar-covering fullscreen (borderless-fullscreen via SetWindowPos).
 [target.'cfg(windows)'.dependencies]
@@ -109,7 +117,7 @@ windows-sys = { version = "0.61", features = [
 	"Win32_Devices_Properties", # ds5/endpoint.rs: DEVPKEY_Device_ContainerId / InstanceId / FriendlyName
 	"Win32_UI_Shell", # main.rs: ShellExecuteW("runas") to relaunch elevated (request_admin / UAC)
 	"Win32_System_Threading", # also load-bearing for JOBOBJECT_EXTENDED_LIMIT_INFORMATION (IO_COUNTERS)
-	"Win32_System_JobObjects", # job.rs: kill orphaned ffmpeg/ffplay when Pulsar dies (needs Threading + Security)
+	"Win32_System_JobObjects", # job.rs: kill orphaned media children when Pulsar dies (needs Threading + Security)
 	"Win32_System_LibraryLoader",
 	"Win32_Security_Cryptography", # device_creds: DPAPI (CryptProtectData) for saved per-device connect passwords
 	"Win32_Security", # SECURITY_ATTRIBUTES (CreateMutexW single-instance); also CreateJobObjectW
@@ -137,7 +145,11 @@ windows-sys = { version = "0.61", features = [
 webview2-com = "0.39"
 windows-core = "0.62"
 # bt_pair.rs: Bluetooth discovery + pairing (WinRT DeviceInformation / custom pairing / Radios).
-windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Devices_Enumeration", "Devices_Bluetooth", "Devices_Radios"] }
+windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Devices_Enumeration", "Devices_Bluetooth", "Devices_Radios",
+	"Win32_Foundation", "Win32_System_Com", # COM for WIC / Media Foundation below
+	"Win32_Graphics_Imaging", # avatar.rs: WIC decodes the wallpapers `image` can't (HEIC, JPEG XR, …)
+	"Win32_Media_MediaFoundation", # video_still/win.rs: decode one streamed picture for a screenshot
+] }
 windows-collections = "0.3" # IIterable<HSTRING> for the watcher property list (same 0.3.2 `windows` pulls in)
 # Self-avatar resolution (avatar.rs): decode the account picture / wallpaper, center-crop
 # + downscale (same pipeline as the Linux block below).
@@ -165,6 +177,9 @@ pulsar-machine = { path = "../crates/pulsar-machine" }
 # The app window's `windowNumber` for the native renderer (`--wid`), read through the
 # Objective-C runtime (objc2 is already in the tree via tauri/wry).
 objc2 = "0.6"
+# video_still/mac.rs: the replay screenshot's decoded picture → PNG (Windows / Linux take
+# `image` from their own tables).
+image = { version = "0.25", default-features = false, features = ["png"] }
 # Client-side input capture (kbdhook/mac.rs): a CGEventTap that swallows and forwards
 # every key / mouse event while the user controls a session (Cmd+Tab, Cmd+Space reach the
 # host), relative mouse for game mode / host pointer lock, cursor confine. Its own crate so
@@ -193,7 +208,9 @@ pulsar-capture = { path = "../crates/pulsar-capture" }
 # → libavfilter scale/format → libavcodec encoder (x264 / NVENC / VA-API) → libavformat RTP,
 # all inside the app so the bitrate changes live and keyframes can be forced on request —
 # the ffmpeg CLI could only be restarted. Same binding + version family as pulsar-render.
-ffmpeg-sys-next = { version = "8", default-features = false, features = ["avcodec", "avformat", "avdevice", "avfilter", "swscale"] }
+# OPTIONAL (feature `libav`, off by default): linking libav* pinned the .deb to one FFmpeg
+# soname (issue #24). Without it X11 hosts encode through in-process GStreamer (x11_gst.rs).
+ffmpeg-sys-next = { version = "8", default-features = false, features = ["avcodec", "avformat", "avdevice", "avfilter", "swscale"], optional = true }
 # Host cursor side-channel (cursor.rs): read the X pointer position (XFixes) + shape so the
 # client draws it over the cursorless KMS-captured video (Moonlight model). `xlib` for the
 # display/query-pointer, `xfixes` for the cursor image+hotspot. Same `x11` 2.21 the renderer uses.
@@ -215,10 +232,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # char the user's OWN active layout (e.g. Turkish-Q) produces, via libxkbcommon, so the host
 # types the exact char regardless of ITS layout. Links the system libxkbcommon (libxkbcommon-dev).
 xkbcommon = "0.9"
-# Single-surface renderer: libmpv RENDER API (client API v1 → links the system libmpv.so.1,
-# NOT libmpv2-sys) draws rkmpp-decoded frames into a GtkGLArea; the webview composites on
-# top. GL fns are resolved at runtime from libepoxy via the existing `libloading` dep.
-libmpv-sys = "3.1.0"
+# Single-surface renderer (native_view/mpvgl.rs): libmpv's RENDER API is dlopen'ed at runtime
+# (libmpv.so.2, then .so.1) through the existing `libloading` dep — nothing links libmpv, so the
+# .deb no longer pins one libmpv soname (issue #24).
 # Pinned to wry 0.55's resolved version so PlatformWebview::inner() is the same WebView type
 # (for set_background_color transparency over the GLArea).
 webkit2gtk = "=2.0.2"

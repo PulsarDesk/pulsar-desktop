@@ -69,14 +69,6 @@ jobs:
           bun install --frozen-lockfile
           bun run build
 
-      # The app bundles ffmpeg (+ ffplay on macOS) and pulsar-render as resources; the build
-      # script refuses to run without them (same preparation as release.yml).
-      - name: Bundled ffmpeg / ffplay
-        shell: bash
-        run: |
-          bun scripts/fetch-ffmpeg.mjs
-          if [ "$RUNNER_OS" = "macOS" ]; then bun scripts/fetch-player.mjs; fi
-
       - name: Build renderer, then the app
         shell: bash
         run: |

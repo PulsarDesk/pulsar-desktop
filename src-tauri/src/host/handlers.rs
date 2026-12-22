@@ -3113,7 +3113,7 @@ pub(super) fn make_on_stream(
 			// invalidation on a client-reported loss); pulsar-core falls back to `fragment` on
 			// the same portal session when it cannot be built. Screen casts only (a window cast
 			// keeps the gst pipeline, which scales it into its box).
-			let sdk_codec = super::libav::sdk_codec(gcodec);
+			let sdk_codec = super::nvenc_sdk::sdk_codec(gcodec);
 			// The codec list is only read once the background probe answered (it is cached
 			// then) — never a driver call on this task.
 			let sdk_ready = super::linux_nvenc_sdk();
@@ -3724,11 +3724,20 @@ pub(super) fn make_on_stream(
 					.filter(|_| displays.len() > 1)
 					.map(|(_, x, y, w, h, _)| (*x, *y, *w, *h))
 			};
-			let want_gst = enc_pref == "rkmpp" || (encoder == HwEncoder::Software && enc_pref != "software");
+			// Without the in-process libav engine (cargo feature `libav` off — the default build
+			// links no FFmpeg, issue #24) EVERY X11 stream takes this in-process gst path: it is
+			// the one with live bitrate, keyframe on request and short-GOP recovery. gst x264 is
+			// then a candidate too (last in `GstEncoder::PRIORITY`; the client's "software"
+			// pick names it). The ffmpeg CLI below stays the fallback when no gst encoder
+			// validates and an ffmpeg is installed (`process::ffmpeg_available`).
+			let libav_engine = cfg!(feature = "libav");
+			let want_gst = !libav_engine
+				|| enc_pref == "rkmpp"
+				|| (encoder == HwEncoder::Software && enc_pref != "software");
 			if want_gst {
 				let hw: Vec<_> = crate::process::validated_gst_encoders()
 					.into_iter()
-					.filter(|(e, _)| *e != pipeline::gst::GstEncoder::X264)
+					.filter(|(e, _)| !libav_engine || *e != pipeline::gst::GstEncoder::X264)
 					.collect();
 				tracing::info!(
 					families = hw.len(),
@@ -3958,6 +3967,13 @@ pub(super) fn make_on_stream(
 						);
 						return;
 					}
+				}
+				if !libav_engine && !crate::process::ffmpeg_available(&app_h) {
+					tracing::warn!(
+						%enc_pref,
+						"x11: no GStreamer encoder validated and no ffmpeg CLI installed — the stream cannot start \
+						 (install gstreamer1.0-plugins-ugly for x264, or a GPU encoder plugin)"
+					);
 				}
 			}
 		}

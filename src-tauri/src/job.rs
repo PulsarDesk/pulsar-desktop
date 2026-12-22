@@ -1,4 +1,4 @@
-//! Windows Job Object — ties every spawned media child (ffmpeg encode/audio, ffplay)
+//! Windows Job Object — ties every spawned media child (ffmpeg fallbacks, pulsar-render, helpers)
 //! to Pulsar's process lifetime so it can NEVER outlive the app.
 //!
 //! Why: on Windows a child does NOT die when its parent dies. Pulsar kills its ffmpeg

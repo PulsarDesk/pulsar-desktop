@@ -303,9 +303,11 @@ CLI cannot be asked for one) and no RFI. Now `make_on_stream` starts the native 
 - **Failover**: init failure / timeout → ffmpeg chain for that session (`native_mf_off`); a
   stall (the reporter's 5/8 s watchdogs, a thread that does not stop) → restart onto ffmpeg for
   that session. Never reported as an NVENC stall. The MF path refuses an NVIDIA capture GPU.
-- **Caps**: the MF family's codecs come from the ffmpeg probe, which now feeds the MFT NV12 +
-  `-hw_encoding 1` like the stream (pulsar-core `probe_command`) — before, the Qualcomm HEVC /
-  AV1 MFTs failed the probe and a Snapdragon host only offered H.264. MF **AV1 is not offered**
+- **Caps**: the MF family's codecs come from a native probe (`pulsar_capture::mf_vendor_codecs`:
+  per non-NVIDIA adapter vendor, the MFT the native path would pick must take an 8-bit output
+  type + an NV12 input type); vendor → wire family: AMD `amf`, Intel `qsv`, any of them
+  `mediafoundation` (`process::mf_family_codecs`). The ffmpeg one-frame probe only runs when the
+  native probe found nothing and an ffmpeg CLI exists. MF **AV1 is not offered**
   (AUs came in pairs: 12 % of intervals < 4 ms, 18 % > 29 ms at 1080p60) unless
   `PULSAR_MF_AV1=1`. The stats label names "Media Foundation" (also on an AMF/QSV host).
 - **Knobs**: `PULSAR_NATIVE_MF=0` (ffmpeg CLI as before), `PULSAR_FFMPEG_CAPTURE=1` (all native
@@ -858,5 +860,12 @@ Moonlight-model startup probe, re-run every launch, no persistence:
   the old hardcoded "MF decodes X" assumption).
 - `DecoderCap.incompatible_with` blacklists bad host-encoder × client-decoder
   combos (e.g. rkmpp-HEVC × nvenc on RK3588).
-- `process.rs` keeps a Sunshine-style one-frame `probe_encoder_codec` +
-  `resolve_codec_validated` with an unreliable-probe guard for hybrid laptops.
+- **Native first, ffmpeg last** (no bundled ffmpeg): `process::validated_codecs` asks
+  `native_codecs` (Windows NVENC SDK / MF MFTs, macOS `pulsar_capture::vt_codecs` = a real
+  `VTCompressionSession` per codec) and runs the Sunshine-style one-frame `probe_encoder_codec`
+  only for families no native path serves, against the ffmpeg CLI's own listing (empty without
+  one). `process::encoders_text` = the CLI's `-encoders` + synthetic lines for the native pairs
+  (`native_listing`), so the stream start's `pipeline::detect` / `resolve` reach the native
+  families with no ffmpeg installed. `software` is listed on Windows / macOS only with an ffmpeg
+  that has libx264 (no native software encoder there). Caps `backend` = `native` / `ffmpeg` /
+  `gst`. `PULSAR_FFMPEG_CAPTURE` / `PULSAR_NATIVE_MF=0` take the native families out of the probe.

@@ -284,7 +284,7 @@ no recovery tag there).
   when the session's renderer is `pulsar-render` — Windows (Media Foundation), macOS
   (VideoToolbox) and Linux (libavcodec / rkmpp) all run the same `stream/rtp.rs` reorder buffer
   + depacketizer (hole reports, release-at-tag, the reorder-aware report delay). Not on Linux's
-  `PULSAR_LINUX_DEMUX=ffmpeg` libavformat demux, and not with an mpv / ffplay fallback: neither
+  `PULSAR_LINUX_DEMUX=ffmpeg` libavformat demux, and not with the mpv fallback: it never
   reports a hole, and `hold.rs` skips the keyframe request on an unrepaired loss while RFI is on
   (`rfi_reach`). Untested in a real Linux / macOS session (unit tests + type checks only).
 - The report goes out from the renderer's RTP receive thread (`rtp::report_rfi`, the `pump`
@@ -653,8 +653,8 @@ pulsar-render`); never run on a Mac. The macOS analogue of `win/`:
   `render_parent`, read on the main thread), `viewrect` is in **points** (CSS px) on macOS
   (`io_cmds::native_view_rect`), tab tear-off sends `reparent 0x<windowNumber>`
   (`tabwin::move_video`), codec / monitor switches respawn it (`respawn_render_for_codec`), and
-  `caps.rs` takes the decoders from its `--probe`. mpv (then the bundled ffplay) only plays
-  when the renderer fails to start.
+  `caps.rs` takes the decoders from its `--probe`. A system-installed mpv only plays
+  when the renderer fails to start (nothing is bundled for that).
 - **Input:** the keyboard never leaves the app (the panel is never key). The panel ignores the
   mouse — clicks reach the app's session view, which already does click-to-control and the
   remote pointer on macOS — except while the overlay is open or the pointer is on the
@@ -678,7 +678,8 @@ pulsar-render`); never run on a Mac. The macOS analogue of `win/`:
   are never released — the drawable pool runs dry, `nextDrawable` blocks for its 1 s timeout
   and the video freezes, and memory grows every frame. Keep any new AppKit / Metal call inside
   the loop body (or its own pool).
-- **Errors to the user:** when pulsar-render, mpv and ffplay all fail, `play.rs` sends
+- **Errors to the user:** when pulsar-render and mpv both fail (Windows: when pulsar-render
+  fails — there is no fallback renderer), `play.rs` sends
   `!@session.rendererFailed` on `host-stats`; the UI maps `!@<key>` through i18n
   (`media.svelte.ts` `statsVideoError`) and shows it as the session's video error.
 - **Orphans:** no job object on macOS — the renderer exits when its parent process changes.

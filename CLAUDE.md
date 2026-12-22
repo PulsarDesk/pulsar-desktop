@@ -42,15 +42,16 @@ This file is the **index**. Read the topic file before working in its area:
 ```bash
 bun install
 bun run tauri dev      # the real app (NOT `cargo tauri`)
-bun run tauri build    # installers (bundles ffmpeg — see below)
+bun run tauri build    # installers (no ffmpeg / ffplay inside — see below)
 bun run dev            # UI only in a browser (mock)
 bun run build          # static SPA → build/
 ```
 
-> **Bundled ffmpeg:** host capture/encode fallback ships ffmpeg inside the app at
-> `src-tauri/resources/ffmpeg[.exe]` — git-ignored, fetched per-platform by
-> `scripts/fetch-ffmpeg.mjs` (CI runs it automatically). At runtime `ffmpeg_bin()`
-> (`src-tauri/src/process.rs`) resolves the bundled copy first, then PATH.
+> **No bundled ffmpeg / ffplay:** packages ship neither (they were most of the 150–210 MB).
+> Every feature has a native path; the ffmpeg CLI is only a last-resort fallback when the user
+> has one: `ffmpeg_bin()` (`src-tauri/src/process.rs`) resolves a copy in resources / next to
+> the exe, then PATH, and callers check `ffmpeg_available()` first. The .deb *recommends*
+> `ffmpeg`. `scripts/fetch-ffmpeg.mjs` is dev tooling only (tests that drive the CLI).
 
 Dev-loop gotchas:
 

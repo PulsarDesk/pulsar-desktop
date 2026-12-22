@@ -88,14 +88,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest,     name: macos-arm64, args: '--target aarch64-apple-darwin', rust_targets: 'aarch64-apple-darwin', ffmpeg: '' }
-          - { os: macos-latest,     name: macos-x64,   args: '--target x86_64-apple-darwin',  rust_targets: 'x86_64-apple-darwin',  ffmpeg: '--os macos --arch x64' }
-          - { os: windows-latest,   name: windows-x64, args: '', rust_targets: '', ffmpeg: '' }
+          - { os: macos-latest,     name: macos-arm64, args: '--target aarch64-apple-darwin', rust_targets: 'aarch64-apple-darwin', fetch_args: '' }
+          - { os: macos-latest,     name: macos-x64,   args: '--target x86_64-apple-darwin',  rust_targets: 'x86_64-apple-darwin',  fetch_args: '' }
+          - { os: windows-latest,   name: windows-x64, args: '', rust_targets: '', fetch_args: '' }
           # Windows on ARM (Snapdragon X): cross-built on the x64 runner. Best-effort until
           # there is ARM64 hardware to test on — a failure here never blocks the release.
-          - { os: windows-latest,   name: windows-arm64, args: '--target aarch64-pc-windows-msvc', rust_targets: 'aarch64-pc-windows-msvc', ffmpeg: '--os windows --arch arm64', experimental: true }
-          - { os: ubuntu-22.04,     name: linux-x64,   args: '', rust_targets: '', ffmpeg: '' }
-          - { os: ubuntu-22.04-arm, name: linux-arm64, args: '', rust_targets: '', ffmpeg: '' }   # OrangePi / Raspberry Pi
+          - { os: windows-latest,   name: windows-arm64, args: '--target aarch64-pc-windows-msvc', rust_targets: 'aarch64-pc-windows-msvc', fetch_args: '--arch arm64', experimental: true }
+          - { os: ubuntu-22.04,     name: linux-x64,   args: '', rust_targets: '', fetch_args: '' }
+          - { os: ubuntu-22.04-arm, name: linux-arm64, args: '', rust_targets: '', fetch_args: '' }   # OrangePi / Raspberry Pi
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
     steps:
@@ -142,24 +142,14 @@ jobs:
       - name: Stamp version
         run: bun scripts/bump-version.mjs ${{ needs.prepare.outputs.version }}
 
-      - name: Fetch bundled ffmpeg
-        run: bun scripts/fetch-ffmpeg.mjs ${{ matrix.ffmpeg }}
-
-      # ffplay is the FALLBACK renderer: Windows when pulsar-render is missing, macOS
-      # when mpv is not installed (software decode, so a fresh Mac still gets video).
-      # tauri.{windows,macos}.conf.json bundle resources/ffplay(.exe).
-      - name: Fetch bundled ffplay (fallback renderer)
-        if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')
-        run: bun scripts/fetch-player.mjs ${{ matrix.ffmpeg }}
-
       # Windows driver payloads (Interception / ViGEmBus / Virtual-Audio-Driver /
       # nefcon / usbip-win2) land in src-tauri/resources/ and are listed under
       # bundle.resources in tauri.windows.conf.json — without them the tauri bundler
-      # FAILS. usbip-win2 is per arch (kernel driver): matrix.ffmpeg carries
+      # FAILS. usbip-win2 is per arch (kernel driver): matrix.fetch_args carries
       # `--arch arm64` for the cross-built ARM64 job; empty = the runner's x64.
       - name: Fetch bundled Windows drivers (ViGEm/Interception/Virtual-Audio-Driver/nefcon/usbip-win2)
         if: startsWith(matrix.os, 'windows')
-        run: bun scripts/fetch-drivers.mjs ${{ matrix.ffmpeg }}
+        run: bun scripts/fetch-drivers.mjs ${{ matrix.fetch_args }}
 
       # pulsar-render is the DEFAULT video renderer on Windows and Linux, and the
       # native OVERLAY renderer on macOS. It's a separate workspace crate — tauri-action
@@ -316,7 +306,7 @@ jobs:
           sudo apt-get install -y dpkg-dev binutils
           bun run tauri build --no-bundle
           python3 scripts/deb/runtime-dependencies.py --output "$RUNNER_TEMP/deb-deps.json" \
-            target/release/pulsar src-tauri/resources/pulsar-render src-tauri/resources/ffmpeg
+            target/release/pulsar src-tauri/resources/pulsar-render
           jq -s '.[0] * .[1]' "$RUNNER_TEMP/appimage.conf.json" "$RUNNER_TEMP/deb-deps.json" > "$RUNNER_TEMP/linux-bundle.conf.json"
           mv "$RUNNER_TEMP/linux-bundle.conf.json" "$RUNNER_TEMP/appimage.conf.json"
 
@@ -400,7 +390,7 @@ jobs:
         run: echo "::warning title=pulsar-render-rkmpp::Bundling with the Rockchip renderer variant failed; the linux-arm64 bundles were rebuilt without it. See the 'Build app bundles' step log."
 
       # The AppImage must start and stream on distros other than the 22.04 it was built on:
-      # run its `--selftest` (bundled gst encode, pulsar-render libs, ffmpeg) in clean
+      # run its `--selftest` (bundled gst encode, pulsar-render libs; an ffmpeg CLI is optional) in clean
       # containers — once without libva/libjack (bundled copies) and once with them.
       # A FAIL here stops the release before anything is published.
       - name: Smoke-test the AppImage on other distros
@@ -459,7 +449,7 @@ jobs:
           if [ -n "${{ matrix.rust_targets }}" ]; then TDIR="target/${{ matrix.rust_targets }}/release"; fi
           # Tauri renames the main binary to the productName.
           cp "$TDIR/Pulsar.exe" setup-payload/pulsar.exe 2>/dev/null || cp "$TDIR/pulsar.exe" setup-payload/pulsar.exe
-          cp src-tauri/resources/ffmpeg.exe src-tauri/resources/pulsar-render.exe src-tauri/resources/ffplay.exe setup-payload/resources/
+          cp src-tauri/resources/pulsar-render.exe setup-payload/resources/
           cp src-tauri/resources/interception/interception.dll setup-payload/resources/interception/
           cp src-tauri/resources/virtual-audio-driver/* setup-payload/resources/virtual-audio-driver/
           cp src-tauri/resources/nefcon/x64/nefconw.exe setup-payload/resources/nefcon/x64/

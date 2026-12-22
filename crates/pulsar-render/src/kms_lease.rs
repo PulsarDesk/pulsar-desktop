@@ -23,7 +23,11 @@
 //! No build-time dependencies: libxcb / libxcb-randr are dlopen'ed and the DRM uAPI is used
 //! through raw ioctls, so a system without them simply never leases.
 
+#[cfg(feature = "libav")]
 use ffmpeg_sys_next as ff;
+// The GStreamer build hands the same DRM_PRIME frame shape over (see avshim.rs).
+#[cfg(not(feature = "libav"))]
+use crate::avshim as ff;
 use glow::HasContext;
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int, c_ulong};

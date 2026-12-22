@@ -1,17 +1,13 @@
-//! Native video renderer: play the host's RTP/H.264 stream in a borderless
-//! fullscreen **ffplay** window with hardware decode — far lighter than the webview
-//! WebCodecs+canvas path. ffplay (bundled, statically linked SDL) reads the stream
-//! via a tiny SDP; keyboard+mouse input is captured below the OS by the Interception
-//! driver (see `kbdhook`), so a separate top-level window doesn't break control.
-//! Opt-in on all platforms (the embedded webview WebCodecs canvas is the default). On
-//! Windows it spawns ffplay; on Linux/macOS it spawns **mpv** (`spawn_mpv`, hwdec=auto →
-//! rkmpp on RK3588). It's a separate top-level window, so it's a fallback for when the
-//! embedded path can't hardware-decode; the embedded webview is preferred because it stays
-//! inside the app + keeps input capture (on Linux WebKitGTK decodes via GStreamer
-//! `mppvideodec`).
+//! Native video renderer: play the host's RTP stream natively instead of in the webview.
+//! The default everywhere is `pulsar-render` (see `crate::render`); this module holds the
+//! spawners plus the fallbacks: a system-installed **mpv** (`spawn_mpv`, hwdec=auto → rkmpp
+//! on RK3588, VideoToolbox on macOS) on Linux/macOS, the Linux `pulsar-vidsink`, and the
+//! Linux libmpv single-surface renderer. Each reads the stream via a tiny SDP; keyboard +
+//! mouse input is captured by `kbdhook`, so a separate top-level window doesn't break
+//! control. Windows has no fallback: without `pulsar-render` there is no video.
 //!
 //! Split into submodules (re-exported here so existing `native_view::*` paths are unchanged):
-//! - `spawn` — free port / SDP writer / ffplay / vidsink / render / mpv spawners.
+//! - `spawn` — free port / SDP writer / vidsink / render / mpv spawners.
 //! - `ipc` — mpv JSON-IPC helpers (pause/resume, numeric property polling).
 //! - `mpvgl` — libmpv RENDER-API single-surface renderer into a `GtkGLArea` (Linux/X11).
 

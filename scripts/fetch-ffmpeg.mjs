@@ -2,9 +2,13 @@
 // fetch-ffmpeg.mjs — download a STATIC ffmpeg binary for the current
 // (or a forced) platform into desktop-app/src-tauri/resources/.
 //
-// Pulsar bundles ffmpeg so end users install nothing. We are GPLv3, so the
+// DEV TOOLING ONLY: release packages no longer bundle ffmpeg (every feature has
+// a native path; the app uses an ffmpeg CLI only as a last-resort fallback when
+// one is on PATH). This copy is for local tests that drive the ffmpeg CLI (e.g.
+// the replay end-to-end tests, which skip without it) and for trying the
+// fallback paths. Nothing in CI or `tauri build` needs it. We are GPLv3, so the
 // GPL ffmpeg builds below are license-compatible. Each chosen build includes
-// the screen-capture indev + libx264 we need:
+// the screen-capture indev + libx264:
 //   - Windows x64 : gdigrab     + libx264   (BtbN GPL)
 //   - Windows arm64: gdigrab    + libx264 + h264_mf (BtbN GPL, winarm64)
 //   - Linux  x64  : x11grab     + libx264   (BtbN GPL)
@@ -18,11 +22,6 @@
 //   node scripts/fetch-ffmpeg.mjs                 # auto-detect host
 //   node scripts/fetch-ffmpeg.mjs --os linux --arch arm64   # force target
 //   FFMPEG_TARGET_OS=macos FFMPEG_TARGET_ARCH=arm64 node scripts/fetch-ffmpeg.mjs
-//
-// In CI the host runner already matches the wanted OS for native builds, so a
-// plain `node scripts/fetch-ffmpeg.mjs` Just Works on each matrix runner.
-// (For Linux arm64 you typically build on an x64 runner and cross-fetch with
-//  --os linux --arch arm64.)
 
 import { createWriteStream } from "node:fs";
 import { mkdir, rm, chmod, readdir, stat, rename, mkdtemp } from "node:fs/promises";

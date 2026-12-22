@@ -568,3 +568,28 @@ impl Drop for VtEncoder {
 		}
 	}
 }
+
+/// The codecs VideoToolbox opens a real-time session for on this Mac, as the native host path
+/// configures it ([`VtEncoder::new`]: hardware preferred, VT's software encoder allowed): the
+/// host's encode-caps probe for the `videotoolbox` family (it replaced the ffmpeg one-frame
+/// `h264_videotoolbox` / `hevc_videotoolbox` probes). AV1 is never listed: VideoToolbox has no
+/// AV1 encoder. Cached for the process.
+pub fn vt_codecs() -> &'static [crate::Codec] {
+	use std::sync::OnceLock;
+	static CACHE: OnceLock<Vec<crate::Codec>> = OnceLock::new();
+	CACHE.get_or_init(|| {
+		let mut out = Vec::new();
+		for (vt, codec) in [(VtCodec::H264, crate::Codec::H264), (VtCodec::Hevc, crate::Codec::H265)] {
+			let spec = VtSpec { codec: vt, width: 1920, height: 1080, fps: 60, bitrate_kbps: 10_000, low_latency: true };
+			match VtEncoder::new(spec, Box::new(|_: EncodedAu<'_>| {})) {
+				Ok(enc) => {
+					drop(enc);
+					out.push(codec);
+				}
+				Err(e) => tracing::info!(?codec, %e, "VideoToolbox probe: codec unavailable"),
+			}
+		}
+		tracing::info!(codecs = ?out, "VideoToolbox probe");
+		out
+	})
+}

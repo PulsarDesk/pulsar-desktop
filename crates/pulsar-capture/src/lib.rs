@@ -499,7 +499,7 @@ pub mod window;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{display_rect, list_displays, start_capture_encode};
+pub use mac::{display_rect, list_displays, start_capture_encode, vt_codecs};
 pub use window::{
 	find_window_for_launch, list_windows as list_capture_windows, window_pid, WindowDesc,
 };
@@ -523,7 +523,12 @@ mod encode;
 pub use encode::gpu_vendors;
 // The display GPU's hardware encoders through Media Foundation (non-NVIDIA hosts' native path).
 #[cfg(windows)]
-pub use encode::mf_probe::{mf_codecs, mf_hevc_main10, mf_report};
+pub use encode::mf_probe::{mf_codecs, mf_hevc_main10, mf_report, mf_vendor_codecs};
+// Windows audio capture endpoints (WASAPI), for the host's audio-source setting.
+#[cfg(windows)]
+mod audio_devices;
+#[cfg(windows)]
+pub use audio_devices::audio_capture_devices;
 #[cfg(any(windows, target_os = "linux"))]
 pub use encode::{nvenc_codecs, nvenc_supported};
 // Linux: the NVENC SDK on a CUDA context, fed system-memory NV12 frames (the host's x11grab /

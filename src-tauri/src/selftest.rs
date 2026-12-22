@@ -96,11 +96,14 @@ mod linux {
 				.ok_or_else(|| "bundled resources dir not found".into()),
 		);
 		if let Some(res) = &res {
-			let mut ff = Command::new(res.join("ffmpeg"));
+			// Releases no longer bundle ffmpeg: the app uses an ffmpeg CLI (a bundled copy, else
+			// the system's on PATH) only as a last-resort fallback, so a missing one is a WARN.
+			let bundled = res.join("ffmpeg");
+			let mut ff = Command::new(if bundled.is_file() { bundled } else { PathBuf::from("ffmpeg") });
 			ff.args(["-hide_banner", "-version"]);
 			r.line(
-				true,
-				"ffmpeg",
+				false,
+				"ffmpeg (fallback only)",
 				run_tool(ff).map(|o| o.lines().next().unwrap_or("").to_string()),
 			);
 			// Same lib resolution as the real renderer (process.rs), so a missing/shadowed

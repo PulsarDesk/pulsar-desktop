@@ -57,7 +57,7 @@ fn my_pid() -> i32 {
 	std::process::id() as i32
 }
 
-/// `pid` is a direct child of this process (the pulsar-render / mpv / ffplay renderer).
+/// `pid` is a direct child of this process (the pulsar-render / mpv renderer).
 fn is_child(pid: i32) -> bool {
 	if pid <= 0 {
 		return false;
@@ -457,7 +457,7 @@ unsafe fn geometry() {
 	let cursor = cursor_pos();
 	let (frac, view) = engine::rect_inputs();
 	let layer0: Vec<Win> = wins.iter().copied().filter(|w| w.layer == 0).collect();
-	// The renderer: a child process's window (pulsar-render / mpv / ffplay). Several (split
+	// The renderer: a child process's window (pulsar-render / mpv). Several (split
 	// panes, a parked inactive one): the one under the cursor, else the largest.
 	let me = my_pid();
 	let area = |r: Rect| (r.2 - r.0) * (r.3 - r.1);
