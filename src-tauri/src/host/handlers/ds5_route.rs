@@ -11,8 +11,9 @@
 //! default, or a failing endpoint capture: process loopback, as before (the pad audio leaks
 //! again meanwhile; accepted). Decision logic: `pulsar_core::audio::SourceRouter`.
 //!
-//! **Host-silent redirect armed** (game mode's usual case): the default endpoint is then the
-//! virtual sink (Steam Streaming Speakers), and its slider is the host's volume. Its loopback
+//! **Host-silent redirect armed** (game mode's usual case), or the host picked the virtual sink
+//! itself: the default endpoint is then the virtual sink (Steam Streaming Speakers), and its slider
+//! is the host's volume. Its loopback
 //! is not real-time (46.8k–56.4k frames/s, bursty — audio.md), so it is **paced**: no silence
 //! fill, a jitter buffer with a drift-correcting resampler (`pulsar_core::audio::
 //! DriftResampler`, 30 ms target growing to 60 ms on underruns) and a wall-clock pacer that
@@ -324,7 +325,7 @@ fn run_endpoint_capture(id: &str, mux: &SharedMux, state: &Arc<EndpointState>, p
 			return;
 		}
 		tracing::info!(
-			"audio: endpoint is the host-silent virtual sink — paced through a jitter buffer"
+			"audio: endpoint is the virtual sink — paced through a jitter buffer"
 		);
 	}
 	loop {
@@ -449,6 +450,13 @@ fn allowed(mode: ProcessLoopbackMode) -> bool {
 	}
 }
 
+/// Whether endpoint `id` is the virtual sink, the one non-real-time endpoint we tap: the armed
+/// host-silent redirect's, or the installed one (`installed`, asked only when needed) that the host
+/// uses as its default output without a redirect.
+fn needs_pacing(id: &str, armed: Option<&str>, installed: impl FnOnce() -> Option<String>) -> bool {
+	armed == Some(id) || installed().is_some_and(|sink| sink == id)
+}
+
 fn control(mux: SharedMux, mode: ProcessLoopbackMode, shape: Shape) {
 	let mut router = SourceRouter::new();
 	let mut watch: Option<pulsar_core::audio::DefaultRenderWatch> = None;
@@ -501,8 +509,10 @@ fn control(mux: SharedMux, mode: ProcessLoopbackMode, shape: Shape) {
 		match d.action {
 			RouteAction::None => {}
 			RouteAction::Start(id) => {
-				// The host-silent virtual sink is the one non-real-time endpoint we tap.
-				let paced = super::REDIRECT_SINK_ID.lock().unwrap().as_deref() == Some(id.as_str());
+				let armed = super::REDIRECT_SINK_ID.lock().unwrap().clone();
+				let paced = needs_pacing(&id, armed.as_deref(), || {
+					super::locate_virtual_sink().ok().flatten().map(|d| d.id)
+				});
 				capture = Some(EndpointCapture::start(
 					id,
 					&mux,
@@ -586,6 +596,16 @@ mod tests {
 		// Teardown ends both captures, active or not.
 		epoch.fetch_add(1, Ordering::SeqCst);
 		assert!(process.write(&packet).is_err() && endpoint.write(&packet).is_err());
+	}
+
+	#[test]
+	fn the_virtual_sink_is_paced_with_and_without_a_redirect() {
+		let sink = || Some("sink".to_string());
+		assert!(needs_pacing("sink", Some("sink"), || unreachable!("armed: no lookup")));
+		assert!(needs_pacing("sink", None, sink), "picked as the default by hand");
+		assert!(!needs_pacing("speakers", None, sink));
+		assert!(!needs_pacing("speakers", Some("sink"), sink));
+		assert!(!needs_pacing("speakers", None, || None), "no virtual sink installed");
 	}
 
 	#[test]
