@@ -6,16 +6,16 @@ Part of the pulsar-desktop agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
 A second Opus/RTP stream parallel to video. Implementation lives in
 **pulsar-core `audio/`**; this repo spawns it from `src-tauri/src/host/handlers.rs`
-(`spawn_loopback_audio`, `run_loopback_capture_tracking`, `opus_rtp_output_layout`,
-`audio_command_layout`, `set_host_muted`).
+(`start_audio_and_mute`) and the modules in `src-tauri/src/host/handlers/`. No capture needs an
+ffmpeg CLI; an installed one is the last fallback, always in stereo.
 
 - **Windows default: process loopback, Exclude mode** — every process except
   Pulsar's own tree (`spawn_process_loopback_audio` with
   `ProcessLoopbackMode::Exclude` and our PID). It taps the app streams *before*
   the endpoint volume and mute, so a host muted or at 0 % still streams full-level
   audio. Measured on the Realtek host muted at 0 %: endpoint loopback = pure
-  silence, process loopback = a test tone at −14 dBFS. Stereo only (fixed 48 kHz
-  f32 format); Win10 20H1+. A launched game / picked window uses Include mode on
+  silence, process loopback = a test tone at −14 dBFS. Fixed 48 kHz stereo
+  f32 format (5.1 / 7.1 has its own capture, below); Win10 20H1+. A launched game / picked window uses Include mode on
   its PID instead. Also used while a host-silent redirect to the virtual sink is
   armed: the host's volume slider is then the sink's, and that sink's endpoint
   loopback neither ignored it (−12 dB at 0.41 → 0.10) nor ran in real time
@@ -49,7 +49,7 @@ A second Opus/RTP stream parallel to video. Implementation lives in
   blocks. Stats every 10 s: `audio: virtual-sink jitter buffer`. A default-device change restarts the
   endpoint capture on the new id (process loopback meanwhile). The endpoint is
   never opened while muted (latched silence, below). Only the in-process
-  encoder path does this; the ffmpeg fallback and surround keep their paths.
+  encoder path does this, in stereo and in surround; the ffmpeg fallback does not.
 - **Encoded in-process** (`host/handlers/opus_rtp.rs`): libopus, 10 ms frames,
   128 kb/s, RTP PT 97 to the same destination; stops when the session's
   `ProcEpoch` moves (re-stream / teardown). ffmpeg reading the PCM from a pipe
@@ -57,10 +57,12 @@ A second Opus/RTP stream parallel to video. Implementation lives in
   flag changes that) — ~85 ms extra delay and bursty packets. ffmpeg remains
   the fallback if the encoder can't start.
 - **Fallback: WASAPI loopback** of the default render endpoint (the
-  OBS/Sunshine approach — no virtual-audio-capturer/Stereo Mix needed). Used for
-  a surround request or when process loopback fails to start. Rust thread pipes
-  PCM into ffmpeg `pipe:0`; ffmpeg does Opus/RTP (with the 85 ms lumps above). Silence-filled so the timeline tracks
+  OBS/Sunshine approach — no virtual-audio-capturer/Stereo Mix needed). Used
+  when process loopback fails to start. Without an ffmpeg CLI it feeds the in-process encoder
+  (`endpoint_pcm.rs`); with one, a Rust thread still pipes PCM into ffmpeg `pipe:0`, which does
+  Opus/RTP (with the 85 ms lumps above). Silence-filled so the timeline tracks
   wall-clock.
+- **5.1 / 7.1** (2026-12-22, not run on hardware): see "Surround" below.
 - **Audio quality** (`StreamReq.audio_quality`, `AudioQuality`): Standard =
   Opus 128 kb/s, High = Opus 320 kb/s, Raw = uncompressed L16 (RTP PT 98, 5 ms
   / 960 B packets, ~1.6 Mb/s) from the in-process encoder; hosts that can send
@@ -78,7 +80,8 @@ A second Opus/RTP stream parallel to video. Implementation lives in
   on macOS for an empty / `loopback` / `system` device) and also with a host-silent redirect
   armed (SCK taps the apps, not the output device). Encoded by the same in-process Opus/L16
   encoder as Windows (`handlers/opus_rtp.rs`, `spawn_system_audio_mac`), ffmpeg on its stdin as
-  the fallback. Stereo only: a surround request, macOS < 13 or a start failure keep the
+  the fallback. Stereo only, also for a client that asked for surround (below); macOS < 13 or a
+  start failure keep the
   AVFoundation input below (`AvFoundation(0)` is usually the microphone). The idle silence
   follows the wall clock (frames owed since the idle stretch began minus frames written). A
   `system` / `loopback` / `wasapi` sentinel is never passed to ffmpeg as a device name:
@@ -87,7 +90,7 @@ A second Opus/RTP stream parallel to video. Implementation lives in
   `@DEFAULT_MONITOR@`, the host-silent null sink's `.monitor`, or a named source) is read by
   `parec --raw --format=float32le --rate=48000 --channels=2 --latency-msec=10` into the same
   in-process Opus / L16 encoder (`spawn_pulse_audio_linux`), so Linux hosts advertise
-  `audio_raw` too. ffmpeg `-f pulse` stays the fallback (surround, no `parec` /
+  `audio_raw` too. ffmpeg `-f pulse` stays the fallback (no `parec` /
   pulseaudio-utils (the packages recommend it), `PULSAR_LINUX_PAREC=0`, or a `parec` that ends without data or delivers
   none in 3 s (then killed) — its reader thread starts the fallback itself, under the `procs`
   lock and only for the same stream generation, `process::spawn_tracked_current`; `parec` dies
@@ -95,14 +98,59 @@ A second Opus/RTP stream parallel to video. Implementation lives in
   -fflags nobuffer`; the server-sized ~50 ms ones delayed every packet). Whether a capture
   of `@DEFAULT_MONITOR@` follows a default-output change mid-stream is not verified (it is
   resolved when the stream connects; a re-stream picks the new default).
-- **dshow / Pulse `.monitor` / AVFoundation** on Linux/macOS, or when the user
-  names a device (`Config::audio_input` non-empty → `audio_loopback()` false).
+- **A capture device picked by name** (`Config::audio_input`, Settings → Streaming → Audio source;
+  2026-12-22, not run on hardware): Windows and macOS record it with SDL3 into the in-process
+  encoder (`host/handlers/named_source.rs`), Linux names a pulse source for `parec`. The Windows
+  list (`list_audio_sources`) is SDL's recording devices, whose names are the endpoint names
+  DirectShow has too, so a saved choice keeps working; an installed ffmpeg adds its DirectShow
+  filters (`virtual-audio-capturer`). macOS lists nothing, as before: a hand-written name works
+  now, and an AVFoundation index (the only form it had) counts SDL's list without an ffmpeg (the
+  two orders were not compared). A device that is not found goes to an installed ffmpeg
+  (`-f dshow` / `-f avfoundation`), else the system mix is streamed. One that disappears while it
+  runs is silent until it is back. A device with exactly 6 or 8 channels is sent as surround to a
+  client that asked for it.
 - **Audio parity (2026-11-15, LOCAL, untested in a real session):** a client that sends
   `StreamReq::audio_fec` (media-over-session) gets Reed-Solomon parity next to the audio
   (`TAG_AUDIO_FEC`, pulsar-core `media::AudioFecEncoder`, built in the host's audio forwarder
   from the RTP stream whatever encoded it): RS(2+1) over 10 ms Opus, RS(4+2) over 5 ms L16 —
   ~20 ms per block, 50 % parity (+64 kbit/s on Standard). Every desktop host advertises
   `audio_fec`. The mobile host (Kotlin encoder, no forwarder parity) does not send it.
+
+## Surround (5.1 / 7.1)
+
+Only the PS5 app asks for it (its Surround setting: `StreamReq.audio_layout`); the desktop and
+mobile clients ask for stereo, play stereo and get stereo. **Before 2026-12-22 no host ever sent
+it:** ffmpeg refuses the stream ("Multistream opus not supported in RTP", checked with ffmpeg in
+WSL), and the host capped every request at `Config.audio_layout`, which is stereo and has no
+setting. The cap is gone: the client gets the layout it asked for when the captured output has more
+than two channels, plain stereo otherwise. Never a third count: nothing in the stream names it.
+
+- **Encoder** (`opus_ms.rs`): libopus's surround encoder through `opusic-sys` (the library the
+  `opus` crate links), mapping family 1: 5.1 = 4 streams, 2 coupled, `[0,4,1,2,3,5]`; 7.1 = 5, 3,
+  `[0,6,1,2,3,4,5,7]`; channels in Vorbis order (FL FC FR RL RR LFE / FL FC FR SL SR RL RR LFE).
+  `ChannelLayout::opus_mapping()` of pulsar-core says identity: do not use it. Same settings as
+  stereo (restricted low delay, 10 ms, VBR, complexity 10, PT 97), 256 / 450 kb/s Standard and
+  510 / 640 kb/s High (Raw = High). A packet is held to `RTP_MAX_PACKET` (1136 B).
+- **Remix** (`remix.rs`): by speaker mask into the asked layout. 7.1 into 5.1 adds the back pair
+  3 dB down; 5.1 into 7.1 puts its pair at the sides; quad, 2.1, 7.1.4 keep their speakers.
+- **Changing channels in a running stream**: `StreamLink` retires the old sink and jumps the
+  sequence number by 0x4000. The PS5 app takes a stream for stereo after 8 packets its surround
+  decoder refused and only looks again on `Repaired::Restart` (more than 64 ahead).
+- **Windows** (`surround_win.rs`): process loopback in the output's own channel count and mask
+  (own code, pulsar-core's asks for stereo) with the DualSense and App-sounds routing, then the
+  endpoint loopback, then stereo. The output is looked at every second; a change seen twice
+  restarts the capture. With host-silent armed the virtual sink is set to the asked layout, so
+  games render surround on a PC with stereo speakers. `PULSAR_SURROUND_CAPTURE=process|endpoint|0`.
+- **Linux**: the source's channels come from `pactl` (`pulse_channels`), `parec` records 6 or 8
+  with a spelled-out channel map; the call echo is removed per channel. Decided when the stream
+  starts: another default output needs a re-stream. A null sink armed by a stereo session stays
+  stereo until it is released.
+- **macOS**: stereo. ScreenCaptureKit records 1 or 2 channels (Apple's documentation of
+  `SCStreamConfiguration.channelCount`; other values fall back to stereo). Core Audio process taps
+  (macOS 14.2+) might give more; not done.
+- **Tests** decode with the PS5 app's decoder settings, copied into `opus_ms::ps5`: a tone per
+  channel (place, level), one channel at a time, loudest packets, stereo ↔ surround through the
+  real `AudioRepair`, and on Linux the whole capture with stand-in `pactl` / `parec` scripts.
 
 ## Client playback (every desktop platform)
 

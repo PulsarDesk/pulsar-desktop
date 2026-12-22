@@ -185,7 +185,7 @@ VideoToolbox → RTP with live bitrate / keyframe / display switch (see host-enc
 system mix without Pulsar via ScreenCaptureKit audio (see audio.md); Screen Recording
 permission notice on the home screen; the absolute pointer and the ffmpeg fallback follow the
 picked display. Not possible on macOS: RFI and intra refresh (VideoToolbox has no API),
-surround system audio (SCK gives at most stereo). Possible but not done: the ghost-pointer
+surround system audio (SCK gives at most stereo; Windows and Linux have it: audio.md "Surround"). Possible but not done: the ghost-pointer
 region. Since the `parity/all` merge, per-window capture comes from `parity/window-capture`
 (SCK window → rawvideo → ffmpeg, not the in-process VideoToolbox path), and the absolute
 pointer follows each session's own display (`DesktopInput::set_display`, `parity/host-displays`);
