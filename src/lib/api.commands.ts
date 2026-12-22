@@ -493,6 +493,10 @@ export const api = {
 	logDirPath: () => invoke<string>('log_dir_path'),
 	/** Open the app log directory in the file manager; resolves to its path. */
 	openLogDir: () => invoke<string>('open_log_dir'),
+	/** The hardware report as text (English). Reads earlier probe results, starts no probe. */
+	hardwareReport: () => invoke<string>('hardware_report'),
+	/** Open the GitHub hardware report form in the browser. */
+	openHardwareReportForm: () => invoke<void>('open_hardware_report_form'),
 	/** Persistent renderer status banner (empty text clears it). */
 	renderBanner: (id: number, text: string) => invoke<void>('render_banner', { id, text }),
 	/** One chat line into the native overlay's Chat view ('in' = from the host,

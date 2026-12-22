@@ -129,6 +129,10 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 			] as unknown as T);
 		case 'local_ip':
 			return Promise.resolve('192.168.1.42' as unknown as T);
+		case 'hardware_report':
+			return Promise.resolve(
+				'Pulsar hardware report\nPulsar: 0.0.0 (browser preview)\n\nEncoders\n  not probed yet\n\nDecoders\n  not probed yet\n' as unknown as T
+			);
 		case 'node_port':
 			return Promise.resolve(21118 as unknown as T);
 		case 'avatar_preview':
