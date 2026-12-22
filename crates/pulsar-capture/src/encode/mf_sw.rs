@@ -23,7 +23,8 @@
 //! fails. [`limits`] bounds size and frame rate to what a CPU can keep up with.
 //!
 //! Run on Windows 11 x64 (Ryzen with Vega, 2026-12-22): 1080p30 and 762p60 hold their frame rate at
-//! 6-9 ms and 70-80 % of one core. The stream carries no colour description and no range flag.
+//! 6-9 ms and 70-80 % of one core. The encoder writes no colour description and no range flag;
+//! `vui.rs` adds them (BT.709 limited) to the SPS of every keyframe.
 //!
 //! Knobs: `PULSAR_MF_SOFTWARE=0` (not offered), `PULSAR_MF_SW_CPU_CONVERT=1` (convert on the
 //! CPU), `PULSAR_MF_VBV_FRAMES`, `PULSAR_MF_RC`, `PULSAR_MF_QVS`, `PULSAR_IDR_SEC`.
@@ -380,6 +381,7 @@ impl Mft {
 			}
 			if key {
 				au = with_parameter_sets(&self.transform, Codec::H264, au, &mut self.seq_header);
+				au = crate::vui::complete_sdr_colour(Codec::H264, au);
 			}
 			super::submit::dump_bitstream(&au);
 			if let Some(rtp) = &self.rtp {
