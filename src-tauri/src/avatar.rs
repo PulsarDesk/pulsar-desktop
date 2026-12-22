@@ -42,8 +42,8 @@ pub(crate) fn data_url(img: &[u8]) -> String {
 pub(crate) fn avatar_png(app: &tauri::AppHandle, mode: &str) -> Option<Vec<u8>> {
 	match mode {
 		"anonymous" => None,
-		// Wallpaper formats neither the `image` crate nor (Windows) WIC can decode
-		// (JXL/AVIF — modern distro defaults) fall through to the ffmpeg CLI, if there is one.
+		// Wallpaper formats neither the `image` crate nor the OS (WIC / gdk-pixbuf) can decode
+		// fall through to the ffmpeg CLI, if there is one.
 		"wallpaper" => wallpaper_png().or_else(|| wallpaper_via_ffmpeg(app)),
 		// "user" (and any unknown value — fail open to the default behavior).
 		_ => self_avatar_png().or_else(|| wallpaper_via_ffmpeg(app)),
@@ -99,6 +99,26 @@ fn load_image(path: &std::path::Path) -> Option<image::DynamicImage> {
 	// TIFF, GIF, ICO, …) — the formats Windows lets a user set as a wallpaper.
 	#[cfg(target_os = "windows")]
 	let img = img.or_else(|| wic::decode(path));
+	// Linux: the desktop's own image loaders (AVIF / JPEG XL wallpapers).
+	#[cfg(target_os = "linux")]
+	let img = img.or_else(|| pixbuf_decode(path));
+	img
+}
+
+/// Linux: decode through `gdk-pixbuf-thumbnailer` (part of gdk-pixbuf, which the webview pulls
+/// in; some distros split the tool off), so every format the desktop has a loader for works.
+#[cfg(target_os = "linux")]
+fn pixbuf_decode(path: &std::path::Path) -> Option<image::DynamicImage> {
+	static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	let tmp = std::env::temp_dir().join(format!("pulsar-pixbuf-{}-{n}.png", std::process::id()));
+	let mut cmd = std::process::Command::new("gdk-pixbuf-thumbnailer");
+	cmd.args(["-s", "1024"]).arg(path).arg(&tmp);
+	// A system tool: not with an AppImage's bundled libraries.
+	pulsar_core::capture::use_system_gst_env(&mut cmd);
+	let ok = crate::replay::output_within(&mut cmd, std::time::Duration::from_secs(10)).is_ok_and(|o| o.status.success());
+	let img = if ok { std::fs::read(&tmp).ok().and_then(|b| image::load_from_memory(&b).ok()) } else { None };
+	let _ = std::fs::remove_file(&tmp);
 	img
 }
 
@@ -248,7 +268,7 @@ fn wallpaper_candidates() -> Vec<std::path::PathBuf> {
 
 /// The main display's wallpaper: KDE Plasma's appletsrc first (the desktop this
 /// project is developed on), then gsettings (GNOME and schema-followers). A
-/// candidate the `image` crate can't decode (JXL/AVIF defaults on modern distros)
+/// candidate neither the `image` crate nor gdk-pixbuf can decode
 /// falls through to the ffmpeg CLI fallback in `wallpaper_via_ffmpeg` (when there is one).
 #[cfg(target_os = "linux")]
 fn wallpaper_candidates() -> Vec<std::path::PathBuf> {
@@ -298,8 +318,8 @@ fn wallpaper_image() -> Option<image::DynamicImage> {
 		.find_map(|p| load_image(&p))
 }
 
-/// Last resort: decode + square-crop a wallpaper neither `image` nor (Windows) WIC can read
-/// (JXL/AVIF…) with the ffmpeg CLI — only when the user has one (nothing is bundled any more);
+/// Last resort: decode + square-crop a wallpaper neither `image` nor the OS (WIC / gdk-pixbuf) can
+/// read with the ffmpeg CLI — only when the user has one (nothing is bundled any more);
 /// otherwise no avatar. Produces the final small JPEG directly (scale+crop in-filter).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn wallpaper_via_ffmpeg(app: &tauri::AppHandle) -> Option<Vec<u8>> {
@@ -335,7 +355,7 @@ fn wallpaper_via_ffmpeg(app: &tauri::AppHandle) -> Option<Vec<u8>> {
 				])
 				.arg(&tmp);
 			crate::process::no_window(&mut cmd);
-			let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+			let ok = crate::replay::output_within(&mut cmd, std::time::Duration::from_secs(10)).is_ok_and(|o| o.status.success());
 			if ok {
 				if let Ok(jpg) = std::fs::read(&tmp) {
 					if jpg.len() <= MAX_AVATAR_BYTES {

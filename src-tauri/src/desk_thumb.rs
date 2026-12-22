@@ -122,7 +122,11 @@ mod x11grab {
 						let (w, h) = (im.width as usize, im.height as usize);
 						let bpl = im.bytes_per_line as usize;
 						let data = std::slice::from_raw_parts(im.data as *const u8, bpl * h);
-						let shift = |m: std::os::raw::c_ulong| m.trailing_zeros();
+						// The top 8 bits of each channel (a 30-bit screen has 10-bit ones).
+						let shift = |m: std::os::raw::c_ulong| {
+							let m = m as u32;
+							(32 - m.leading_zeros()).saturating_sub(8).max(if m == 0 { 0 } else { m.trailing_zeros() })
+						};
 						let (rs, gs, bs) = (shift(im.red_mask), shift(im.green_mask), shift(im.blue_mask));
 						let big = im.byte_order == xlib::MSBFirst;
 						let mut rgb = Vec::with_capacity(w * h * 3);
