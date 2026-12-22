@@ -24,7 +24,6 @@ use std::sync::Mutex;
 mod adapter; // which GPU decodes (and presents) the stream
 pub mod decode; // Media Foundation DXVA decode (Annex-B AU → NV12 ID3D11Texture2D)
 pub mod egui_paint; // minimal D3D11 painter for the egui overlay
-mod health; // when a decoder without output is replaced (GPU → CPU → another codec)
 mod menu; // the Pulsar menu in its own window next to a picture-in-picture session
 pub mod present; // NV12 → swapchain RGB via ID3D11VideoProcessor (letterbox)
 mod fsr; // FSR 1 upscale (EASU + RCAS) after the VideoProcessor (present.rs)
@@ -1391,7 +1390,7 @@ struct Renderer {
 	// ZERO-OUTPUT WATCHDOG of the CURRENT decoder instance: access units in and no picture out
 	// (an async-only HW MFT driven synchronously, an MFT wedged on this stream, a driver that
 	// fails every frame) replaces it, see `health`.
-	health: health::Health,
+	health: crate::health::Health,
 	// No decoder works for this stream (`give_up`): the app was told, and when to try again in
 	// case it had nothing else to switch to (ms on `dec_clock`).
 	nodec_told: bool,
@@ -1555,7 +1554,7 @@ impl Renderer {
 			bytes: 0,
 			dec_ms_acc: 0.0,
 			dec_n: 0,
-			health: health::Health::opened(health::Path::Gpu),
+			health: crate::health::Health::opened(crate::health::Path::Gpu),
 			nodec_told: false,
 			reopen_at: None,
 			dec_stall: Default::default(),
@@ -2017,7 +2016,7 @@ impl Renderer {
 	}
 
 	/// Open the decoder on `from`, else on what follows it (GPU → CPU). False = none opens.
-	unsafe fn open_decoder(&mut self, from: health::Path) -> bool {
+	unsafe fn open_decoder(&mut self, from: crate::health::Path) -> bool {
 		// The old one goes first: some drivers allow few decoder instances.
 		self.decoder = None;
 		// On a removed device every GPU path fails; the CPU would then look like this
@@ -2036,10 +2035,10 @@ impl Renderer {
 					// D3D device, whether through DXVA the MFT does not say).
 					say(&format!("vidsink-dec mediafoundation {}", if cpu { "sw" } else { "na" }));
 					if cpu {
-						say(&format!("vidsink-decsw {}", codec_id(self.codec)));
+						say(&format!("vidsink-decsw {}", self.codec.id()));
 					}
 					self.decoder = Some(d);
-					self.health = health::Health::opened(if cpu { health::Path::Cpu } else { p });
+					self.health = crate::health::Health::opened(if cpu { crate::health::Path::Cpu } else { p });
 					return true;
 				}
 				Err(e) => eprintln!("pulsar-render(win): decoder init failed ({p:?}): {e}"),
@@ -2062,7 +2061,7 @@ impl Renderer {
 		if !self.nodec_told {
 			self.nodec_told = true;
 			eprintln!("pulsar-render(win): no working {:?} decoder on this computer", self.codec);
-			say(&format!("vidsink-nodec {}", codec_id(self.codec)));
+			say(&format!("vidsink-nodec {}", self.codec.id()));
 		}
 	}
 
@@ -2078,7 +2077,7 @@ impl Renderer {
 			if self.reopen_at.is_some_and(|t| now < t) {
 				return;
 			}
-			if !self.open_decoder(health::Path::Gpu) {
+			if !self.open_decoder(crate::health::Path::Gpu) {
 				self.give_up();
 				return;
 			}
@@ -2100,8 +2099,8 @@ impl Renderer {
 		crate::stream::framelog(format_args!("d {} {}", au.pts_90k, texs.len()));
 		self.note_output(!texs.is_empty());
 		match self.health.on_decode(self.dec_clock.elapsed().as_millis() as u64, au.key, texs.len()) {
-			health::Step::Keep => {}
-			health::Step::Reopen(path) => {
+			crate::health::Step::Keep => {}
+			crate::health::Step::Reopen(path) => {
 				eprintln!("pulsar-render(win): access units in, no picture out — new decoder ({path:?})");
 				if !self.open_decoder(path) {
 					self.give_up();
@@ -2111,7 +2110,7 @@ impl Renderer {
 				crate::stream::rtp::NEED_IDR.store(true, Ordering::Relaxed);
 				return;
 			}
-			health::Step::Dead => {
+			crate::health::Step::Dead => {
 				self.give_up();
 				return;
 			}
@@ -2704,15 +2703,6 @@ fn say(line: &str) {
 	use std::io::Write as _;
 	println!("{line}");
 	let _ = std::io::stdout().flush();
-}
-
-/// The codec's id in the stdout protocol (the app's wire ids).
-fn codec_id(c: Codec) -> &'static str {
-	match c {
-		Codec::H264 => "h264",
-		Codec::H265 => "h265",
-		Codec::Av1 => "av1",
-	}
 }
 
 /// Parse a window handle written as decimal or `0x`-hex.

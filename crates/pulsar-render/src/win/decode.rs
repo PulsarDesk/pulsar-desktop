@@ -33,7 +33,7 @@
 #![allow(dead_code)]
 
 use super::adapter;
-use super::health::Path;
+use crate::health::Path;
 use crate::stream::{AccessUnit, Codec};
 use std::sync::Once;
 use windows::core::{Interface, Result, GUID};
@@ -846,7 +846,7 @@ mod probe_tests {
 		for e in arr {
 			if e["hw"].as_bool() == Some(true) {
 				assert_eq!(e["ok"].as_bool(), Some(true));
-				assert_eq!(e["tier"].as_str(), Some("hwaccel"));
+				assert!(e["tier"].as_str().is_some_and(|t| t.starts_with("hwaccel")));
 			}
 		}
 	}

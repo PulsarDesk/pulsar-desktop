@@ -17,6 +17,10 @@ mod hdr_ref;
 // otherwise) and the YCbCr → RGB constants every backend uses. Pure Rust, tested everywhere.
 #[allow(dead_code)] // each backend uses its own part
 mod colour;
+// When a decoder that shows nothing is replaced, and by what (Windows, macOS). Pure.
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod health;
 
 /// Select the native overlay language from the app's `--lang tr|en|zh` argument.
 fn apply_lang() {

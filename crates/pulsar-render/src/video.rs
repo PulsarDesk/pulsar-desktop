@@ -196,6 +196,17 @@ fn report_no_decoder(codec: crate::stream::Codec) {
 	notify_frame();
 }
 
+/// Say that only the CPU decodes this stream (`vidsink-decsw <codec>`): the app may move it to a
+/// codec the GPU decodes. Not for a session that may be 4:4:4, where the CPU is the intended path.
+fn report_cpu_decoding(codec: crate::stream::Codec) {
+	if std::env::var_os("PULSAR_YUV444").is_some() {
+		return;
+	}
+	println!("vidsink-decsw {}", codec.id());
+	use std::io::Write as _;
+	let _ = std::io::stdout().flush();
+}
+
 /// Forget it: a picture came, another stream is opened, or the session ended.
 pub fn clear_no_decoder() {
 	*NO_DECODER.lock().unwrap() = None;
@@ -1023,7 +1034,7 @@ unsafe fn decode_once(sdp: &CString) {
 			if dc.is_null() {
 				break 'decode;
 			}
-			announce_decoder(&sel);
+			announce_decoder(&sel, stream_codec(codec_id));
 			// Tier-1 zero-copy, only when the decoder sits on the DISPLAY GPU (decode.rs):
 			// VAAPI frames are av_hwframe_map'ped to DRM_PRIME (the presenter imports
 			// Mesa's multi-layer R8 + GR88 descriptor as two EGLImages), CUDA frames go to
@@ -1083,7 +1094,7 @@ unsafe fn decode_once(sdp: &CString) {
 								continue;
 							}
 							sel = p.sel;
-							announce_decoder(&sel);
+							announce_decoder(&sel, stream_codec(codec_id));
 							force_readback = !sel.zero_copy;
 							reopened = true;
 							break;
@@ -1156,7 +1167,7 @@ unsafe fn decode_once(sdp: &CString) {
 							dc = ndc;
 							sel = nsel;
 							hw_before_444 = before;
-							announce_decoder(&sel);
+							announce_decoder(&sel, stream_codec(codec_id));
 							force_readback = !sel.zero_copy;
 							gen = DEC_GEN.fetch_add(1, Ordering::Relaxed) + 1;
 							map_failed = false;
@@ -1396,7 +1407,7 @@ unsafe fn decode_once(sdp: &CString) {
 									continue;
 								}
 								sel = p.sel;
-								announce_decoder(&sel);
+								announce_decoder(&sel, stream_codec(codec_id));
 								force_readback = !sel.zero_copy;
 								gen = DEC_GEN.fetch_add(1, Ordering::Relaxed) + 1;
 								map_failed = false;
@@ -1511,7 +1522,7 @@ unsafe fn open_decoder(
 #[cfg(feature = "libav")]
 /// Tell the app (stdout) and the HUD which decoder is REALLY in use — the UI shows it
 /// read-only; there is no decoder picker, selection is always automatic.
-fn announce_decoder(sel: &crate::decode::Selected) {
+fn announce_decoder(sel: &crate::decode::Selected, codec: crate::stream::Codec) {
 	use std::io::Write;
 	let hw = if sel.tier == crate::decode::Tier::Software {
 		"sw"
@@ -1529,6 +1540,9 @@ fn announce_decoder(sel: &crate::decode::Selected) {
 	let _ = std::io::stdout().flush();
 	*DEC_LABEL.lock().unwrap() =
 		format!("{} ({})", sel.name, if hw == "hw" { "HW" } else { "SW" });
+	if hw == "sw" {
+		report_cpu_decoding(codec);
+	}
 }
 
 /// Async-signal-safe stop request: ONLY stores the STOP atomic (no lock, no libav free), so it

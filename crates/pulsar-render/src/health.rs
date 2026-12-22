@@ -4,6 +4,10 @@
 //! The graphics card gets a second, fresh decoder before the CPU is tried, and only after the
 //! CPU failed too is the codec given up (`Step::Dead`): the app then restarts the stream in
 //! another codec.
+//!
+//! Windows walks the whole ladder. macOS starts at `Path::GpuSync`: VideoToolbox picks GPU or CPU
+//! by itself, so one fresh session is all there is to try. Linux has more than one decoder per
+//! codec and its own walk (`video_gst.rs`, `video.rs`).
 
 /// How the decoder is opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +64,12 @@ impl Health {
 		Health { path, aus: 0, pics: 0, key: None }
 	}
 
+	/// It has shown enough pictures to be trusted (see [`PROVEN`]).
+	#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+	pub fn proven(&self) -> bool {
+		self.pics >= PROVEN
+	}
+
 	/// One access unit went in at `now` (ms); `out` pictures came out.
 	pub fn on_decode(&mut self, now: u64, key: bool, out: usize) -> Step {
 		self.aus = self.aus.saturating_add(1);
@@ -80,7 +90,7 @@ impl Health {
 		if !cold && !dead {
 			return Step::Keep;
 		}
-		let next = if self.pics >= PROVEN && self.path != Path::Cpu { Some(Path::GpuSync) } else { self.path.next() };
+		let next = if self.proven() && self.path != Path::Cpu { Some(Path::GpuSync) } else { self.path.next() };
 		next.map_or(Step::Dead, Step::Reopen)
 	}
 }

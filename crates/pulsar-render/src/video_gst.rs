@@ -74,7 +74,7 @@ impl Running {
 	}
 }
 
-fn announce(sel: &Selected, dmabuf: bool) {
+fn announce(codec: Codec, sel: &Selected, dmabuf: bool) {
 	use std::io::Write;
 	let hw = if sel.tier == Tier::Software { "sw" } else { "hw" };
 	eprintln!(
@@ -87,6 +87,9 @@ fn announce(sel: &Selected, dmabuf: bool) {
 	println!("vidsink-dec {} {hw} {}", sel.name, sel.tier.as_str());
 	let _ = std::io::stdout().flush();
 	*DEC_LABEL.lock().unwrap() = format!("{} ({})", sel.name, if hw == "hw" { "HW" } else { "SW" });
+	if hw == "sw" {
+		report_cpu_decoding(codec);
+	}
 }
 
 /// Start `sel`'s pipeline with the appsink callback that publishes frames.
@@ -152,7 +155,7 @@ fn start(codec: Codec, sel: &Selected, dmabuf: bool) -> Option<Running> {
 			})
 			.build(),
 	);
-	announce(sel, dmabuf);
+	announce(codec, sel, dmabuf);
 	Some(Running { pipe, out, dmabuf, gen })
 }
 

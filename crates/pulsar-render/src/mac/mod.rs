@@ -21,6 +21,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use crate::health::{Health, Path, Step};
+
 pub mod decode; // VideoToolbox decode (AU → CVPixelBuffer NV12/P010)
 mod bitstream; // Annex-B / OBU → VideoToolbox samples (pure)
 mod ffi; // CoreFoundation / CoreMedia / CoreVideo / VideoToolbox / CG window list
@@ -1228,6 +1230,10 @@ struct Renderer {
 	// (`kVTDecodeInfo_FrameDropped`), and on an RFI / intra-refresh stream no IDR comes by itself.
 	dec_stall: crate::stream::recovery::DecodeStall,
 	dec_clock: std::time::Instant,
+	// A decoder that shows nothing from a keyframe on is replaced once, then the codec is given up
+	// (`vidsink-nodec`, told once: the app restarts the stream in another codec).
+	health: Health,
+	nodec_told: bool,
 	// The decoder announced to the app (`vidsink-dec`), and whether it ran in hardware.
 	dec_announced: Option<bool>,
 	revealed: bool,
@@ -1274,6 +1280,8 @@ impl Renderer {
 			dec_n: 0,
 			dec_stall: Default::default(),
 			dec_clock: std::time::Instant::now(),
+			health: Health::opened(Path::GpuSync),
+			nodec_told: false,
 			dec_announced: None,
 			revealed: false,
 			last_vrect: (-1.0, -1.0, -1.0, -1.0),
@@ -1626,6 +1634,7 @@ impl Renderer {
 				}
 				dec.failed = false;
 				stream::rtp::NEED_IDR.store(true, Ordering::Relaxed);
+				self.watch_decoder(au.key, 0);
 				return;
 			}
 		};
@@ -1633,6 +1642,10 @@ impl Renderer {
 			if self.dec_announced != Some(hw) {
 				self.dec_announced = Some(hw);
 				out_line(&format!("vidsink-dec videotoolbox {}", if hw { "hw" } else { "sw" }));
+				// (A 4:4:4 stream may be on the CPU on purpose.)
+				if !hw && std::env::var_os("PULSAR_YUV444").is_none() {
+					out_line(&format!("vidsink-decsw {}", self.codec.id()));
+				}
 			}
 		}
 		self.dec_ms_acc += t0.elapsed().as_secs_f32() * 1000.0;
@@ -1643,6 +1656,7 @@ impl Renderer {
 			eprintln!("pulsar-render(mac): decoder stalled (access units in, no picture out) — asking for a keyframe");
 			stream::rtp::NEED_IDR.store(true, Ordering::Relaxed);
 		}
+		self.watch_decoder(au.key, frames.len());
 		if !show {
 			if let Some(f) = frames.into_iter().last() {
 				self.held_back = Some(f);
@@ -1655,6 +1669,29 @@ impl Renderer {
 		for f in frames {
 			self.deliver(win, f);
 		}
+	}
+
+	/// One access unit went in, `out` pictures came out: replace a decoder that shows nothing, and
+	/// tell the app when a fresh one shows nothing either. Decoding goes on (a later keyframe may
+	/// still work) until the app replaces this process.
+	fn watch_decoder(&mut self, key: bool, out: usize) {
+		let next = match self.health.on_decode(self.dec_clock.elapsed().as_millis() as u64, key, out) {
+			Step::Keep => return,
+			Step::Reopen(p) => p,
+			// It had worked for long before: a new incident gets a fresh decoder first.
+			Step::Dead if self.health.proven() => Path::GpuSync,
+			Step::Dead => {
+				if !self.nodec_told {
+					self.nodec_told = true;
+					eprintln!("pulsar-render(mac): no working {:?} decoder on this Mac", self.codec);
+					out_line(&format!("vidsink-nodec {}", self.codec.id()));
+				}
+				Path::Cpu
+			}
+		};
+		self.decoder = None;
+		self.health = Health::opened(next);
+		stream::rtp::NEED_IDR.store(true, Ordering::Relaxed);
 	}
 
 	fn deliver(&mut self, win: &mut window::Panel, f: decode::Frame) {
