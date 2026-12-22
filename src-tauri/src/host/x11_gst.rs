@@ -2,7 +2,10 @@
 //! udpsink`, and the `kmssrc` zero-copy variant) — the runners behind the gst branch of
 //! `handlers::make_on_stream`.
 //!
-//! Two runners:
+//! Before them, on an NVIDIA GPU: the NVENC SDK encoder on `ximagesrc`'s raw NV12 frames
+//! (`pulsar_core::capture::start_frames`, `nvenc_frames.rs`), with reference-frame invalidation.
+//!
+//! Two runners for the GStreamer encoders:
 //! - IN-PROCESS (`pulsar_core::capture::start_pipeline`, 2026-11-15): the description runs inside
 //!   the app, held in the session's `cap_slot`, so ABR steps (`bps`), keyframe requests
 //!   (force-key-unit) and loss-recovery flips (the short-GOP key-unit timer) apply live with no
@@ -12,8 +15,9 @@
 //!   (`set_state(Null)` joins the ximagesrc / MPP threads) runs off the loop too, and the start
 //!   joins it first.
 //! - `gst-launch` CHILD ([`X11GstChild`]): `kmssrc` (reading the scanout FB needs the
-//!   CAP_SYS_ADMIN `~/pulsar-gst-launch` copy), `PULSAR_GST_INPROC=0`, and the fallback when
-//!   the in-process start fails. It can't change its bitrate, so `handlers::cli_bitrate_absorbs`
+//!   CAP_SYS_ADMIN `~/pulsar-gst-launch` copy), an AppImage's encoder that only works on the
+//!   system's GStreamer (`process::gst_on_system`), `PULSAR_GST_INPROC=0`, and the fallback when
+//!   the in-process start fails. AV1 never runs in it: the app packetizes AV1. It can't change its bitrate, so `handlers::cli_bitrate_absorbs`
 //!   decides which steps restart it.
 //!
 //! TRADE-OFF (in-process): the Rockchip vendor stack (mpph26xenc + librga/libmpp, with the known
@@ -31,18 +35,24 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use pulsar_core::capture::{StartError, WaylandCapture};
-use pulsar_core::service::{DataMsg, StreamReq};
+use pulsar_core::capture::{AccessUnitFn, FrameEncoderFactory, StartError, WaylandCapture};
+use pulsar_core::service::{DataMsg, LossRecovery, StreamReq};
 
+use super::linux_av1::{self, Av1Start};
+use super::nvenc_frames::BuiltHeals;
 use super::{AppHandle, Emitter, SessionEvent};
 
 /// How long an in-process start waits for the encoder's first frame per variant. The RGA >4G
 /// failure (BGRx-direct never delivers a frame) shows within this, as the child's watchdog
 /// measured.
 const FIRST_FRAME_WITHIN: Duration = Duration::from_millis(2600);
-/// A still-STARTING pipeline absorbs same-shape requests at most this long (two variants of
-/// [`FIRST_FRAME_WITHIN`] + teardown + slack); a start hung past it takes the full restart.
-const START_GRACE: Duration = Duration::from_secs(8);
+/// How long the NVENC SDK encoder has for its first frame (a CUDA context and an NVENC session
+/// open first; the Wayland path allows the same).
+const SDK_FIRST_FRAME_WITHIN: Duration = Duration::from_secs(4);
+/// A still-STARTING pipeline absorbs same-shape requests at most this long (the SDK encoder, two
+/// variants of [`FIRST_FRAME_WITHIN`], teardown and slack); a start hung past it takes the full
+/// restart.
+const START_GRACE: Duration = Duration::from_secs(12);
 /// A running pipeline whose encoded-frame count stayed flat this long is wedged (ximagesrc
 /// emits at the frame rate even on a still screen): the next request restarts it in full.
 const STALL_AFTER: Duration = Duration::from_secs(2);
@@ -65,11 +75,17 @@ fn marker_path() -> std::path::PathBuf {
 	std::env::temp_dir().join("pulsar-gst-inproc-start.marker")
 }
 
-/// Whether an X11 gst stream should try the in-process pipeline first. `PULSAR_GST_INPROC=0`
-/// forces the old `gst-launch` child (bisect knob); so do a latched failure and a crash marker
-/// the previous run left behind (the marker is consumed: the launch after this one tries again).
+/// Whether an X11 gst stream should try the in-process pipeline first: [`in_process_allowed`]
+/// and no latched failure.
 pub(super) fn in_process_wanted() -> bool {
-	if std::env::var("PULSAR_GST_INPROC").as_deref() == Ok("0") || INPROC_BROKEN.load(Ordering::Relaxed) {
+	in_process_allowed() && !INPROC_BROKEN.load(Ordering::Relaxed)
+}
+
+/// Whether a capture may run inside the app at all (the NVENC SDK one too). `PULSAR_GST_INPROC=0`
+/// forces the old `gst-launch` child (bisect knob); so does a crash marker the previous run left
+/// behind (the marker is consumed: the launch after this one tries again).
+pub(super) fn in_process_allowed() -> bool {
+	if std::env::var("PULSAR_GST_INPROC").as_deref() == Ok("0") {
 		return false;
 	}
 	let crashed = *CRASHED_LAST_RUN.get_or_init(|| {
@@ -104,6 +120,16 @@ pub(super) struct X11InProc {
 	/// `frames_encoded()` at the last look, and when it last moved.
 	pub(super) frames: u64,
 	pub(super) frames_at: Instant,
+	/// What the NVENC SDK encoder does about a loss, when the stream has one (`short_gop`).
+	pub(super) heals: Option<Arc<BuiltHeals>>,
+}
+
+impl X11InProc {
+	/// Whether recovery mode `recovery` needs the forced-keyframe timer on `cap`.
+	fn short_gop(&self, cap: &WaylandCapture, recovery: LossRecovery) -> bool {
+		let sdk = self.heals.as_ref().filter(|_| cap.is_raw_frames()).and_then(|h| h.get());
+		super::nvenc_frames::short_gop(recovery, sdk)
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -159,7 +185,7 @@ pub(super) fn try_live(
 			applied = req.bitrate_kbps > 0
 				&& req.bitrate_kbps != ip.req.bitrate_kbps
 				&& cap.set_bitrate(req.bitrate_kbps);
-			cap.set_short_gop(req.loss_recovery.is_active());
+			cap.set_short_gop(ip.short_gop(cap, req.loss_recovery));
 		}
 		ip.req = req.clone();
 		tracing::info!(
@@ -240,6 +266,8 @@ pub(super) struct X11GstChild {
 	pub(super) desc_bgrx: Option<String>,
 	/// The plain (CPU-convert / KMS / window) variant.
 	pub(super) desc_plain: String,
+	/// Run it on the system's GStreamer (KMS, or an encoder that only works there).
+	pub(super) system: bool,
 	pub(super) stats: tokio::sync::mpsc::Sender<DataMsg>,
 	pub(super) label: String,
 }
@@ -258,10 +286,10 @@ impl X11GstChild {
 			return None;
 		}
 		if std::env::var("PULSAR_GST_METER").as_deref() == Ok("0") {
-			return spawn_gst_tracked_locked(&mut g, desc).ok().map(|pid| Arc::new(AtomicU32::new(pid)));
+			return spawn_gst_tracked_locked(&mut g, desc, self.system).ok().map(|pid| Arc::new(AtomicU32::new(pid)));
 		}
 		let (stats, label) = (self.stats.clone(), self.label.clone());
-		let (pid, ticked) = spawn_gst_paced_locked(&mut g, desc, move |ms| {
+		let (pid, ticked) = spawn_gst_paced_locked(&mut g, desc, self.system, move |ms| {
 			let _ = stats.try_send(DataMsg::Stats(format!("{label} · {ms:.1} {}", crate::i18n::wire("stream.msEncode"))));
 		})
 		.ok()?;
@@ -280,6 +308,7 @@ impl X11GstChild {
 			let stats_fb = self.stats.clone();
 			let label_fb = self.label.clone();
 			let pid_cell = pid_cell.clone();
+			let system = self.system;
 			std::thread::spawn(move || {
 				std::thread::sleep(FIRST_FRAME_WITHIN);
 				if ticked.load(Ordering::Relaxed) {
@@ -300,7 +329,7 @@ impl X11GstChild {
 				let mut old = g.remove(idx);
 				let _ = old.kill();
 				let _ = old.wait();
-				if let Ok((new_pid, _)) = spawn_gst_paced_locked(&mut g, &fb_pipeline, move |ms| {
+				if let Ok((new_pid, _)) = spawn_gst_paced_locked(&mut g, &fb_pipeline, system, move |ms| {
 					let _ = stats_fb.try_send(DataMsg::Stats(format!(
 						"{label_fb} · {ms:.1} {}",
 						crate::i18n::wire("stream.msEncode")
@@ -314,6 +343,22 @@ impl X11GstChild {
 	}
 }
 
+/// The GStreamer encoder of an in-process start (NORMAL GOP: recovery runs through the key-unit
+/// timer only).
+pub(super) struct X11GstInProc {
+	pub(super) desc_bgrx: Option<String>,
+	pub(super) desc_plain: String,
+	/// Sends the bare temporal units of an AV1 encoder.
+	pub(super) on_au: Option<AccessUnitFn>,
+}
+
+/// The NVENC SDK encoder of a start: its raw-frame pipeline, factory and stats label.
+pub(super) struct X11SdkStart {
+	pub(super) desc: String,
+	pub(super) factory: FrameEncoderFactory,
+	pub(super) label: String,
+}
+
 /// One in-process start, run on its own thread (see the module doc).
 pub(super) struct X11InProcStart {
 	pub(super) cap_slot: Arc<Mutex<Option<WaylandCapture>>>,
@@ -323,15 +368,18 @@ pub(super) struct X11InProcStart {
 	pub(super) x11_run: Arc<Mutex<X11GstRun>>,
 	/// The previous pipeline's teardown, joined before this one starts.
 	pub(super) teardown: Option<std::thread::JoinHandle<()>>,
-	/// In-process descriptions (NORMAL GOP: recovery runs through the key-unit timer only).
-	pub(super) desc_bgrx: Option<String>,
-	pub(super) desc_plain: String,
+	/// Tried first: the NVENC SDK encoder.
+	pub(super) sdk: Option<X11SdkStart>,
+	/// Then the GStreamer encoder in-process.
+	pub(super) gst: Option<X11GstInProc>,
+	/// AV1: what to do when the start fails (it has no `child`).
+	pub(super) av1: Option<Av1Start>,
 	/// The request it starts with (its bitrate is baked into the descriptions).
 	pub(super) start_req: StreamReq,
 	pub(super) stats: tokio::sync::mpsc::Sender<DataMsg>,
 	pub(super) label: String,
-	/// The fallback: the `gst-launch` child of the same stream.
-	pub(super) child: X11GstChild,
+	/// The fallback: the `gst-launch` child of the same stream. `None`: nothing else has the codec.
+	pub(super) child: Option<X11GstChild>,
 	pub(super) app_h: AppHandle,
 	pub(super) peer: String,
 	pub(super) sid: u64,
@@ -353,34 +401,51 @@ impl X11InProcStart {
 		}
 		let marker = marker_path();
 		let _ = std::fs::write(&marker, b"in-process gst start\n");
-		let mut variants: Vec<(String, bool)> = Vec::with_capacity(2);
-		if let Some(d) = self.desc_bgrx.clone().filter(|_| !BGRX_BROKEN.load(Ordering::Relaxed)) {
-			variants.push((d, true));
-		}
-		variants.push((self.desc_plain.clone(), false));
 		let mut bgrx_failed = false;
-		let mut outcome: Result<WaylandCapture, StartError> = Err(StartError::NoFirstFrame);
-		for (desc, bgrx) in variants {
-			if !self.current() {
-				let _ = std::fs::remove_file(&marker);
-				return;
-			}
-			let reporter = encode_ms_reporter(self.stats.clone(), self.label.clone());
-			outcome = pulsar_core::capture::start_pipeline(&desc, Some(reporter), FIRST_FRAME_WITHIN);
+		// A GStreamer encoder ran (and failed, or came up).
+		let mut gst_ran = false;
+		let mut outcome: Result<WaylandCapture, StartError> =
+			Err(StartError::Unavailable("no in-process encoder for this stream".into()));
+		if let Some(sdk) = self.sdk.take() {
+			let reporter = encode_ms_reporter(self.stats.clone(), sdk.label.clone());
+			outcome = pulsar_core::capture::start_frames(&sdk.desc, sdk.factory, Some(reporter), SDK_FIRST_FRAME_WITHIN);
 			match &outcome {
-				Ok(_) => break,
-				// Any BGRx-direct failure tries the CPU-convert variant next (an RGA import
-				// error is as BGRx-specific as the silent >4G case).
-				Err(e) if bgrx => {
-					tracing::warn!("in-process gst BGRx-direct failed ({e}) — trying the CPU-convert variant");
-					bgrx_failed = true;
+				Ok(_) => drop(self.stats.try_send(DataMsg::Stats(sdk.label))),
+				Err(e) => tracing::warn!("NVENC SDK on the X11 frames failed ({e}) — using a GStreamer encoder"),
+			}
+		}
+		if let Some(gst) = self.gst.take().filter(|_| outcome.is_err()) {
+			let mut variants: Vec<(String, bool)> = Vec::with_capacity(2);
+			if let Some(d) = gst.desc_bgrx.filter(|_| !BGRX_BROKEN.load(Ordering::Relaxed)) {
+				variants.push((d, true));
+			}
+			variants.push((gst.desc_plain, false));
+			gst_ran = true;
+			for (desc, bgrx) in variants {
+				if !self.current() {
+					let _ = std::fs::remove_file(&marker);
+					return;
 				}
-				Err(_) => {}
+				let reporter = encode_ms_reporter(self.stats.clone(), self.label.clone());
+				outcome =
+					pulsar_core::capture::start_pipeline_with_au(&desc, Some(reporter), FIRST_FRAME_WITHIN, gst.on_au.clone());
+				match &outcome {
+					Ok(_) => break,
+					// Any BGRx-direct failure tries the CPU-convert variant next (an RGA import
+					// error is as BGRx-specific as the silent >4G case).
+					Err(e) if bgrx => {
+						tracing::warn!("in-process gst BGRx-direct failed ({e}) — trying the CPU-convert variant");
+						bgrx_failed |= !matches!(e, StartError::Unavailable(_));
+					}
+					Err(_) => {}
+				}
 			}
 		}
 		match outcome {
 			Ok(cap) => {
-				INPROC_FAILS.store(0, Ordering::Relaxed);
+				if gst_ran {
+					INPROC_FAILS.store(0, Ordering::Relaxed);
+				}
 				if bgrx_failed {
 					tracing::warn!("BGRx-direct off for this process (RGA >4G); CPU convert from now on");
 					BGRX_BROKEN.store(true, Ordering::Relaxed);
@@ -394,14 +459,14 @@ impl X11InProcStart {
 						if ip.req.bitrate_kbps > 0 && ip.req.bitrate_kbps != self.start_req.bitrate_kbps {
 							cap.set_bitrate(ip.req.bitrate_kbps);
 						}
-						cap.set_short_gop(ip.req.loss_recovery.is_active());
+						cap.set_short_gop(ip.short_gop(&cap, ip.req.loss_recovery));
 						ip.starting = false;
 						ip.frames = cap.frames_encoded();
 						ip.frames_at = Instant::now();
 						*slot = Some(cap);
 						drop(slot);
 						drop(run);
-						tracing::info!(bgrx = !bgrx_failed && self.desc_bgrx.is_some(), "in-process x11 gst pipeline up");
+						tracing::info!(gst = gst_ran, bgrx_failed, "in-process x11 pipeline up");
 						// Release the session handles (the stats sender's close ends the cursor
 						// poller) before waiting out the marker hold.
 						drop(self);
@@ -419,7 +484,8 @@ impl X11InProcStart {
 			}
 			Err(e) => {
 				let _ = std::fs::remove_file(&marker);
-				if !matches!(e, StartError::Unavailable(_)) {
+				// AV1 has its own latch (`process::av1_failed`).
+				if gst_ran && self.av1.is_none() && !matches!(e, StartError::Unavailable(_)) {
 					let n = INPROC_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
 					if n >= LATCH_AFTER {
 						tracing::warn!(n, "in-process x11 gst failed {n} starts in a row — gst-launch for this process");
@@ -429,9 +495,26 @@ impl X11InProcStart {
 				if !self.current() {
 					return;
 				}
+				let Some(child) = &self.child else {
+					{
+						let mut run = self.x11_run.lock().unwrap();
+						if !self.current() {
+							return;
+						}
+						run.inproc = None;
+					}
+					match self.av1.take() {
+						Some(av1) => av1.failed(&e.to_string()),
+						None => {
+							let msg = format!("{}: {e}", crate::i18n::wire("host.captureFailed"));
+							linux_av1::report(&self.stats, &self.app_h, &self.peer, self.sid, msg);
+						}
+					}
+					return;
+				};
 				tracing::warn!("in-process x11 gst pipeline failed ({e}) — falling back to gst-launch");
 				// The child gets BGRx-direct only when that wasn't what just failed.
-				let pid = self.child.spawn(!bgrx_failed);
+				let pid = child.spawn(!bgrx_failed);
 				let mut run = self.x11_run.lock().unwrap();
 				if !self.current() {
 					return;
@@ -467,11 +550,11 @@ impl X11InProcStart {
 fn spawn_gst_paced_locked(
 	procs: &mut Vec<Child>,
 	pipeline: &str,
+	system: bool,
 	on_ms: impl Fn(f32) + Send + 'static,
 ) -> Result<(u32, Arc<AtomicBool>), String> {
 	use std::os::unix::process::CommandExt;
-	let mut cmd = std::process::Command::new(crate::process::gst_launch_bin());
-	pulsar_core::capture::use_system_gst_env(&mut cmd);
+	let mut cmd = crate::process::gst_launch_child(system);
 	cmd.arg("-v").args(pipeline.split_whitespace());
 	cmd.stdout(std::process::Stdio::piped());
 	// stderr to a per-host scratch file (truncated each spawn): gst dying at start
@@ -560,10 +643,9 @@ fn spawn_gst_paced_locked(
 /// on (re-)stream/teardown like the ffmpeg children), `procs` lock already held; returns its
 /// pid. `PR_SET_PDEATHSIG` mirrors the Wayland capture spawn so an app crash can never orphan
 /// a streaming encoder.
-fn spawn_gst_tracked_locked(procs: &mut Vec<Child>, pipeline: &str) -> Result<u32, String> {
+fn spawn_gst_tracked_locked(procs: &mut Vec<Child>, pipeline: &str, system: bool) -> Result<u32, String> {
 	use std::os::unix::process::CommandExt;
-	let mut cmd = std::process::Command::new(crate::process::gst_launch_bin());
-	pulsar_core::capture::use_system_gst_env(&mut cmd);
+	let mut cmd = crate::process::gst_launch_child(system);
 	cmd.arg("-q").args(pipeline.split_whitespace());
 	unsafe {
 		cmd.pre_exec(|| {

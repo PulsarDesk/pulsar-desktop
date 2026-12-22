@@ -30,6 +30,7 @@
 	"host.ffmpegFailed": "(ffmpeg failed to start)",
 	"host.encodeFailed": "Video encoder failed to start — no encoder worked; tried",
 	"host.captureFailed": "Screen capture failed to start",
+	"host.av1Failed": "AV1 could not start on this host. Choose H.265, H.264 or Auto.",
 	"host.captureStopped": "Screen capture stopped",
 	"host.windowPortalPick": "Pick the window on this computer (Wayland)",
 	"host.captureNoFrames": "Can't capture the screen: the host gets no picture from its graphics card. Try restarting Pulsar on the host.",

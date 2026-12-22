@@ -61,22 +61,31 @@ pub(crate) struct LocalCaps {
 	pub platform: String,
 	pub encoders: Vec<EncoderCap>,
 	pub decoders: Vec<DecoderCap>,
-	// Keep the exact Wayland-probed codecs, independently of the merged UI list.
-	// Internal only: no change to the frontend capability schema.
+	// The validated GStreamer families as probed, independently of the merged UI list: what the
+	// stream start picks from. Internal only: no change to the frontend capability schema.
 	#[cfg(target_os = "linux")]
 	#[serde(skip)]
-	pub wayland_stream: (Vec<String>, Vec<String>),
+	pub gst_encoders: Vec<crate::process::GstFamily>,
 }
 
 fn codec_id(c: pulsar_core::pipeline::VCodec) -> &'static str {
 	c.wire_id()
 }
 
-/// Wayland wire capabilities from the very same validated GStreamer list used
-/// by stream startup. Do not infer support from FFmpeg or the merged UI list.
+/// Whether this Linux host has a hardware AV1 encoder that validated (`process::linux_encoders`).
+/// Offered only as a codec picked by name (`host::FEAT_AV1_BY_REQUEST`): it never ran on real
+/// hardware, and every client's automatic pick takes AV1 first. An installed ffmpeg's AV1 never
+/// counts here: its RTP muxer strips the OBU size fields the clients need.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_av1(list: &[crate::process::GstFamily]) -> bool {
+	list.iter().any(|(_, codecs)| codecs.contains(&pulsar_core::pipeline::VCodec::Av1))
+}
+
+/// Wayland wire capabilities from the very same validated encoder list used
+/// by stream startup (`process::linux_encoders`). Do not infer support from FFmpeg or the merged UI list.
 /// Returns (codecs, encoders), in the existing preference order. No encoder at all (no
 /// GStreamer, or no plugin that encodes) leaves the encoder list empty: `software` is only
-/// claimed when x264enc validated.
+/// claimed when x264enc validated. AV1 is not among the codecs: see [`linux_av1`].
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_stream_caps(
 	gst: &[(pulsar_core::pipeline::gst::GstEncoder, Vec<pulsar_core::pipeline::VCodec>)],
@@ -116,6 +125,14 @@ mod wayland_stream_caps_tests {
 		]);
 		assert_eq!(codecs, vec!["h264"]);
 		assert_eq!(encoders, vec!["nvenc", "software"]);
+	}
+
+	#[test]
+	fn av1_is_found_but_never_listed() {
+		let list = [(GstEncoder::Va, vec![VCodec::H264, VCodec::H265, VCodec::Av1])];
+		assert!(super::linux_av1(&list));
+		assert_eq!(wayland_stream_caps(&list).0, vec!["h265", "h264"]);
+		assert!(!super::linux_av1(&[(GstEncoder::Va, vec![VCodec::H264])]));
 	}
 
 	#[test]
@@ -219,9 +236,7 @@ pub(crate) fn probe_all(app: &AppHandle) -> LocalCaps {
 	#[cfg(target_os = "linux")]
 	let gst_encoders = crate::process::validated_gst_encoders();
 	#[cfg(target_os = "linux")]
-	let wayland_stream = wayland_stream_caps(&gst_encoders);
-	#[cfg(target_os = "linux")]
-	for (genc, codecs) in gst_encoders {
+	for (genc, codecs) in gst_encoders.clone() {
 		let id = genc.wire_id().to_string();
 		let codecs: Vec<String> = codecs
 			.into_iter()
@@ -262,7 +277,7 @@ pub(crate) fn probe_all(app: &AppHandle) -> LocalCaps {
 		encoders,
 		decoders,
 		#[cfg(target_os = "linux")]
-		wayland_stream,
+		gst_encoders,
 	}
 }
 

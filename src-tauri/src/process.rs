@@ -672,47 +672,151 @@ pub fn av1_auto_ok(ffmpeg: &str, encoder: HwEncoder) -> bool {
 
 /// GStreamer encode support (Linux): which gst encoder families ACTUALLY work here,
 /// each validated by launching a one-frame `videotestsrc → fragment → fakesink`
-/// pipeline (the gst analog of `probe_encoder_codec`). Hardware families only get in
-/// when both the element exists (`gst-inspect-1.0 --exists`) and the probe exits 0;
-/// X264 is included whenever gst itself is present. Cached per (family, codec) for
-/// the process lifetime. Empty when gst-launch isn't installed.
+/// pipeline (the gst analog of `probe_encoder_codec`). A codec gets in when one of the family's
+/// elements (`GstEncoder::elements`: Intel low-power first, NVENC by GStreamer version, …)
+/// exists, is new enough and encodes; [`gst_fragment`] then streams with that element. Cached
+/// per (family, codec) for the process lifetime. Empty when gst-launch isn't installed.
 ///
-/// Inside an AppImage on Wayland the bundled gst is probed first (the pipeline runs on it
-/// in-process); a pair that fails there is retried on the SYSTEM gst, and if that works
-/// the stream runs under the system `gst-launch-1.0` ([`gst_on_system`]). That's how an
-/// AppImage reaches `vah264enc` (gst ≥1.22 only) or a NVENC plugin new enough for the
-/// installed driver (the bundled 1.20 `nvh264enc` fails on 5xx+ drivers).
+/// Inside an AppImage the bundled gst is probed first (the pipeline runs on it in-process); a
+/// pair that fails there is retried on the SYSTEM gst, and if that works the stream runs under
+/// the system `gst-launch-1.0` ([`gst_on_system`]). That's how an AppImage reaches `vah264enc`
+/// (gst ≥1.22 only) or a NVENC plugin new enough for the installed driver (the bundled 1.20
+/// `nvh264enc` fails on 5xx+ drivers). AV1 only counts in-process: the app packetizes it.
 ///
-/// Families sharing a wire id (`Vaapi`/`Va`) appear once: the first that validates.
+/// Families sharing a wire id (`Va`/`Vaapi`) appear once: see [`gst_twin_wins`].
 #[cfg(target_os = "linux")]
-pub fn validated_gst_encoders() -> Vec<(pipeline::gst::GstEncoder, Vec<VCodec>)> {
+pub fn validated_gst_encoders() -> Vec<GstFamily> {
 	use pipeline::gst::GstEncoder;
 	if !gst_available() {
 		return Vec::new();
 	}
-	let mut out: Vec<(GstEncoder, Vec<VCodec>)> = Vec::new();
+	let mut out: Vec<(GstEncoder, Vec<(VCodec, GstStack)>)> = Vec::new();
 	for enc in GstEncoder::PRIORITY {
-		if out.iter().any(|(e, _)| e.wire_id() == enc.wire_id()) {
+		let twin = out.iter().position(|(e, _)| e.wire_id() == enc.wire_id());
+		if twin.is_some_and(|i| out[i].1.iter().all(|(_, s)| *s == GstStack::Default)) {
 			continue;
 		}
-		let codecs: Vec<VCodec> = enc
-			.codecs()
+		let codecs: Vec<_> = enc
+			.all_codecs()
 			.iter()
-			.copied()
-			.filter(|&codec| gst_probe(enc, codec).is_some())
+			.filter_map(|&codec| gst_probe(enc, codec).map(|(_, stack)| (codec, stack)))
 			.collect();
-		if !codecs.is_empty() {
-			out.push((enc, codecs));
+		match twin {
+			Some(i) if gst_twin_wins(&out[i].1, &codecs) => out[i] = (enc, codecs),
+			None if !codecs.is_empty() => out.push((enc, codecs)),
+			_ => {}
 		}
 	}
-	out
+	out.into_iter().map(|(e, c)| (e, c.into_iter().map(|(c, _)| c).collect())).collect()
+}
+
+/// A gst encoder family and the codecs it (or, for NVIDIA, the NVENC SDK) encodes here.
+#[cfg(target_os = "linux")]
+pub type GstFamily = (pipeline::gst::GstEncoder, Vec<VCodec>);
+
+/// Whether a family later in the priority order replaces the one before it with the same wire
+/// id: in an AppImage the `va` plugin may only work on the system's GStreamer, i.e. as a child
+/// that takes no live bitrate or keyframe request, while the bundled `vaapi` plugin runs
+/// in-process. The later one has to cover every codec of the first.
+#[cfg(target_os = "linux")]
+fn gst_twin_wins(first: &[(VCodec, GstStack)], later: &[(VCodec, GstStack)]) -> bool {
+	first.iter().all(|(_, s)| *s == GstStack::System)
+		&& first.iter().all(|(c, _)| later.contains(&(*c, GstStack::Default)))
+}
+
+/// Families whose AV1 encoder failed to start a stream in this process: AV1 is no longer offered
+/// from them ([`linux_encoders`]), so the client's next pick is a codec that works.
+#[cfg(target_os = "linux")]
+static AV1_OFF: std::sync::Mutex<Vec<pipeline::gst::GstEncoder>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+pub fn av1_failed(enc: pipeline::gst::GstEncoder) {
+	let mut off = AV1_OFF.lock().unwrap();
+	if !off.contains(&enc) {
+		off.push(enc);
+	}
+}
+
+/// Everything a Linux host streams with, best first: the validated gst families plus what the
+/// NVENC SDK encodes (`sdk`, listed under the NVIDIA family; it also covers a driver the gst
+/// plugin cannot open). `x11`: NVIDIA goes first when the SDK runs, as the X11 host has always
+/// picked (both encode from system memory there; the SDK heals a loss without a keyframe).
+#[cfg(target_os = "linux")]
+pub fn linux_encoders(gst: Vec<GstFamily>, sdk: &[VCodec], x11: bool) -> Vec<GstFamily> {
+	let off = AV1_OFF.lock().unwrap().clone();
+	merge_nvenc_sdk(gst, sdk, x11, &off)
+}
+
+#[cfg(target_os = "linux")]
+fn merge_nvenc_sdk(
+	mut list: Vec<GstFamily>,
+	sdk: &[VCodec],
+	x11: bool,
+	av1_off: &[pipeline::gst::GstEncoder],
+) -> Vec<GstFamily> {
+	use pipeline::gst::GstEncoder;
+	if !sdk.is_empty() {
+		let (at, had) = match list.iter().position(|(e, _)| *e == GstEncoder::Nv) {
+			Some(i) => (i, list.remove(i).1),
+			None => (list.iter().position(|(e, _)| *e == GstEncoder::X264).unwrap_or(list.len()), Vec::new()),
+		};
+		let codecs = GstEncoder::Nv.all_codecs().iter().copied().filter(|c| sdk.contains(c) || had.contains(c)).collect();
+		list.insert(if x11 { 0 } else { at }, (GstEncoder::Nv, codecs));
+	}
+	for (e, codecs) in &mut list {
+		codecs.retain(|c| *c != VCodec::Av1 || !av1_off.contains(e));
+	}
+	list.retain(|(_, codecs)| !codecs.is_empty());
+	list
+}
+
+/// Whether an X11 stream in the negotiated codec `want` goes to the in-process path (`pick` from
+/// [`pick_gst`]) rather than to an installed ffmpeg, whose hardware encoder for this request has
+/// the codecs `ff_hw` says (none: no ffmpeg, only CPU encoding, or the user asked for software).
+/// x264 never beats hardware, and a pick in another codec than the client decodes loses to one
+/// that has it.
+#[cfg(target_os = "linux")]
+pub fn x11_takes_gst(pick: (pipeline::gst::GstEncoder, VCodec), want: VCodec, ff_hw: impl Fn(VCodec) -> bool) -> bool {
+	let (enc, codec) = pick;
+	if codec != want && ff_hw(want) {
+		return false;
+	}
+	!(enc == pipeline::gst::GstEncoder::X264 && ff_hw(codec))
 }
 
 /// Whether a validated (family, codec) only works on the SYSTEM gst (see
-/// [`validated_gst_encoders`]) — the Wayland capture must then run as a system child.
+/// [`validated_gst_encoders`]) — the capture must then run as a system child.
 #[cfg(target_os = "linux")]
 pub fn gst_on_system(enc: pipeline::gst::GstEncoder, codec: VCodec) -> bool {
-	gst_probe(enc, codec) == Some(GstStack::System)
+	gst_probe(enc, codec).is_some_and(|(_, stack)| stack == GstStack::System)
+}
+
+/// The encoder → RTP fragment of the element that validated for (family, codec); `None` when no
+/// gst element encodes it here (AV1 / HEVC that only the NVENC SDK has).
+#[cfg(target_os = "linux")]
+pub fn gst_fragment(
+	enc: pipeline::gst::GstEncoder,
+	codec: VCodec,
+	bitrate_kbps: u32,
+	fps: u32,
+	recovery: pulsar_core::service::LossRecovery,
+) -> Option<String> {
+	gst_probe(enc, codec).map(|(el, _)| el.fragment(bitrate_kbps, fps, recovery))
+}
+
+/// The gst encoder of a stream whose first choice is (`enc`, `codec`): that family's own element,
+/// or, when only the NVENC SDK has the codec in it, the next family that encodes it (hardware
+/// first). `None`: the SDK is the only encoder for it.
+#[cfg(target_os = "linux")]
+pub fn gst_encoder_for(
+	list: &[GstFamily],
+	enc: pipeline::gst::GstEncoder,
+	codec: VCodec,
+	fragment: impl Fn(pipeline::gst::GstEncoder) -> Option<String>,
+) -> Option<(pipeline::gst::GstEncoder, String)> {
+	std::iter::once(enc)
+		.chain(list.iter().filter(|(e, c)| *e != enc && c.contains(&codec)).map(|(e, _)| *e))
+		.find_map(|e| fragment(e).map(|f| (e, f)))
 }
 
 /// Which GStreamer a validated encoder runs on.
@@ -725,47 +829,43 @@ enum GstStack {
 	System,
 }
 
-/// The cached one-frame probe of one (family, codec): `None` = doesn't work anywhere.
+/// The cached one-frame probe of one (family, codec): the element to stream with and the
+/// GStreamer it runs on. `None` = doesn't work anywhere.
 #[cfg(target_os = "linux")]
-fn gst_probe(enc: pipeline::gst::GstEncoder, codec: VCodec) -> Option<GstStack> {
-	use pipeline::gst::{self, GstEncoder};
+fn gst_probe(enc: pipeline::gst::GstEncoder, codec: VCodec) -> Option<(pipeline::gst::GstElement, GstStack)> {
+	use pipeline::gst::{self, GstElement, GstEncoder};
 	use std::collections::HashMap;
 	use std::sync::{Mutex, OnceLock};
-	static CACHE: OnceLock<Mutex<HashMap<(GstEncoder, VCodec), Option<GstStack>>>> =
-		OnceLock::new();
+	type Hit = Option<(GstElement, GstStack)>;
+	static CACHE: OnceLock<Mutex<HashMap<(GstEncoder, VCodec), Hit>>> = OnceLock::new();
 	let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 	if let Some(&hit) = cache.lock().unwrap().get(&(enc, codec)) {
 		return hit;
 	}
-	let probe = |inspect: std::process::Command, launch: std::process::Command| {
-		enc.element(codec).is_some_and(|el| {
-			gst_element_exists(inspect, el)
-				&& gst::encoder_fragment(enc, codec, 4000, 30)
-					.is_some_and(|frag| probe_gst_pipeline(launch, &gst::probe_pipeline(&frag)))
+	let first = |inspect: &dyn Fn() -> std::process::Command, launch: &dyn Fn() -> std::process::Command| {
+		enc.elements(codec).iter().copied().find(|el| {
+			gst_plugin_version(inspect(), el.name()).is_some_and(|v| el.fits_version(v)) && {
+				let frag = el.fragment(4000, 30, pulsar_core::service::LossRecovery::Normal);
+				let ok = probe_gst_pipeline(launch(), &gst::probe_pipeline(&frag));
+				tracing::debug!(element = el.name(), ok, "gst element probe");
+				ok
+			}
 		})
 	};
+	let bundled = |name: &'static str| move || gst_tool(name);
 	let system = || {
-		probe(
-			system_gst_tool("gst-inspect-1.0"),
-			system_gst_tool(gst_launch_bin()),
-		)
+		first(&|| system_gst_tool("gst-inspect-1.0"), &|| system_gst_tool(gst_launch_bin()))
 	};
-	let res = match (
-		bundled_gst_tool("gst-inspect-1.0"),
-		bundled_gst_tool("gst-launch-1.0"),
-	) {
-		(Some(inspect), Some(launch)) => {
-			if probe(inspect, launch) {
-				Some(GstStack::Default)
-			} else if system() {
-				Some(GstStack::System)
-			} else {
-				None
-			}
-		}
-		_ => system().then_some(GstStack::Default),
+	let in_appimage = bundled_gst_tool("gst-inspect-1.0").is_some() && bundled_gst_tool("gst-launch-1.0").is_some();
+	let res: Hit = if !in_appimage {
+		system().map(|el| (el, GstStack::Default))
+	} else {
+		first(&bundled("gst-inspect-1.0"), &bundled("gst-launch-1.0"))
+			.map(|el| (el, GstStack::Default))
+			// Nothing would packetize a system child's AV1.
+			.or_else(|| (codec != VCodec::Av1).then(system).flatten().map(|el| (el, GstStack::System)))
 	};
-	tracing::info!(?enc, ?codec, ?res, "gst encoder probe");
+	tracing::info!(?enc, ?codec, element = res.map(|(el, _)| el.name()), stack = ?res.map(|(_, s)| s), "gst encoder probe");
 	cache.lock().unwrap().insert((enc, codec), res);
 	res
 }
@@ -802,7 +902,18 @@ pub fn pick_gst(
 		.and_then(|(enc, codecs)| pick_codec(codecs).map(|c| (*enc, c)))
 }
 
-/// The gst-launch binary all gst pipelines (probe AND runtime) spawn through.
+/// The `gst-launch-1.0` an X11 stream's child runs on: the system's for KMS and for an encoder
+/// that only validated there ([`gst_on_system`]), else the GStreamer the encoder was probed
+/// with (the AppImage's bundled one, which may be the only one on the machine).
+#[cfg(target_os = "linux")]
+pub fn gst_launch_child(system: bool) -> std::process::Command {
+	if system {
+		return system_gst_tool(gst_launch_bin());
+	}
+	bundled_gst_tool("gst-launch-1.0").unwrap_or_else(|| system_gst_tool(gst_launch_bin()))
+}
+
+/// The gst-launch binary all SYSTEM gst pipelines (probe AND runtime) spawn through.
 /// `~/pulsar-gst-launch` — a user-made copy of gst-launch-1.0 carrying
 /// `CAP_SYS_ADMIN` (file capability, granted once via `sudo setcap`) — is
 /// preferred when present: DRM `GETFB2` only hands FB handles to privileged
@@ -845,17 +956,14 @@ pub fn kms_encode_ok(enc: pipeline::gst::GstEncoder, codec: VCodec) -> bool {
 	ok
 }
 
-/// The AppImage's own `gst-*-1.0` tool, when this is a Wayland host inside an AppImage that
-/// bundles GStreamer (the CI release build, `release.yml`). The Wayland pipeline then runs
-/// IN-PROCESS on the bundled 1.20 core + plugins, so its encoders must be probed with that
-/// same stack — the system tools would vouch for plugins the app can't load (an AMD host's
-/// AppImage advertised x264 from the distro's gst, then streamed nothing: black screen).
-/// `None` elsewhere (X11/KMS pipelines run under the system `gst-launch-1.0`).
+/// The AppImage's own `gst-*-1.0` tool, inside an AppImage that bundles GStreamer (the CI
+/// release build, `release.yml`). The Wayland and X11 pipelines then run IN-PROCESS on the
+/// bundled 1.20 core + plugins, so their encoders must be probed with that same stack — the
+/// system tools would vouch for plugins the app can't load (an AMD host's AppImage advertised
+/// x264 from the distro's gst, then streamed nothing: black screen), and a machine without
+/// GStreamer has no system tools at all. `None` elsewhere (KMS always runs under the system's).
 #[cfg(target_os = "linux")]
 fn bundled_gst_tool(name: &str) -> Option<std::process::Command> {
-	if !pulsar_core::capture::is_wayland() {
-		return None;
-	}
 	let appdir = std::path::PathBuf::from(std::env::var_os("APPDIR").filter(|d| !d.is_empty())?);
 	let bin = appdir.join("usr/bin").join(name);
 	if !bin.is_file() || !appdir.join("usr/lib/gstreamer-1.0").is_dir() {
@@ -892,27 +1000,43 @@ fn gst_tool(name: &str) -> std::process::Command {
 
 #[cfg(target_os = "linux")]
 fn gst_available() -> bool {
-	gst_tool("gst-launch-1.0")
+	// A yes is remembered: this runs on every stream start.
+	static YES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+	if YES.load(std::sync::atomic::Ordering::Relaxed) {
+		return true;
+	}
+	let ok = gst_tool("gst-launch-1.0")
 		.arg("--version")
 		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::null())
 		.status()
 		.map(|st| st.success())
-		.unwrap_or(false)
+		.unwrap_or(false);
+	YES.store(ok, std::sync::atomic::Ordering::Relaxed);
+	ok
 }
 
+/// Asks `gst-inspect-1.0` for an element: `None` = not there, else its plugin's version (`None`
+/// inside = not readable).
 #[cfg(target_os = "linux")]
-fn gst_element_exists(mut inspect: std::process::Command, element: &str) -> bool {
+fn gst_plugin_version(mut inspect: std::process::Command, element: &str) -> Option<Option<(u32, u32)>> {
 	// Plain inspect, NOT `--exists`: on Ubuntu 22.04's gst 1.20 `--exists` exits 1
 	// even for elements that ARE present (verified live on the Orange Pi — mpph264enc
 	// and x264enc both "missing" per --exists, both exit 0 via plain inspect).
 	inspect
 		.arg(element)
-		.stdout(std::process::Stdio::null())
+		.env("LC_ALL", "C")
 		.stderr(std::process::Stdio::null())
-		.status()
-		.map(|st| st.success())
-		.unwrap_or(false)
+		.output()
+		.ok()
+		.filter(|o| o.status.success())
+		.map(|o| pipeline::gst::plugin_version(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// Whether the GStreamer this app runs on has `el` in a version that takes its properties.
+#[cfg(target_os = "linux")]
+pub(crate) fn gst_has(el: &pipeline::gst::GstElement) -> bool {
+	gst_plugin_version(gst_tool("gst-inspect-1.0"), el.name()).is_some_and(|v| el.fits_version(v))
 }
 
 #[cfg(target_os = "linux")]
@@ -2658,7 +2782,7 @@ mod native_caps_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod pick_gst_tests {
-	use super::pick_gst;
+	use super::{gst_encoder_for, gst_twin_wins, merge_nvenc_sdk, pick_gst, x11_takes_gst, GstStack};
 	use pulsar_core::pipeline::gst::GstEncoder as G;
 	use pulsar_core::pipeline::VCodec as C;
 
@@ -2673,5 +2797,64 @@ mod pick_gst_tests {
 		// Nobody does: the picked family, in H.264.
 		assert_eq!(pick_gst(&v, "nvenc", "av1"), Some((G::Nv, C::H264)));
 		assert_eq!(pick_gst(&[], "auto", "h264"), None);
+	}
+
+	#[test]
+	fn the_nvenc_sdk_joins_the_nvidia_family() {
+		let all = [C::H264, C::H265, C::Av1];
+		let hybrid = || vec![(G::Va, vec![C::H264, C::H265]), (G::X264, vec![C::H264])];
+		// The gst plugin cannot open the driver, the SDK can: listed before x264, first on X11.
+		let w = merge_nvenc_sdk(hybrid(), &all, false, &[]);
+		assert_eq!(w.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [G::Va, G::Nv, G::X264]);
+		assert_eq!(w[1].1, all);
+		assert_eq!(pick_gst(&w, "auto", "h265"), Some((G::Va, C::H265)));
+		let x = merge_nvenc_sdk(hybrid(), &all, true, &[]);
+		assert_eq!(pick_gst(&x, "auto", "h265"), Some((G::Nv, C::H265)));
+		assert_eq!(pick_gst(&x, "vaapi", "h265"), Some((G::Va, C::H265)));
+		// Its gst element's codecs stay.
+		let l = merge_nvenc_sdk(vec![(G::Nv, vec![C::H264, C::Av1])], &[C::H265], false, &[]);
+		assert_eq!(l, [(G::Nv, all.to_vec())]);
+		// No SDK: untouched.
+		assert_eq!(merge_nvenc_sdk(hybrid(), &[], true, &[]), hybrid());
+	}
+
+	#[test]
+	fn a_failed_av1_encoder_is_not_offered_again() {
+		let l = vec![(G::Va, vec![C::H264, C::Av1]), (G::Nv, vec![C::Av1])];
+		let l = merge_nvenc_sdk(l, &[], false, &[G::Nv]);
+		assert_eq!(l, [(G::Va, vec![C::H264, C::Av1])]);
+		assert_eq!(pick_gst(&l, "nvenc", "av1"), Some((G::Va, C::Av1)));
+		assert_eq!(merge_nvenc_sdk(l, &[], false, &[G::Nv, G::Va]), [(G::Va, vec![C::H264])]);
+	}
+
+	#[test]
+	fn x264_never_beats_the_hardware_of_an_installed_ffmpeg() {
+		let hw = |_: C| true;
+		assert!(!x11_takes_gst((G::X264, C::H264), C::H264, hw));
+		assert!(x11_takes_gst((G::X264, C::H264), C::H264, |_| false));
+		assert!(x11_takes_gst((G::Va, C::H264), C::H264, hw));
+		// HEVC was negotiated and only ffmpeg has it: H.264 would be black on that client.
+		assert!(!x11_takes_gst((G::Va, C::H264), C::H265, hw));
+		assert!(x11_takes_gst((G::Va, C::H264), C::H265, |c| c == C::H264));
+	}
+
+	#[test]
+	fn an_in_process_twin_beats_a_system_child() {
+		use GstStack::{Default as In, System as Sys};
+		let va = [(C::H264, Sys), (C::H265, Sys)];
+		assert!(gst_twin_wins(&va, &[(C::H264, In), (C::H265, In)]));
+		assert!(!gst_twin_wins(&va, &[(C::H264, In)]), "HEVC would be lost");
+		assert!(!gst_twin_wins(&va, &[(C::H264, In), (C::H265, Sys)]));
+		assert!(!gst_twin_wins(&[(C::H264, In)], &[(C::H264, In)]));
+	}
+
+	#[test]
+	fn an_sdk_only_codec_falls_back_to_the_next_family() {
+		let l = [(G::Nv, vec![C::H264, C::H265]), (G::Va, vec![C::H265]), (G::X264, vec![C::H264])];
+		let has = |only: &'static [G]| move |e: G| only.contains(&e).then(|| format!("{e:?}"));
+		assert_eq!(gst_encoder_for(&l, G::Nv, C::H265, has(&[G::Nv, G::Va])), Some((G::Nv, "Nv".into())));
+		assert_eq!(gst_encoder_for(&l, G::Nv, C::H265, has(&[G::Va, G::X264])), Some((G::Va, "Va".into())));
+		assert_eq!(gst_encoder_for(&l, G::Nv, C::H264, has(&[G::Va, G::X264])), Some((G::X264, "X264".into())));
+		assert_eq!(gst_encoder_for(&l, G::Nv, C::Av1, has(&[G::Va, G::X264])), None);
 	}
 }

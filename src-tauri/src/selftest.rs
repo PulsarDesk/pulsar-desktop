@@ -160,6 +160,23 @@ mod linux {
 		pulsar_core::capture::self_check(&frag).map(|()| "encode ok".into())
 	}
 
+	/// Every element a stream may be encoded with, one line each. Elements this GStreamer does
+	/// not have (or has too old) share the family's line: which exist depends on the version.
+	fn gst_family(r: &mut Report, name: &str, enc: GstEncoder) {
+		let mut found = false;
+		for &codec in enc.all_codecs() {
+			for el in enc.elements(codec).iter().filter(|el| crate::process::gst_has(el)) {
+				found = true;
+				let frag = el.fragment(4000, 30, pulsar_core::service::LossRecovery::Normal);
+				let res = pulsar_core::capture::self_check(&frag).map(|()| "encode ok".to_string());
+				r.line(false, &format!("gst {name} {}", el.name()), res);
+			}
+		}
+		if !found {
+			r.line(false, &format!("gst {name}"), Err("no element in this GStreamer".into()));
+		}
+	}
+
 	pub fn run() -> i32 {
 		let mut r = Report { failed: false };
 		let res = resources();
@@ -225,10 +242,11 @@ mod linux {
 		for e in ["ximagesrc", "videoscale"] {
 			r.line(true, &format!("gst {e} (X11 capture)"), gst_element(e));
 		}
-		r.line(false, "gst vaapi", gst(GstEncoder::Vaapi));
-		r.line(false, "gst va", gst(GstEncoder::Va));
-		r.line(false, "gst nvenc", gst(GstEncoder::Nv));
-		// What a Wayland host would actually advertise, and on which gst (an encoder the
+		gst_family(&mut r, "vaapi", GstEncoder::Vaapi);
+		gst_family(&mut r, "va", GstEncoder::Va);
+		gst_family(&mut r, "nvenc", GstEncoder::Nv);
+		gst_family(&mut r, "rkmpp", GstEncoder::Mpp);
+		// What a host would actually advertise, and on which gst (an encoder the
 		// bundled stack can't open may still work on the system's — process.rs falls back).
 		let validated = crate::process::validated_gst_encoders();
 		r.line(

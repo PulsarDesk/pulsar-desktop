@@ -2371,6 +2371,11 @@ fn apply_screen_adaptation(
 	None
 }
 
+/// How long a Wayland AV1 encoder has for its first picture before the start counts as failed
+/// (PipeWire repeats the last frame every second on a still screen).
+#[cfg(target_os = "linux")]
+const AV1_FIRST_PICTURE_WITHIN: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Build the per-session `on_stream` handler. A (re-)stream request restarts
 /// capture: it kills any ffmpeg/native capture already running for this session,
 /// then spawns the new encode (native DXGI+NVENC on Windows, else ffmpeg), pushes
@@ -3130,21 +3135,40 @@ pub(super) fn make_on_stream(
 			} else {
 				req.encoder.clone()
 			};
-			let validated = crate::process::validated_gst_encoders();
+			let validated = super::linux_encoders(crate::process::validated_gst_encoders());
 			let (genc, gcodec) = crate::process::pick_gst(&validated, &enc_pref, &req.codec)
 				.unwrap_or((pipeline::gst::GstEncoder::X264, pipeline::VCodec::H264));
-			let fragment =
-				pipeline::gst::encoder_fragment_with(genc, gcodec, bitrate, fps, req.loss_recovery)
-					.unwrap_or_else(|| {
-						pipeline::gst::encoder_fragment_with(
-							pipeline::gst::GstEncoder::X264,
-							pipeline::VCodec::H264,
-							bitrate,
-							fps,
-							req.loss_recovery,
-						)
-						.expect("x264/h264 fragment always builds")
-					});
+			if codec_from_str(&req.codec) == pipeline::VCodec::Av1 && gcodec != pipeline::VCodec::Av1 {
+				// The client's decoder is set up for AV1 and no encoder here has it (any more):
+				// another codec would stay black. Its next connection gets caps without AV1.
+				cap_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				if let Some(old) = cap_slot.lock().unwrap().take() {
+					tokio::spawn(old.stop());
+				}
+				super::linux_av1::report(&stats_out, &app_h, &peer, sid, crate::i18n::wire("host.av1Failed").to_string());
+				return;
+			}
+			// NVIDIA: the NVENC SDK encoder on the portal's raw frames (reference-frame
+			// invalidation on a client-reported loss); pulsar-core falls back to the gst encoder
+			// on the same portal session when it cannot be built.
+			let sdk = super::nvenc_frames::for_stream(&req, genc, gcodec, fps, bitrate, vdest);
+			// The gst encoder: the pick's own, or another family's when only the SDK has the codec.
+			let gst_enc = crate::process::gst_encoder_for(&validated, genc, gcodec, |e| {
+				crate::process::gst_fragment(e, gcodec, bitrate, fps, req.loss_recovery)
+			})
+			// Nothing validated: a plain x264 start fails visibly.
+			.or_else(|| {
+				(gcodec == pipeline::VCodec::H264).then(|| {
+					let x264 = pipeline::gst::GstEncoder::X264;
+					let f = pipeline::gst::encoder_fragment_with(x264, gcodec, bitrate, fps, req.loss_recovery);
+					(x264, f.expect("x264/h264 fragment always builds"))
+				})
+			});
+			let (gst_family, fragment) = match gst_enc {
+				Some((e, f)) => (Some(e), f),
+				// Empty = the SDK encoder or nothing (`capture::start_full_with_au`).
+				None => (None, String::new()),
+			};
 			// Encode summary for the client's stats panel (the Wayland path never sent
 			// one before, so the panel showed nothing).
 			let fps_part = if eff_fps != req_fps {
@@ -3155,7 +3179,7 @@ pub(super) fn make_on_stream(
 			let _ = stats_out.try_send(DataMsg::Stats(format!(
 				"{} · {} · — · {} · {} {}",
 				vcodec_label(gcodec),
-				genc.label(),
+				gst_family.unwrap_or(genc).label(),
 				fps_part,
 				(bitrate as f32 / 1000.0).round() as u32,
 				crate::i18n::wire("stream.mbitTarget")
@@ -3206,42 +3230,28 @@ pub(super) fn make_on_stream(
 			let picker_shown = token.is_none();
 			let requested_idx = req.display_idx;
 			let wayland_pick = wayland_pick.clone();
-			// NVIDIA host: the NVENC SDK encoder on the portal's raw frames (reference-frame
-			// invalidation on a client-reported loss); pulsar-core falls back to `fragment` on
-			// the same portal session when it cannot be built. Screen casts only (a window cast
-			// keeps the gst pipeline, which scales it into its box).
-			let sdk_codec = super::nvenc_sdk::sdk_codec(gcodec);
-			// The codec list is only read once the background probe answered (it is cached
-			// then) — never a driver call on this task.
-			let sdk_ready = super::linux_nvenc_sdk();
-			wl_heals = None;
-			let frames = (!wl_window
-				&& super::nvenc_frames::wanted(
-					sdk_ready,
-					if sdk_ready { pulsar_capture::nvenc_codecs() } else { &[] },
-					genc,
-					&enc_pref,
-					sdk_codec,
-					std::env::var("PULSAR_NVENC_SDK").ok().as_deref(),
-				))
-			.then(|| {
-				super::nvenc_frames::factory(pulsar_capture::NvencCudaParams {
-					width: 0,
-					height: 0,
-					fps,
-					bitrate_kbps: bitrate,
-					dest: format!("{ip}:{port}"),
-					codec: sdk_codec,
-					low_latency: match req.quality {
-						QualityPref::Quality => false,
-						QualityPref::Latency => true,
-						QualityPref::Balanced => req.game_mode,
-					},
-					intra_refresh: req.loss_recovery == pulsar_core::service::LossRecovery::IntraRefresh,
-					rfi: req.rfi,
-					device: std::env::var("PULSAR_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
-				}, wl_heals.insert(Arc::default()).clone())
-			});
+			let (frames, heals) = sdk.unzip();
+			wl_heals = heals;
+			// AV1 out of a gst encoder: the app sends its temporal units.
+			let mut on_au = None;
+			let mut au_count = None;
+			let mut av1 = None;
+			if gcodec == pipeline::VCodec::Av1 {
+				match super::linux_av1::packetizer(vdest, fps, pace_target_kbps.clone()) {
+					Ok((f, n)) => (on_au, au_count) = (Some(f), Some(n)),
+					Err(e) => tracing::warn!("no socket for the AV1 packetizer: {e}"),
+				}
+				av1 = Some(super::linux_av1::Av1Start {
+					tried: frames.is_some().then_some(genc).into_iter().chain(gst_family).collect(),
+					req: req.clone(),
+					retry_tx: retry_tx.clone(),
+					host_restart: host_restart.clone(),
+					stats: stats_out.clone(),
+					app_h: app_h.clone(),
+					peer: peer.clone(),
+					sid,
+				});
+			}
 			// The stats line once the SDK encoder took the stream (the one above names the gst pick).
 			let sdk_label = format!(
 				"{} · {} · — · {} · {} {}",
@@ -3252,7 +3262,7 @@ pub(super) fn make_on_stream(
 				crate::i18n::wire("stream.mbitTarget")
 			);
 			// AppImage: an encoder that only validated on the system gst runs there.
-			let system_gst = crate::process::gst_on_system(genc, gcodec);
+			let system_gst = gst_family.is_some_and(|e| crate::process::gst_on_system(e, gcodec));
 			let restore_token = token_slot;
 			let cap_slot = cap_slot.clone();
 			// This (re-)stream's generation: capture::start can sit in the portal
@@ -3289,7 +3299,7 @@ pub(super) fn make_on_stream(
 				// instead of leaving the dialog up — capture.rs's SessionCloseGuard
 				// then closes the portal session and dismisses the picker.
 				let started = {
-					let start_fut = pulsar_core::capture::start_full(
+					let start_fut = pulsar_core::capture::start_full_with_au(
 						&ip,
 						port,
 						&fragment,
@@ -3297,6 +3307,7 @@ pub(super) fn make_on_stream(
 						system_gst,
 						source,
 						frames,
+						on_au,
 					);
 					tokio::pin!(start_fut);
 					loop {
@@ -3344,6 +3355,8 @@ pub(super) fn make_on_stream(
 								let _ = stats_task.try_send(DataMsg::StreamedDisplay(p));
 							}
 						}
+						// Until its first picture, an AV1 gst encoder counts as not started.
+						let mut first_au = au_count.filter(|_| !cap.is_raw_frames());
 						if cap.is_raw_frames() {
 							let _ = stats_task.try_send(DataMsg::Stats(sdk_label));
 						}
@@ -3377,12 +3390,34 @@ pub(super) fn make_on_stream(
 						// Nothing else notices a pipeline that dies mid-stream (gst error/EOS,
 						// the gst-launch fallback exiting): the viewer would sit on its last
 						// frame or black. Report it once, like a failed start.
+						let started_at = std::time::Instant::now();
 						loop {
 							tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 							if cap_gen.load(Ordering::SeqCst) != gen {
 								return;
 							}
 							let alive = cap_slot.lock().unwrap().as_ref().map(|c| c.is_alive());
+							if first_au.as_ref().is_some_and(|n| n.load(Ordering::Relaxed) > 0) {
+								first_au = None;
+							}
+							let given_up = alive == Some(false) || started_at.elapsed() >= AV1_FIRST_PICTURE_WITHIN;
+							if first_au.is_some() && given_up {
+								// Out of the slot first: a restart must not be absorbed by it.
+								let dead = {
+									let mut slot = cap_slot.lock().unwrap();
+									if cap_gen.load(Ordering::SeqCst) != gen {
+										return;
+									}
+									slot.take()
+								};
+								if let Some(c) = dead {
+									c.stop().await;
+								}
+								if let Some(av1) = av1.take() {
+									av1.failed("the encoder put out no picture");
+								}
+								return;
+							}
 							match alive {
 								Some(true) => continue,
 								None => return,
@@ -3406,6 +3441,13 @@ pub(super) fn make_on_stream(
 						// LOG it (not just the UI event): a headless/CLI host has no webview for the
 						// toast, so a Wayland capture failure (portal/pipewire/gst) was otherwise invisible.
 						tracing::error!(err = %e, "wayland capture::start failed");
+						// The AV1 encoder itself failed (not the portal, which was never asked or
+						// was dismissed).
+						let encoder_failed = e.downcast_ref::<pulsar_core::capture::StartError>().is_some();
+						if let Some(av1) = av1.take().filter(|_| encoder_failed) {
+							av1.failed(&e.to_string());
+							return;
+						}
 						// And tell the CLIENT ("!" = stream error, see on_failed below): the
 						// viewer otherwise waited on a black screen with no hint why.
 						let msg = format!("{}: {e}", crate::i18n::wire("host.captureFailed"));
@@ -3845,11 +3887,10 @@ pub(super) fn make_on_stream(
 			}
 			_ => codec,
 		};
-		// Linux X11: when ffmpeg has no working HW encoder (terminal Software — the
-		// Orange Pi 5 case: rkmpp encode exists only as GStreamer mpph26Xenc) or the
-		// client explicitly asked for "rkmpp", route the encode through a gst
-		// `ximagesrc → mpp/vaapi/nv → RTP` pipeline instead of ffmpeg+libx264.
-		// gst x264 is NOT used here — ffmpeg's own libx264 path has more knobs.
+		// Linux X11: `ximagesrc` into the NVENC SDK encoder (NVIDIA) or a gst encoder
+		// (mpp / va / nv / x264), instead of ffmpeg. A `libav` build keeps its own engine and
+		// comes here only for a "rkmpp" pick, or when its ffmpeg has no working HW encoder (the
+		// Orange Pi 5 case: rkmpp encode exists only as GStreamer mpph26Xenc); never for x264.
 		#[cfg(target_os = "linux")]
 		{
 			// Client-selected host monitor → ximagesrc capture region (None = whole root /
@@ -3867,34 +3908,67 @@ pub(super) fn make_on_stream(
 			// the one with live bitrate, keyframe on request and short-GOP recovery. gst x264 is
 			// then a candidate too (last in `GstEncoder::PRIORITY`; the client's "software"
 			// pick names it). The ffmpeg CLI below stays the fallback when no gst encoder
-			// validates and an ffmpeg is installed (`process::ffmpeg_available`).
+			// validates and an ffmpeg is installed (`process::ffmpeg_available`), and comes
+			// first where only its encoder is hardware (`process::x11_takes_gst`).
 			let libav_engine = cfg!(feature = "libav");
 			let want_gst = !libav_engine
 				|| enc_pref == "rkmpp"
 				|| (encoder == HwEncoder::Software && enc_pref != "software");
-			if want_gst {
-				let hw: Vec<_> = crate::process::validated_gst_encoders()
+			let input_target = win_xid.and_then(|id| i64::try_from(id).ok());
+			// The same encoder list the caps answer was made from: the gst families and what the
+			// NVENC SDK encodes. AV1 never comes from ffmpeg (its RTP muxer strips the OBU size
+			// fields the client needs), so without the libav engine it is this path or an error.
+			let hw: Vec<_> = if want_gst {
+				super::linux_encoders(crate::process::validated_gst_encoders())
 					.into_iter()
 					.filter(|(e, _)| !libav_engine || *e != pipeline::gst::GstEncoder::X264)
-					.collect();
+					.collect()
+			} else {
+				Vec::new()
+			};
+			let picked = crate::process::pick_gst(&hw, &enc_pref, &req.codec);
+			let av1_wanted = want == Some(pipeline::VCodec::Av1);
+			if !libav_engine && av1_wanted && picked.is_none_or(|(_, c)| c != pipeline::VCodec::Av1) {
+				super::linux_av1::report(&stats_out, &app_h, &peer, sid, crate::i18n::wire("host.av1Failed").to_string());
+				return;
+			}
+			// What an installed ffmpeg's hardware encoder has for this request.
+			let ff_hw = |c: pipeline::VCodec| {
+				c != pipeline::VCodec::Av1
+					&& encoder != HwEncoder::Software
+					&& crate::process::ffmpeg_available(&app_h)
+					&& crate::process::resolve_codec_validated(&ffmpeg, encoder, c, &cfg.vaapi_device) == c
+			};
+			if want_gst {
 				tracing::info!(
 					families = hw.len(),
 					%enc_pref,
 					req_codec = %req.codec,
 					"x11 gst hw-encode candidates"
 				);
-				if let Some((genc, gcodec)) = crate::process::pick_gst(&hw, &enc_pref, &req.codec) {
-					if let Some(fragment) = pipeline::gst::encoder_fragment_with(
-						genc,
-						gcodec,
-						eff_bitrate,
-						eff_fps,
-						req.loss_recovery,
-					) {
-						// Encode-pace meter: an identity right AFTER the encoder (the
-						// fragment's first ` ! ` joins encoder→parse; props carry no `!`).
-						let metered =
-							fragment.replacen(" ! ", " ! identity name=encpace silent=false ! ", 1);
+				let takes_gst = |p: &(pipeline::gst::GstEncoder, pipeline::VCodec)| {
+					libav_engine || crate::process::x11_takes_gst(*p, want.unwrap_or(p.1), ff_hw)
+				};
+				if let Some((genc, gcodec)) = picked.filter(takes_gst) {
+					use pulsar_core::service::LossRecovery;
+					// NVIDIA: the NVENC SDK encoder on ximagesrc's raw frames, first.
+					let sdk = super::nvenc_frames::for_stream(&req, genc, gcodec, eff_fps, eff_bitrate, vdest)
+						.filter(|_| super::x11_gst::in_process_allowed());
+					// The gst encoder: the pick's own, or another family's when only the SDK has
+					// the codec (`None`: the SDK or nothing).
+					let gst_enc = crate::process::gst_encoder_for(&hw, genc, gcodec, |e| {
+						crate::process::gst_fragment(e, gcodec, eff_bitrate, eff_fps, req.loss_recovery)
+					});
+					if sdk.is_some() || gst_enc.is_some() {
+						let gst_family = gst_enc.as_ref().map(|(e, _)| *e);
+						// The family whose name the stats line shows.
+						let shown = gst_family.unwrap_or(genc);
+						let on_system = gst_family.is_some_and(|e| crate::process::gst_on_system(e, gcodec));
+						// The requested size, where it is not the captured monitor's own.
+						let native = region.map(|(_, _, w, h)| (w, h)).or_else(|| crate::util::display_size(&cfg.display));
+						let size = native
+							.is_some_and(|(w, h)| (w & !1, h & !1) != (eff_w, eff_h))
+							.then_some((eff_w, eff_h));
 						// Zero-copy KMS capture (scanout DMABuf → MPP): game mode only — the
 						// X HW cursor is NOT in the KMS frame (own DRM plane), fine in-game,
 						// unusable for remote desktop. Probed, never assumed.
@@ -3918,9 +3992,11 @@ pub(super) fn make_on_stream(
 						// monitor and primary-at-(0,0) stay on the fast zero-copy KMS path.
 						let kms_region_safe =
 							region.map_or(true, |(x, y, _, _)| x == 0 && y == 0);
-						// A window grab never takes KMS (that is the whole scanout).
+						// A window grab never takes KMS (that is the whole scanout), nor does a
+						// scaled stream (the scanout reaches the encoder at its own size).
 						let kms = kms_mode
 							&& win_xid.is_none()
+							&& size.is_none()
 							&& genc == pipeline::gst::GstEncoder::Mpp
 							&& crate::process::kms_encode_ok(genc, gcodec)
 							&& kms_region_safe;
@@ -3937,8 +4013,9 @@ pub(super) fn make_on_stream(
 							crate::host::cursor::spawn(stats_out.clone(), flag);
 						}
 						// MPP eats BGRx via the RGA blitter — skip the CPU convert.
-						// (Not for a window grab: its pipeline always converts + scales.)
-						let direct_bgrx = genc == pipeline::gst::GstEncoder::Mpp && win_xid.is_none();
+						// It scales there too. (Not for a window grab: its pipeline always converts
+						// + scales.)
+						let direct_bgrx = gst_family == Some(pipeline::gst::GstEncoder::Mpp) && win_xid.is_none();
 						// One description builder for both runners: the in-process pipeline takes
 						// the plain `fragment` (its encode meter is pad probes on the encoder), a
 						// `gst-launch` child the `encpace`-metered one.
@@ -3957,7 +4034,7 @@ pub(super) fn make_on_stream(
 									vdest.port(),
 								)
 							} else {
-								pipeline::gst::x11_pipeline(
+								pipeline::gst::x11_pipeline_sized(
 									&cfg.display,
 									eff_fps,
 									frag,
@@ -3965,6 +4042,7 @@ pub(super) fn make_on_stream(
 									vdest.port(),
 									bgrx,
 									region,
+									size,
 								)
 							}
 						};
@@ -3991,28 +4069,39 @@ pub(super) fn make_on_stream(
 						} else {
 							format!("{}p", eff_h)
 						};
-						let base_label = format!(
-							"{} · {}{} · {} · {} · {} {}",
-							vcodec_label(gcodec),
-							genc.label(),
-							if kms { " (KMS)" } else { "" },
-							res_part,
-							fps_part,
-							(eff_bitrate as f32 / 1000.0).round() as u32,
-							crate::i18n::wire("stream.mbitTarget")
-						);
+						let label = |family: &str| {
+							format!(
+								"{} · {}{} · {} · {} · {} {}",
+								vcodec_label(gcodec),
+								family,
+								if kms { " (KMS)" } else { "" },
+								res_part,
+								fps_part,
+								(eff_bitrate as f32 / 1000.0).round() as u32,
+								crate::i18n::wire("stream.mbitTarget")
+							)
+						};
+						let base_label = label(shown.label());
 						// The `gst-launch` child runner: the `encpace`-metered description (built with
 						// the request's recovery GOP — a child restarts on every recovery flip) and,
-						// for BGRx-direct, its CPU-convert twin for the RGA >4G watchdog.
-						let child_run = super::x11_gst::X11GstChild {
-							procs: procs.clone(),
-							proc_epoch: proc_epoch.clone(),
-							stream_epoch,
-							desc_bgrx: (!kms && direct_bgrx).then(|| build(&metered, true)),
-							desc_plain: build(&metered, false),
-							stats: stats_out.clone(),
-							label: base_label.clone(),
-						};
+						// for BGRx-direct, its CPU-convert twin for the RGA >4G watchdog. AV1 has
+						// none: nothing would send a child's temporal units.
+						let av1 = gcodec == pipeline::VCodec::Av1;
+						let child_run = gst_enc.as_ref().filter(|_| !av1).map(|(_, fragment)| {
+							// Encode-pace meter: an identity right AFTER the encoder (the
+							// fragment's first ` ! ` joins encoder→parse; props carry no `!`).
+							let metered = fragment.replacen(" ! ", " ! identity name=encpace silent=false ! ", 1);
+							super::x11_gst::X11GstChild {
+								procs: procs.clone(),
+								proc_epoch: proc_epoch.clone(),
+								stream_epoch,
+								desc_bgrx: (!kms && direct_bgrx).then(|| build(&metered, true)),
+								desc_plain: build(&metered, false),
+								system: kms || on_system,
+								stats: stats_out.clone(),
+								label: base_label.clone(),
+							}
+						});
 						// IN-PROCESS first (every pipeline but KMS): the same description runs
 						// inside the app, so ABR steps / keyframe requests / recovery flips apply
 						// live (fast path above, `on_nack` via `cap_slot`). KMS keeps the child:
@@ -4021,18 +4110,38 @@ pub(super) fn make_on_stream(
 						// BGRx variant fails) runs on its own thread, never on this session loop;
 						// it falls back to the child itself. Its description is built with the
 						// NORMAL GOP: recovery runs only through the short-GOP key-unit timer, so a
-						// later flip back to Normal really returns to the long GOP.
-						let in_process = !kms && super::x11_gst::in_process_wanted();
+						// later flip back to Normal really returns to the long GOP. An encoder that
+						// only works on the system's GStreamer (AppImage) has no in-process start.
+						let gst_in_process = !kms && !on_system && super::x11_gst::in_process_wanted();
+						let in_process = sdk.is_some() || gst_in_process || child_run.is_none();
 						let started = if in_process {
 							let my_gen = cap_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-							let inproc_fragment = pipeline::gst::encoder_fragment_with(
-								genc,
-								gcodec,
-								eff_bitrate,
-								eff_fps,
-								pulsar_core::service::LossRecovery::Normal,
-							)
-							.unwrap_or_else(|| fragment.clone());
+							let mut on_au = None;
+							if av1 {
+								match super::linux_av1::packetizer(vdest, eff_fps, pace_target_kbps.clone()) {
+									Ok((f, _)) => on_au = Some(f),
+									Err(e) => tracing::warn!("no socket for the AV1 packetizer: {e}"),
+								}
+							}
+							let gst = gst_family.filter(|_| gst_in_process).and_then(|e| {
+								let f = crate::process::gst_fragment(e, gcodec, eff_bitrate, eff_fps, LossRecovery::Normal)?;
+								Some(super::x11_gst::X11GstInProc {
+									desc_bgrx: direct_bgrx.then(|| build(&f, true)),
+									desc_plain: build(&f, false),
+									on_au,
+								})
+							});
+							let (sdk, heals) = sdk.unzip();
+							let av1_start = av1.then(|| super::linux_av1::Av1Start {
+								tried: sdk.is_some().then_some(genc).into_iter().chain(gst_family).collect(),
+								req: req.clone(),
+								retry_tx: retry_tx.clone(),
+								host_restart: host_restart.clone(),
+								stats: stats_out.clone(),
+								app_h: app_h.clone(),
+								peer: peer.clone(),
+								sid,
+							});
 							let now = std::time::Instant::now();
 							x11_run.lock().unwrap().inproc = Some(super::x11_gst::X11InProc {
 								req: req.clone(),
@@ -4040,6 +4149,7 @@ pub(super) fn make_on_stream(
 								starting: true,
 								frames: 0,
 								frames_at: now,
+								heals,
 							});
 							let job = super::x11_gst::X11InProcStart {
 								cap_slot: cap_slot.clone(),
@@ -4047,8 +4157,19 @@ pub(super) fn make_on_stream(
 								my_gen,
 								x11_run: x11_run.clone(),
 								teardown: x11_teardown,
-								desc_bgrx: direct_bgrx.then(|| build(&inproc_fragment, true)),
-								desc_plain: build(&inproc_fragment, false),
+								sdk: sdk.map(|factory| super::x11_gst::X11SdkStart {
+									desc: pipeline::gst::x11_frames_pipeline(
+										&cfg.display,
+										eff_fps,
+										win_xid,
+										region,
+										if win_xid.is_some() { Some((eff_w, eff_h)) } else { size },
+									),
+									factory,
+									label: label(HwEncoder::Nvenc.label()),
+								}),
+								gst,
+								av1: av1_start,
 								start_req: req.clone(),
 								stats: stats_out.clone(),
 								label: base_label.clone(),
@@ -4056,7 +4177,7 @@ pub(super) fn make_on_stream(
 								app_h: app_h.clone(),
 								peer: peer.clone(),
 								sid,
-								detail: format!("{} · {}p", genc.label(), eff_h),
+								detail: format!("{} · {}p", shown.label(), eff_h),
 							};
 							match std::thread::Builder::new()
 								.name("pulsar-x11-gst-start".into())
@@ -4073,7 +4194,7 @@ pub(super) fn make_on_stream(
 							// Not waited for: a child spawn is milliseconds; only the in-process
 							// start must not overlap the old pipeline's teardown.
 							drop(x11_teardown);
-							let pid = child_run.spawn(true);
+							let pid = child_run.as_ref().and_then(|c| c.spawn(true));
 							if let Some(pid) = pid.clone() {
 								// Remembered for the bitrate-step absorb (fast path above); the
 								// RGA fallback swaps in its new child's pid.
@@ -4085,6 +4206,9 @@ pub(super) fn make_on_stream(
 						// re-issue this request — before 2026-11-15 the gst path returned without
 						// storing it, so they never fired on an X11 gst host.
 						*last_req_store.lock().unwrap() = Some(req.clone());
+						// The window this stream shows is the input target (`None` = the screen).
+						*win_capture_hwnd.lock().unwrap() = input_target;
+						crate::coop::set_capture(sid, input_target);
 						// Not an ffmpeg CLI stream: its steps go to `x11_gst` (live / child absorb
 						// above), never to the ffmpeg CLI absorb, which would keep a dead pipeline.
 						last_ff_req = None;
@@ -4094,7 +4218,7 @@ pub(super) fn make_on_stream(
 						// No per-process audio loopback on the x11/gst (Linux) path (Windows-only).
 						let audio_note =
 							start_audio_and_mute(&procs, &ffmpeg, &app_h, adest, &req, sid, None, &proc_epoch);
-						let mut detail = format!("{} · {}p", genc.label(), eff_h)
+						let mut detail = format!("{} · {}p", shown.label(), eff_h)
 							+ if started { "" } else { crate::i18n::wire("host.gstFailed") };
 						if let Some(note) = audio_note {
 							push_note(&mut detail, note);
