@@ -28,6 +28,7 @@ use crate::stream::{rtp, Codec};
 use gstreamer as gst;
 use gstreamer_app as gst_app;
 use gstreamer::prelude::*;
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
 /// What the appsink callback shares with the decode loop.
@@ -37,8 +38,8 @@ struct Out {
 	frames: AtomicU64,
 	/// Push instants by pts, for the decode-time tile.
 	pushed: Mutex<VecDeque<(u64, std::time::Instant)>>,
-	/// A sample that could not become a frame (e.g. an unimportable dmabuf layout).
-	bad: AtomicBool,
+	/// Samples in a row that could not become a frame (e.g. an unimportable dmabuf layout).
+	bad: AtomicU32,
 	/// The decode loop moved on to another pipeline: whatever this one still produces is stale.
 	retired: AtomicBool,
 }
@@ -50,9 +51,19 @@ struct Running {
 	gen: u64,
 }
 
+/// Pictures in a row that cannot be shown before a decoder that did show some is given up.
+const BAD_LIMIT: u32 = 3;
+
 impl Running {
 	fn frames(&self) -> u64 {
 		self.out.frames.load(Ordering::Relaxed)
+	}
+
+	/// The decoder works but nothing of it can be shown: from the start, or since the stream
+	/// changed (size, bit depth).
+	fn unusable(&self) -> bool {
+		let bad = self.out.bad.load(Ordering::Relaxed);
+		bad >= BAD_LIMIT || (bad > 0 && self.frames() == 0)
 	}
 
 	/// Stop a pipeline whose decoder may hang, without waiting for it: `set_state(Null)` joins the
@@ -101,9 +112,12 @@ fn start(codec: Codec, sel: &Selected, dmabuf: bool) -> Option<Running> {
 				let incaps = dec.upgrade().and_then(|d| decode_input_caps(&d));
 				let colour = decode::colour_of_sample(incaps.as_deref(), sample.caps());
 				let mut f = match decode::frame_from_sample(&sample, colour, dmabuf) {
-					Ok(f) => f,
+					Ok(f) => {
+						o.bad.store(0, Ordering::Relaxed);
+						f
+					}
 					Err(e) => {
-						if !o.bad.swap(true, Ordering::Relaxed) {
+						if o.bad.fetch_add(1, Ordering::Relaxed) == 0 {
 							eprintln!("pulsar-render: decoded picture not presentable: {e}");
 						}
 						return Ok(gst::FlowSuccess::Ok);
@@ -227,6 +241,29 @@ const HEALTHY_FRAMES: u64 = 300;
 /// A decoder that takes no input and gives no picture for this long is stuck.
 const STUCK: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Access units in a row without a picture, after a decoder has shown some, that mean it died
+/// without an error (a GPU that lost its video engine, a size it cannot do): about 2 s.
+const SILENT_AUS: u32 = 120;
+
+/// Finds such a decoder. Damaged references also stop a decoder's output, but only until the next
+/// keyframe (asked for by `DecodeStall`), so silence counts only from a keyframe on.
+#[derive(Default)]
+struct Silence {
+	aus: u32,
+}
+
+impl Silence {
+	/// One access unit went in (`key` = a keyframe); `got` = pictures came out since the last one.
+	fn on_au(&mut self, key: bool, got: bool) -> bool {
+		if got {
+			self.aus = 0;
+		} else if key || self.aus > 0 {
+			self.aus += 1;
+		}
+		self.aus >= SILENT_AUS
+	}
+}
+
 /// The decoder in use and what the fallback walk knows.
 struct Dec {
 	codec: Codec,
@@ -241,13 +278,14 @@ struct Dec {
 	fed: u32,
 	/// `cur.frames()` at the last look.
 	seen: u64,
+	silence: Silence,
 }
 
 impl Dec {
 	fn open(codec: Codec) -> Option<Dec> {
 		let mut skip = Vec::new();
 		let (sel, cur) = open_next(codec, &mut skip)?;
-		Some(Dec { codec, sel, cur, skip, good: None, restarts: 0, fed: 0, seen: 0 })
+		Some(Dec { codec, sel, cur, skip, good: None, restarts: 0, fed: 0, seen: 0, silence: Silence::default() })
 	}
 
 	/// Put `cur` in the place of the running pipeline, which is stopped without waiting.
@@ -256,13 +294,17 @@ impl Dec {
 		std::mem::replace(&mut self.cur, cur).abandon();
 		self.fed = 0;
 		self.seen = 0;
+		self.silence = Silence::default();
 	}
 
 	/// The same decoder in a fresh pipeline. The old one is stopped first: a V4L2 decoder opens
-	/// its device once.
+	/// its device once. False = it does not stop or start; the caller moves on.
 	fn restart(&mut self, dmabuf: bool) -> bool {
 		self.cur.out.retired.store(true, Ordering::Relaxed);
-		let _ = self.cur.pipe.pipeline.set_state(gst::State::Null);
+		if !self.cur.pipe.stop_within(STUCK) {
+			eprintln!("pulsar-render: decoder {} does not stop", self.sel.name);
+			return false;
+		}
 		match start(self.codec, &self.sel, dmabuf) {
 			Some(r) => {
 				self.replace(self.sel.clone(), r);
@@ -272,7 +314,7 @@ impl Dec {
 		}
 	}
 
-	/// The current decoder failed (`stuck`: it hangs, so it must not be waited for). One that
+	/// The current decoder failed (`stuck`: it hangs, or a restart cannot help). One that
 	/// works on this stream is restarted a few times — a damaged access unit makes some decoders
 	/// (libde265) end the pipeline — else the next validated candidate takes over, else the last
 	/// one that did give pictures. False = nothing decodes this stream.
@@ -357,18 +399,20 @@ fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
 		// GL context loss: a fresh decoder (its device may have died with the GPU).
 		if DECODER_RESET.swap(false, Ordering::Relaxed) && d.sel.tier != Tier::Software {
 			eprintln!("pulsar-render: reopening decoder {} after GL context loss", d.sel.name);
-			if !d.restart(d.cur.dmabuf) && !d.next_candidate() {
+			// An import that failed on the lost context says nothing about the new one.
+			ZC_BROKEN.lock().unwrap().clear();
+			if !d.restart(d.sel.zero_copy) && !d.next_candidate() {
 				report_no_decoder(codec);
 				return;
 			}
 			(exhausted, busy) = (false, None);
 			resync(&mut seen_key);
 		}
-		// The presenter could not import this decoder's dmabufs (or they have a layout no import
-		// path takes): the same decoder with system-memory output from now on.
-		let unusable = d.cur.frames() == 0 && d.cur.out.bad.load(Ordering::Relaxed);
+		// The presenter could not show this decoder's dmabufs or CUDA memory (or they have a layout
+		// no import path takes): the same decoder with system-memory output from now on.
+		let unusable = d.cur.unusable();
 		if d.cur.dmabuf && (unusable || ZC_FAILED_GEN.load(Ordering::Relaxed) == d.cur.gen) {
-			eprintln!("pulsar-render: {} dmabuf import failed — system-memory output", d.sel.name);
+			eprintln!("pulsar-render: {} zero-copy output not usable — system-memory output", d.sel.name);
 			ZC_BROKEN.lock().unwrap().push(d.sel.key());
 			if !d.restart(false) && !d.next_candidate() {
 				report_no_decoder(codec);
@@ -383,7 +427,7 @@ fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
 		if let Some(e) = d.cur.pipe.error() {
 			failed = Some((format!("failed: {e}"), false));
 		} else if unusable {
-			failed = Some(("gives pictures that cannot be shown".into(), false));
+			failed = Some(("gives pictures that cannot be shown".into(), true));
 		} else if d.cur.pipe.busy() {
 			let frames = d.cur.frames();
 			let since = match busy {
@@ -513,6 +557,18 @@ fn run(codec: Codec, q: &AuQueue, sdp: &CString) {
 			d.seen = produced;
 			fed_since_out = 0;
 		}
+		// It has shown pictures and now takes everything without giving one, keyframe included.
+		if d.silence.on_au(au.key, got) && d.seen > 0 {
+			eprintln!("pulsar-render: decoder {} went silent", d.sel.name);
+			// One restart only: finding out took about 2 s of frozen picture.
+			let again = d.restarts > 0 && d.cur.frames() < HEALTHY_FRAMES;
+			if !d.recover(again) {
+				report_no_decoder(codec);
+				return;
+			}
+			resync(&mut seen_key);
+			continue;
+		}
 		// Stall safety net (Windows / macOS / libav): AUs in, no picture out → ask for a keyframe.
 		if dec_stall.on_decode(mono_ms(), got) {
 			eprintln!("pulsar-render: decoder stalled (access units in, no picture out) — asking for a keyframe");
@@ -560,6 +616,38 @@ mod tests {
 	}
 
 	#[test]
+	fn silence_needs_a_keyframe_that_did_not_help() {
+		let mut s = Silence::default();
+		assert!((0..500).all(|_| !s.on_au(false, false)), "lost references: a keyframe is on its way");
+		assert!(!s.on_au(true, false), "its picture comes a moment later");
+		assert!((2..SILENT_AUS).all(|_| !s.on_au(false, false)));
+		assert!(s.on_au(false, false), "it did not help");
+		let mut s = Silence::default();
+		assert!((1..SILENT_AUS).all(|i| !s.on_au(i == 1, false)), "a slow start after a keyframe");
+		assert!(!s.on_au(false, true), "a picture resets it");
+		assert!((1..SILENT_AUS).all(|i| !s.on_au(i == 1, false)));
+		assert!(s.on_au(false, false));
+	}
+
+	#[test]
+	fn pictures_that_cannot_be_shown_end_a_decoder() {
+		if !decode::init() || gst::ElementFactory::find("avdec_h264").is_none() {
+			eprintln!("skipped: no avdec_h264");
+			return;
+		}
+		let sel = Selected { name: "avdec_h264".into(), tier: Tier::Software, node: None, zero_copy: false };
+		let run = start(Codec::H264, &sel, false).expect("pipeline");
+		assert!(!run.unusable());
+		run.out.bad.store(1, Ordering::Relaxed);
+		assert!(run.unusable(), "never a good one");
+		run.out.frames.store(9, Ordering::Relaxed);
+		assert!(!run.unusable(), "one bad picture in a working stream");
+		run.out.bad.store(BAD_LIMIT, Ordering::Relaxed);
+		assert!(run.unusable());
+		assert!(run.pipe.stop_within(std::time::Duration::from_secs(5)));
+	}
+
+	#[test]
 	fn pts_never_runs_backwards() {
 		let mut c = PtsClock::default();
 		assert_eq!(c.next_ns(u32::MAX - 1499), 0);
@@ -568,6 +656,177 @@ mod tests {
 		let b = c.next_ns(10); // the host restarted its encoder: the time jumps back
 		assert!(b > a);
 		assert!(c.next_ns(10) > b, "a repeated timestamp still advances");
+	}
+
+	/// Stand-ins for hardware decoders: each shows a few pictures (so it passes the validation),
+	/// then fails in the way its name stands for.
+	mod fake {
+		use gstreamer as gst;
+		use gstreamer::glib;
+		use gstreamer::prelude::*;
+		use gstreamer::subclass::prelude::*;
+		use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+		use std::sync::LazyLock;
+
+		/// Lets a hanging one go at the end of the test.
+		pub static RELEASE: AtomicBool = AtomicBool::new(false);
+		pub const ERROR: &str = "v4l2slh264dec";
+		pub const SILENT: &str = "v4l2h264dec";
+		pub const HANG: &str = "v4l2video1h264dec";
+		pub const UNSHOWABLE: &str = "v4l2video2h264dec";
+
+		// (One type per name: GStreamer keeps a type's first factory, so a shared one would always
+		// report the same name.)
+		macro_rules! fake {
+			($module:ident, $type_name:literal, $factory:expr) => {
+				mod $module {
+					use super::*;
+					#[derive(Default)]
+					pub struct Imp {
+						n: AtomicU32,
+					}
+					#[glib::object_subclass]
+					impl ObjectSubclass for Imp {
+						const NAME: &'static str = $type_name;
+						type Type = Fake;
+						type ParentType = gst::Element;
+					}
+					impl ObjectImpl for Imp {
+						fn constructed(&self) {
+							self.parent_constructed();
+							let o = self.obj();
+							let sink = gst::Pad::builder_from_template(&o.pad_template("sink").unwrap())
+								.chain_function(|_, parent, b| {
+									let o = parent.unwrap().downcast_ref::<Fake>().unwrap();
+									chain(o.upcast_ref(), $factory, o.imp().n.fetch_add(1, Ordering::Relaxed), b)
+								})
+								.event_function(|pad, parent, e| match e.view() {
+									gst::EventView::Caps(_) => {
+										let o = parent.unwrap().downcast_ref::<Fake>().unwrap();
+										let nv12 = "video/x-raw,format=NV12,width=64,height=64,framerate=0/1".parse().unwrap();
+										o.static_pad("src").unwrap().push_event(gst::event::Caps::new(&nv12))
+									}
+									_ => gst::Pad::event_default(pad, parent, e),
+								})
+								.build();
+							o.add_pad(&sink).unwrap();
+							o.add_pad(&gst::Pad::from_template(&o.pad_template("src").unwrap())).unwrap();
+						}
+					}
+					impl GstObjectImpl for Imp {}
+					impl ElementImpl for Imp {
+						fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
+							static M: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(|| {
+								gst::subclass::ElementMetadata::new("fake", "Codec/Decoder/Video", "fake", "Pulsar")
+							});
+							Some(&M)
+						}
+						fn pad_templates() -> &'static [gst::PadTemplate] {
+							static T: LazyLock<Vec<gst::PadTemplate>> = LazyLock::new(|| {
+								[("sink", gst::PadDirection::Sink), ("src", gst::PadDirection::Src)]
+									.map(|(n, d)| gst::PadTemplate::new(n, d, gst::PadPresence::Always, &gst::Caps::new_any()).unwrap())
+									.to_vec()
+							});
+							&T
+						}
+					}
+					glib::wrapper! {
+						pub struct Fake(ObjectSubclass<Imp>) @extends gst::Element, gst::Object;
+					}
+				}
+			};
+		}
+		fake!(error, "PulsarFakeError", ERROR);
+		fake!(silent, "PulsarFakeSilent", SILENT);
+		fake!(hang, "PulsarFakeHang", HANG);
+		fake!(unshowable, "PulsarFakeUnshowable", UNSHOWABLE);
+
+		pub fn register() {
+			for (n, t) in [
+				(ERROR, error::Fake::static_type()),
+				(SILENT, silent::Fake::static_type()),
+				(HANG, hang::Fake::static_type()),
+				(UNSHOWABLE, unshowable::Fake::static_type()),
+			] {
+				gst::Element::register(None, n, gst::Rank::NONE, t).unwrap();
+			}
+		}
+
+		/// Access unit number `n` of the decoder called `name`.
+		fn chain(o: &gst::Element, name: &str, n: u32, b: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
+			let mut size = 64 * 64 * 3 / 2;
+			if n >= 5 {
+				match name {
+					ERROR => {
+						gst::element_error!(o, gst::StreamError::Decode, ["fake failure"]);
+						return Err(gst::FlowError::Error);
+					}
+					SILENT => return Ok(gst::FlowSuccess::Ok),
+					HANG => {
+						while !RELEASE.load(Ordering::Relaxed) {
+							std::thread::sleep(std::time::Duration::from_millis(20));
+						}
+						return Err(gst::FlowError::Flushing);
+					}
+					// Too small for its caps: it cannot be mapped as a picture.
+					_ => size = 16,
+				}
+			}
+			let mut out = gst::Buffer::with_size(size).unwrap();
+			out.get_mut().unwrap().set_pts(b.pts());
+			o.static_pad("src").unwrap().push(out)
+		}
+	}
+
+	/// Every way a hardware decoder can fail in a running session ends at the next candidate, down
+	/// to the software one, inside one `run` (no new session, no restart of the process). Runs
+	/// alone, on a machine without GPU nodes: `PULSAR_FALLBACK_TEST=1`.
+	#[test]
+	fn a_failing_hardware_decoder_falls_to_the_next() {
+		if std::env::var_os("PULSAR_FALLBACK_TEST").is_none() {
+			return;
+		}
+		assert!(!std::path::Path::new("/dev/dri/renderD128").exists(), "no real decoders");
+		assert!(decode::init() && gst::ElementFactory::find("avdec_h264").is_some());
+		fake::register();
+		let q = Arc::new(AuQueue { q: Mutex::new(VecDeque::new()), cv: std::sync::Condvar::new() });
+		let q2 = q.clone();
+		let t = std::thread::spawn(move || run(Codec::H264, &q2, &CString::new("none").unwrap()));
+		let key = include_bytes!("../testdata/test.h264").to_vec();
+		let mut seen: Vec<String> = Vec::new();
+		let (mut shown_by_last, mut n) = (0u32, 0u32);
+		let t0 = std::time::Instant::now();
+		while shown_by_last < 60 && t0.elapsed().as_secs() < 90 {
+			assert!(!t.is_finished(), "the decode pass ended: {seen:?}");
+			{
+				let mut g = q.q.lock().unwrap();
+				if g.len() < 8 {
+					g.push_back(crate::stream::AccessUnit { data: key.clone(), pts_90k: n * 1500, key: true, conceal: false });
+					n += 1;
+				}
+			}
+			q.cv.notify_one();
+			std::thread::sleep(std::time::Duration::from_millis(5));
+			let label = DEC_LABEL.lock().unwrap().clone();
+			if !label.is_empty() && seen.last() != Some(&label) {
+				seen.push(label);
+			}
+			while let Some(f) = MBX.lock().unwrap().pop_front() {
+				let mut f = f.0;
+				unsafe { ff::av_frame_free(&mut f) };
+				if seen.last().is_some_and(|l| l.starts_with("avdec_h264")) {
+					shown_by_last += 1;
+				}
+			}
+		}
+		STOP.store(true, Ordering::Relaxed);
+		fake::RELEASE.store(true, Ordering::Relaxed);
+		t.join().unwrap();
+		STOP.store(false, Ordering::Relaxed);
+		println!("walk: {seen:?} in {:.1} s", t0.elapsed().as_secs_f64());
+		let names: Vec<&str> = seen.iter().map(|l| l.split(' ').next().unwrap()).collect();
+		assert_eq!(names, [fake::ERROR, fake::SILENT, fake::HANG, fake::UNSHOWABLE, "avdec_h264"]);
+		assert!(shown_by_last >= 60);
 	}
 
 	/// The whole decode loop at 60 fps on a bench stream (`PULSAR_DECODE_SESSION=<file>`, see
