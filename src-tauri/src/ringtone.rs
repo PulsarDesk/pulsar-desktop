@@ -264,21 +264,20 @@ fn to_s16_48k(mono: &[f32], rate: u32) -> Vec<u8> {
 
 /// The ffmpeg CLI fallback (formats symphonia lacks).
 fn decode_ffmpeg(ffmpeg: &str, path: &str) -> Option<Vec<u8>> {
-	let mut cmd = std::process::Command::new(&ffmpeg);
+	let mut cmd = std::process::Command::new(ffmpeg);
 	cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
 		.arg(path)
-		.args(["-vn", "-t", &CUSTOM_MAX_SECS.to_string(), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"])
-		.stdin(std::process::Stdio::null())
-		.stderr(std::process::Stdio::null());
+		.args(["-vn", "-t", &CUSTOM_MAX_SECS.to_string(), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"]);
 	crate::process::no_window(&mut cmd);
-	match cmd.output() {
+	// The call is already ringing: a slow decoder gives way to the classic tone.
+	match crate::replay::output_within(&mut cmd, Duration::from_secs(8)) {
 		Ok(o) if o.status.success() && o.stdout.len() > 9600 => Some(o.stdout),
 		Ok(_) => {
 			tracing::warn!(%path, "ringtone: the custom file does not decode — the classic tone plays");
 			None
 		}
 		Err(e) => {
-			tracing::warn!(%path, "ringtone: ffmpeg failed to start ({e}) — the classic tone plays");
+			tracing::warn!(%path, "ringtone: ffmpeg gave nothing ({e}) — the classic tone plays");
 			None
 		}
 	}

@@ -248,9 +248,10 @@ fn run_recorder(
 	slot: &Mutex<Option<std::process::Child>>,
 	ffmpeg: Option<&str>,
 ) {
-	// Windows / macOS have no recorder but ffmpeg; Linux also tries parecord / pw-record / arecord.
-	if ffmpeg.is_none() && cfg!(any(windows, target_os = "macos")) {
-		tracing::warn!("mic: SDL audio is unavailable and there is no ffmpeg CLI — the mic stays silent");
+	// macOS has no recorder but ffmpeg, Windows none at all (ffmpeg has no WASAPI input, and its
+	// DirectShow one takes no "default device"); Linux has parecord / pw-record / arecord.
+	if cfg!(windows) || (ffmpeg.is_none() && cfg!(target_os = "macos")) {
+		tracing::warn!(err = %devs::sdl_error(), "mic: SDL audio is unavailable and there is no other recorder — the mic stays silent");
 		return;
 	}
 	// An empty path never spawns, so only the native recorders are tried.
