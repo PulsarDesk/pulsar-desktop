@@ -678,6 +678,15 @@ describe('SessionManager — stream errors while connecting', () => {
 		expect(sm.connectErr).toBe('encoder failed');
 	});
 
+	it('a repeated host error does not extend the wait', async () => {
+		const { sm, stats } = await connecting();
+		stats('!encoder failed');
+		await vi.advanceTimersByTimeAsync(HOST_RETRY_GRACE_MS - 1000);
+		stats('!no picture');
+		await vi.advanceTimersByTimeAsync(1001);
+		expect(sm.sessions).toHaveLength(0);
+	});
+
 	it('ends at once, translated, on an error of this app', async () => {
 		const { sm, stats } = await connecting();
 		stats('!@session.noDecoderAv1');

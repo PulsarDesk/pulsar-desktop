@@ -545,8 +545,8 @@ export class SessionManager {
 			};
 			// "!@…" is the app's own, final one (no renderer, no decoder); the host's may pass.
 			if (e.label.startsWith('!@')) return end();
-			clearTimeout(this.#hostErrors.get(e.id));
-			this.#hostErrors.set(e.id, setTimeout(end, HOST_RETRY_GRACE_MS));
+			// The first error starts the clock: a host that keeps failing must not hold the session.
+			if (!this.#hostErrors.has(e.id)) this.#hostErrors.set(e.id, setTimeout(end, HOST_RETRY_GRACE_MS));
 			this.#patch(s.tabId, { hostRetrying: true });
 		});
 		if (isTauri) {
