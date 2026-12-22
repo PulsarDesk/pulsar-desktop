@@ -1410,6 +1410,9 @@ pub fn start_capture_encode(cfg: CaptureConfig) -> io::Result<CaptureHandle> {
 							match fail_watch.failed(std::time::Instant::now()) {
 								encode::limits::FailStep::Wait => {}
 								encode::limits::FailStep::Rebuild => {
+									if cfg.codec == Codec::Av1 && mf_path {
+										encode::mf::av1_failed();
+									}
 									encode_log(&format!("the encoder fails on every frame ({e}) — rebuilding it"));
 									rebuild.store(true, Ordering::Relaxed);
 								}

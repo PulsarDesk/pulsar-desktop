@@ -22,8 +22,7 @@ use crate::Codec;
 const VENDOR_NVIDIA: u32 = 0x10DE;
 const VENDOR_AMD: u32 = 0x1002;
 const VENDOR_INTEL: u32 = 0x8086;
-#[cfg(test)]
-const VENDOR_QUALCOMM: u32 = 0x4D4F_4351;
+pub(crate) const VENDOR_QUALCOMM: u32 = 0x4D4F_4351;
 
 /// Intel's hybrid AV1 encoder MFT (partly shader / CPU work, no real-time encoder). Chromium
 /// skips it too.

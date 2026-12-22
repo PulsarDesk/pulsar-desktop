@@ -110,10 +110,10 @@ pub(crate) mod mf_sw;
 // BGRA → NV12 for the Media Foundation encoders (VideoProcessor, or the CPU).
 #[cfg(windows)]
 mod nv12_conv;
-// Long-term-reference loss recovery bookkeeping (Media Foundation encoders; pure, unit-tested).
 // Encoder size limits and the watch over an encoder that stopped working (pure).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod limits;
+// Long-term-reference loss recovery bookkeeping (Media Foundation encoders; pure, unit-tested).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod ltr;
 // Which hardware Media Foundation encoders this machine has, and what they take.

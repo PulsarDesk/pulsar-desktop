@@ -83,6 +83,15 @@ const LTR_SLOTS: u32 = 2;
 /// PCI vendor id of NVIDIA: its GPUs encode through NVENC, never this path.
 const VENDOR_NVIDIA: u32 = 0x10DE;
 
+/// Qualcomm's AV1 encoder (opt-in, `PULSAR_MF_AV1=1`) failed once: it is not opened again in this
+/// process. Two machine crashes followed AV1 encoding on a Snapdragon X Elite.
+static QUALCOMM_AV1_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An AV1 encoder failed to open or while encoding. Only Qualcomm's is kept off by it.
+pub(crate) fn av1_failed() {
+	QUALCOMM_AV1_FAILED.store(true, Ordering::Relaxed);
+}
+
 /// A frame inside the encoder.
 struct Inflight {
 	sample_time: i64,
@@ -370,7 +379,11 @@ impl MfEncoder {
 		context: &ID3D11DeviceContext,
 		p: &super::EncParams,
 	) -> Result<Self, String> {
-		let first = match Self::tagged(device, context, p) {
+		let built = Self::tagged(device, context, p);
+		if p.codec == Codec::Av1 && built.is_err() {
+			av1_failed();
+		}
+		let first = match built {
 			Err(e) if e.contains("SetOutputType") || e.contains("SetInputType") || e.contains("STREAM") => e,
 			r => return r,
 		};
@@ -458,6 +471,9 @@ impl MfEncoder {
 		}
 		if p.codec == Codec::Av1 && !mf_probe::av1_allowed(vendor) {
 			return Err(format!("mf: AV1 is off on adapter vendor 0x{vendor:04X} (PULSAR_MF_AV1=1 turns it on)"));
+		}
+		if p.codec == Codec::Av1 && vendor == mf_probe::VENDOR_QUALCOMM && QUALCOMM_AV1_FAILED.load(Ordering::Relaxed) {
+			return Err("mf: Qualcomm's AV1 encoder failed before; it is not opened again".into());
 		}
 		let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
 		MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("MFStartup: {e}"))?;
