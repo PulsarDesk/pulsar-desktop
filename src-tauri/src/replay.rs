@@ -1733,6 +1733,76 @@ mod tests {
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
+	/// An encoder's Annex B stream (with or without AUDs) as access units at 60 fps.
+	fn access_units(codec: VCodec, es: &[u8]) -> Vec<Stored> {
+		let mut units: Vec<(bool, Vec<u8>)> = Vec::new();
+		let mut picture_seen = true;
+		for n in split_annexb(es) {
+			let (vcl, first) = match codec {
+				VCodec::H264 => ((1..=5).contains(&h264_type(n)), n.get(1).is_some_and(|b| b & 0x80 != 0)),
+				_ => (hevc_type(n) < 32, n.get(2).is_some_and(|b| b & 0x80 != 0)),
+			};
+			// SEI suffixes aside (no encoder here writes them), what follows a picture opens the next.
+			if picture_seen && (!vcl || first) {
+				units.push((false, Vec::new()));
+				picture_seen = false;
+			}
+			let u = units.last_mut().unwrap();
+			u.0 |= nal_is_key(codec, n);
+			u.1.extend_from_slice(&START);
+			u.1.extend_from_slice(n);
+			picture_seen |= vcl;
+		}
+		if !picture_seen {
+			units.pop(); // what the capture's end cut off
+		}
+		units.into_iter().enumerate().map(|(i, (key, d))| Stored { pts: i as u64 * 1500, key, data: d.into() }).collect()
+	}
+
+	/// Streams a real encoder made (Annex B, `*.h264` / `*.h265` in `PULSAR_TEST_STREAMS`): each
+	/// gives a clip ffmpeg reads whole and a picture close to ffmpeg's own decode, without the CLI
+	/// in the product code. Run by hand on a host with the encoders.
+	#[test]
+	#[ignore = "needs captured streams (PULSAR_TEST_STREAMS) and an ffmpeg to check with"]
+	fn real_encoder_streams_make_a_clip_and_a_picture() {
+		let dir = PathBuf::from(std::env::var("PULSAR_TEST_STREAMS").expect("PULSAR_TEST_STREAMS"));
+		let bin = test_ffmpeg().expect("an ffmpeg");
+		let mut n = 0;
+		for f in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
+			let codec = match f.extension().and_then(|e| e.to_str()) {
+				Some("h264") => VCodec::H264,
+				Some("h265") => VCodec::Hevc,
+				_ => continue,
+			};
+			let mut aus = access_units(codec, &std::fs::read(&f).unwrap());
+			// A capture may begin before its first keyframe.
+			aus.drain(..aus.iter().position(|a| a.key).expect("a keyframe"));
+			let clip = f.with_extension(format!("{}.mp4", f.extension().unwrap().to_string_lossy()));
+			crate::mp4mux::write(&clip, codec, &aus).unwrap();
+			let c = clip.to_string_lossy().into_owned();
+			assert_eq!(count_frames(&bin, &clip), aus.len(), "{f:?}: frames in the clip");
+			let o = ffmpeg(&bin, &["-hide_banner", "-loglevel", "error", "-nostdin", "-i", &c, "-f", "null", "-"]).unwrap();
+			assert!(o.status.success() && o.stderr.is_empty(), "{f:?}: {}", stderr_tail(&o));
+			let t = Instant::now();
+			let key = aus.iter().rposition(|a| a.key).unwrap();
+			let pic = crate::video_still::last_picture(codec, &aus[key..]).unwrap();
+			let took = t.elapsed();
+			let png = clip.with_extension("png");
+			crate::video_still::save_png(&pic, &png).unwrap();
+			let last = clip.with_extension("ff.png");
+			let sel = format!("select='gte(n\\,{})',scale=in_color_matrix=bt709:in_range=tv,format=rgb24", aus.len() - 1);
+			let o = ffmpeg(&bin, &["-loglevel", "error", "-y", "-i", &c, "-vf", &sel, "-update", "1", "-f", "image2", &last.to_string_lossy()]).unwrap();
+			assert!(o.status.success(), "{}", stderr_tail(&o));
+			let (ours, theirs) = (image::open(&png).unwrap().to_rgb8(), image::open(&last).unwrap().to_rgb8());
+			assert_eq!(ours.dimensions(), theirs.dimensions(), "{f:?}");
+			let diff = ours.as_raw().iter().zip(theirs.as_raw()).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / ours.as_raw().len() as f64;
+			eprintln!("{:?}: {} frames, picture {:?}, mean abs diff to ffmpeg {diff:.2}, decoded in {took:?}", f.file_name().unwrap(), aus.len(), ours.dimensions());
+			assert!(diff < 3.0, "{f:?}: the picture differs from ffmpeg's ({diff})");
+			n += 1;
+		}
+		assert!(n > 0, "no streams in {dir:?}");
+	}
+
 	#[test]
 	fn end_to_end_h264() {
 		end_to_end(VCodec::H264, false);

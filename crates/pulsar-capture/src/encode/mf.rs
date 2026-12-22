@@ -1157,9 +1157,10 @@ mod tests {
 	/// native path): the media type must take the BT.709 colour attributes or fall back
 	/// without them (never fail the encoder), and with `PULSAR_TEST_FFMPEG=<ffmpeg>` the
 	/// encoded bars are decoded and must be BT.709 limited (red Y 63, not BT.601's 81), the
-	/// VUI tagged when the attributes were taken. Skips without a hardware encoder MFT.
+	/// VUI must not name another matrix. Skips without a hardware encoder MFT.
 	/// Measured 2026-11-15 on the Snapdragon laptop's "QCOM Hardware Encoder" (H.264 + HEVC):
-	/// attributes taken, VUI `tv, bt709`, bars within 4 codes. The access units are read from
+	/// attributes taken, VUI `tv, bt709`, bars within 4 codes; 2026-12-22 on AMD Vega (H.264 +
+	/// HEVC): attributes taken, no matrix in the VUI, bars within 4 codes. The access units are read from
 	/// the output thread's test tap (`State::tap`).
 	#[test]
 	fn mf_encoder_bars_are_bt709_limited() {
@@ -1360,8 +1361,14 @@ mod tests {
 				assert!(near, "{codec:?} bar {i}: got {got:?}, BT.709 limited {want:?}");
 			}
 			eprintln!("{}", info.lines().find(|l| l.contains("Video:")).unwrap_or(""));
+			// AMD's encoder takes the attributes but writes no colour description: limited range and
+			// nothing else in the VUI (H.264), or only the transfer (HEVC). Decoders read an HD
+			// picture without one as BT.709. Another matrix would be wrong.
 			if tagged {
-				assert!(info.contains("(tv, bt709"), "{codec:?}: VUI not BT.709 limited: {info}");
+				assert!(info.contains("(tv"), "{codec:?}: VUI not limited range: {info}");
+				for other in ["smpte170m", "bt470bg", "fcc", "bt2020"] {
+					assert!(!info.contains(other), "{codec:?}: VUI names {other}: {info}");
+				}
 			}
 		}
 	}
