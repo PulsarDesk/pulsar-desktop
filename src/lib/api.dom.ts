@@ -106,3 +106,17 @@ export async function startWindowResize(edge: ResizeEdge): Promise<void> {
 	const { getCurrentWindow } = await import('@tauri-apps/api/window');
 	await getCurrentWindow().startResizeDragging(edge);
 }
+
+/** Files dragged over / dropped on this window (OS paths; a webview's own drop event has
+ * none). `kind`: 'over' while files hover (repeats), 'leave', 'drop' with the paths. Resolves
+ * to the unsubscribe. */
+export async function onFileDrop(cb: (kind: 'over' | 'leave' | 'drop', paths: string[]) => void): Promise<() => void> {
+	if (!isTauri) return () => {};
+	const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+	return getCurrentWebview().onDragDropEvent((e) => {
+		const p = e.payload;
+		if (p.type === 'enter' || p.type === 'over') cb('over', p.type === 'enter' ? p.paths : []);
+		else if (p.type === 'leave') cb('leave', []);
+		else if (p.type === 'drop') cb('drop', p.paths);
+	});
+}

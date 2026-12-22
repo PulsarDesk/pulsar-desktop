@@ -93,6 +93,18 @@ fn chat_preview(text: &str) -> String {
 	}
 }
 
+/// A remote-desktop session started while the Connections window stays in the taskbar
+/// (issue #31); `name` = the client's name or id (empty = unknown). Clicking the notice
+/// brings the Connections window forward.
+pub(crate) fn connected(app: &AppHandle, name: &str) {
+	push(app, "connected", String::new(), name.to_string(), None);
+}
+
+/// A client connected without the post-quantum upgrade (an older Pulsar); `text` says so.
+pub(crate) fn not_pq(app: &AppHandle, text: String) {
+	push(app, "pq-off", text, String::new(), None);
+}
+
 /// A connected client's controller could not get a virtual pad on this host; `text` is the
 /// localized cause (crate::pad_notice::host_text).
 pub(crate) fn pad_unavailable(app: &AppHandle, text: String) {
@@ -315,6 +327,9 @@ pub(crate) fn toast_open(app: AppHandle, id: u64) {
 	}
 	if kind == "chat-in" {
 		crate::connections::open_chat(&app, chat_peer);
+	}
+	if kind == "connected" {
+		crate::connections::open_or_update(&app, crate::connections::Surface::Forward);
 	}
 	if let Some(p) = path {
 		reveal_in_folder(Path::new(&p));

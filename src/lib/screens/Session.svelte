@@ -52,7 +52,7 @@
 	import { autoResFor } from './Session/autoRes';
 	import { SessionSideChannels } from './Session/sidechannels.svelte';
 	import { SessionUi } from './Session/ui.svelte';
-	import { ui, saveUi, applyCtrlSwap, type AudioQuality, type Encoder, type VideoCodec } from '#lib/settings.svelte.js';
+	import { ui, saveUi, swapLivePads, type AudioQuality, type Encoder, type VideoCodec } from '#lib/settings.svelte.js';
 	import { t } from '#lib/i18n.svelte.js';
 
 	type Target = { name: string; id: string };
@@ -1161,25 +1161,20 @@
 				// reached; kept as a no-op guard against stale renderer builds.
 				case 'pickfile': break;
 				// Overlay controller swap: the egui list's ▲/▼ buttons emit
-				// `ov set ctrlswap i,j` where i and j are row indices (= player slots).
-				// Seed any missing slots from the live controller list first so the
-				// indices always map, then swap the two UUIDs in controllerOrder,
-				// persist, and push the new order to the Rust reader (which will
-				// re-emit the updated `ctrls` line on the next 16 ms tick).
+				// `ov set ctrlswap i,j` where i and j are row indices of the CONNECTED pads
+				// (ranked by controllerOrder; stale entries of unplugged pads are not rows).
+				// Swap those two pads' places in controllerOrder, persist, and push the new
+				// order to the Rust reader (which will re-emit the updated `ctrls` line on the
+				// next 16 ms tick).
 				case 'ctrlswap': {
 					const [ci, cj] = val.split(',').map(Number);
 					if (!Number.isFinite(ci) || !Number.isFinite(cj) || ci === cj) break;
 					api.controllers().then((pads) => {
-						const connected = pads.filter((p) => p.connected);
+						const connected = pads.filter((p) => p.connected).map((p) => p.uuid);
 						const order = [...ui.controllerOrder];
-						// applyCtrlSwap extends `order` for missing slots (seeded from the
-						// live connected pad list) then swaps ci↔cj in place.
-						const swapped = applyCtrlSwap(
-							order,
-							(slot) => connected.find((p) => !order.includes(p.uuid))?.uuid ?? '',
-							ci,
-							cj
-						);
+						// swapLivePads appends connected pads missing from `order`, then swaps
+						// the pads at rows ci↔cj in place.
+						const swapped = swapLivePads(order, connected, ci, cj);
 						if (!swapped) return;
 						ui.controllerOrder.length = 0;
 						ui.controllerOrder.push(...order);

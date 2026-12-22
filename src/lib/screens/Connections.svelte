@@ -300,69 +300,84 @@
 </script>
 
 <div class="conns">
-	<header class="chdr">
-		<span class="live"></span>
-		<b>{t('host.activeTitle')}</b>
-		<span class="count">{rows.length}</span>
+	<header class="hero">
+		<div class="htext">
+			<span class="eyebrow">
+				<span class="live" class:idle={rows.length === 0}></span>
+				{t('host.connectionsBtn')}
+			</span>
+			<h1>{t('host.activeTitle')}</h1>
+		</div>
+		<span class="count" class:zero={rows.length === 0}>{rows.length}</span>
 	</header>
 
 	{#if rows.length === 0}
-		<div class="empty">{t('host.noConnections')}</div>
+		<div class="empty">
+			<span class="etile"><Icon name="monitor" size={26} /></span>
+			<span class="et">{t('host.noConnections')}</span>
+			<p>{t('host.noConnectionsHint')}</p>
+		</div>
 	{:else}
 		<div class="list">
 			{#each rows as r (r.sid)}
-				<div class="pitem">
+				<div class="pitem" class:watch={r.viewOnly}>
 					<div class="prow">
 						<span class="pavatar">
-							{#if avatars[r.peer]}<img src={avatars[r.peer]} alt="" />{:else}{idFor(r.peer).slice(0, 2)}{/if}
+							{#if avatars[r.peer]}<img src={avatars[r.peer]} alt="" />{:else}<span class="init">{idFor(r.peer).slice(0, 2)}</span>{/if}
+							<span class="pres"></span>
 						</span>
 						<div class="pmeta">
 							<span class="pname">
 								{names[r.peer] ?? t('home.remoteDevice')}
 								{#if sessionLabel(r)}<span class="psub">· {sessionLabel(r)}</span>{/if}
 							</span>
-							<span class="ptime mono selectable">{idFor(r.peer)} · {elapsed(r.since)}</span>
+							<span class="ptime"><span class="mono selectable">{idFor(r.peer)}</span><span class="sep">·</span><span class="mono">{elapsed(r.since)}</span></span>
 						</div>
-						<!-- Icon-only actions; the labels live in tooltips (they didn't fit). -->
-						<div class="acts">
-							<button
-								class="act"
-								class:off={r.viewOnly}
-								onclick={() => toggleViewOnly(r)}
-								title={r.viewOnly ? t('host.viewOnlyOn') : t('host.viewOnly')}
-								aria-label={t('host.viewOnly')}
-							>
-								<Icon name={r.viewOnly ? 'pointerOff' : 'pointer'} size={14} />
-							</button>
-							<button
-								class="act"
-								onclick={() => openMsg(r)}
-								title={t('host.sendMsg')}
-								aria-label={t('host.sendMsg')}
-							>
-								<Icon name="chat" size={14} />
-								{#if (unread[r.peer] ?? 0) > 0}<span class="abadge">{unread[r.peer]}</span>{/if}
-							</button>
-							<button
-								class="act call"
-								class:oncall={calls[r.sid] === 'active'}
-								class:ringing={calls[r.sid] === 'outgoing' || calls[r.sid] === 'incoming'}
-								disabled={!callable[r.sid] && (calls[r.sid] ?? 'idle') === 'idle'}
-								onclick={() => callClick(r)}
-								title={callTitle(calls[r.sid], callable[r.sid])}
-								aria-label={callTitle(calls[r.sid], callable[r.sid])}
-							>
-								<Icon name={calls[r.sid] === 'active' || calls[r.sid] === 'outgoing' ? 'phoneOff' : 'phone'} size={14} />
-							</button>
-							<button
-								class="act kick"
-								onclick={() => api.disconnectPeer(r.sid).catch(() => {})}
-								title={t('host.disconnect')}
-								aria-label={t('host.disconnect')}
-							>
-								<Icon name="power" size={14} />
-							</button>
-						</div>
+						{#if r.viewOnly}
+							<span class="tag"><Icon name="eye" size={12} />{t('host.watchOnly')}</span>
+						{/if}
+					</div>
+					<!-- Icon-only tools (labels in tooltips) + the one labelled, destructive action. -->
+					<div class="acts">
+						<button
+							class="act"
+							class:off={r.viewOnly}
+							onclick={() => toggleViewOnly(r)}
+							title={r.viewOnly ? t('host.viewOnlyOn') : t('host.viewOnly')}
+							aria-label={t('host.viewOnly')}
+						>
+							<Icon name={r.viewOnly ? 'pointerOff' : 'pointer'} size={15} />
+						</button>
+						<button
+							class="act"
+							class:unread={(unread[r.peer] ?? 0) > 0}
+							onclick={() => openMsg(r)}
+							title={t('host.sendMsg')}
+							aria-label={t('host.sendMsg')}
+						>
+							<Icon name="chat" size={15} />
+							{#if (unread[r.peer] ?? 0) > 0}<span class="abadge">{unread[r.peer]}</span>{/if}
+						</button>
+						<button
+							class="act call"
+							class:oncall={calls[r.sid] === 'active'}
+							class:ringing={calls[r.sid] === 'outgoing' || calls[r.sid] === 'incoming'}
+							disabled={!callable[r.sid] && (calls[r.sid] ?? 'idle') === 'idle'}
+							onclick={() => callClick(r)}
+							title={callTitle(calls[r.sid], callable[r.sid])}
+							aria-label={callTitle(calls[r.sid], callable[r.sid])}
+						>
+							<Icon name={calls[r.sid] === 'active' || calls[r.sid] === 'outgoing' ? 'phoneOff' : 'phone'} size={15} />
+						</button>
+						<button
+							class="kick"
+							onclick={() => api.disconnectPeer(r.sid).catch(() => {})}
+							title={t('host.disconnect')}
+							aria-label={t('host.disconnect')}
+						>
+							<Icon name="power" size={14} />
+							<span class="klabel">{t('host.disconnect')}</span>
+						</button>
 					</div>
 				</div>
 			{/each}
@@ -377,17 +392,23 @@
 			<div class="mbox" role="dialog" aria-label={t('host.sendMsg')} onclick={(e) => e.stopPropagation()}>
 				<header class="mhdr">
 					<span class="pavatar small">
-						{#if avatars[msgRow.peer]}<img src={avatars[msgRow.peer]} alt="" />{:else}{idFor(msgRow.peer).slice(0, 2)}{/if}
+						{#if avatars[msgRow.peer]}<img src={avatars[msgRow.peer]} alt="" />{:else}<span class="init">{idFor(msgRow.peer).slice(0, 2)}</span>{/if}
+						<span class="pres"></span>
 					</span>
-					<b>{names[msgRow.peer] ?? t('home.remoteDevice')}</b>
-					<span class="mid mono selectable">{idFor(msgRow.peer)}</span>
+					<div class="mwho">
+						<b>{names[msgRow.peer] ?? t('home.remoteDevice')}</b>
+						<span class="mid mono selectable">{idFor(msgRow.peer)}</span>
+					</div>
 					<button class="mclose" onclick={closeMsg} title={t('host.toastClose')}>
-						<Icon name="x" size={14} />
+						<Icon name="x" size={15} />
 					</button>
 				</header>
 				<div class="mlog" bind:this={logEl} onscroll={onLogScroll}>
 					{#if (history[msgRow.peer] ?? []).length === 0}
-						<div class="mempty">{t('host.chatEmpty')}</div>
+						<div class="mempty">
+							<Icon name="chat" size={20} />
+							<span>{t('host.chatEmpty')}</span>
+						</div>
 					{:else}
 						{#each history[msgRow.peer] ?? [] as m, i (i)}
 							{#if i === newFrom}
@@ -427,7 +448,7 @@
 						}}
 					></textarea>
 					<button class="msgsend" type="submit" disabled={!msgText.trim()} title={t('host.msgSend')} aria-label={t('host.msgSend')}>
-						<Icon name="send" size={17} />
+						<Icon name="send" size={16} />
 					</button>
 				</form>
 			</div>
@@ -442,137 +463,324 @@
 		flex-direction: column;
 		background: var(--bg, var(--surface));
 		color: var(--text);
-		padding: 14px;
+		padding: 12px;
 		gap: 12px;
 		box-sizing: border-box;
 	}
-	.chdr {
+
+	/* ── Hero header: eyebrow + display title, live count tile on the right ── */
+	.hero {
+		flex: none;
 		display: flex;
 		align-items: center;
-		gap: 9px;
+		gap: 14px;
+		padding: 14px 14px 14px 16px;
+		border: 1px solid var(--border);
+		border-radius: var(--r-lg);
+		background:
+			radial-gradient(120% 170% at 0% 0%, var(--accent-soft), transparent 62%),
+			var(--surface);
 	}
-	.chdr b {
-		font-size: 14px;
+	.htext {
+		min-width: 0;
+		flex: 1;
+	}
+	.eyebrow {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		font-size: 11.5px;
 		font-weight: 600;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--text-muted);
 	}
+	.hero h1 {
+		margin: 5px 0 0;
+		font-family: var(--font-display);
+		font-size: 20px;
+		font-weight: 600;
+		letter-spacing: -0.02em;
+		line-height: 1.15;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	/* Live status dot: a soft halo that breathes while anyone is connected. */
 	.live {
+		position: relative;
 		width: 8px;
 		height: 8px;
 		border-radius: 50%;
 		background: var(--ok);
-		box-shadow: 0 0 0 3px color-mix(in oklch, var(--ok) 22%, transparent);
 		flex: none;
 	}
+	.live::after {
+		content: '';
+		position: absolute;
+		inset: -4px;
+		border-radius: 50%;
+		background: color-mix(in oklch, var(--ok) 30%, transparent);
+		animation: halo 2.4s var(--ease) infinite;
+	}
+	.live.idle {
+		background: var(--border-strong);
+	}
+	.live.idle::after {
+		display: none;
+	}
+	@keyframes halo {
+		0% {
+			transform: scale(0.6);
+			opacity: 0.9;
+		}
+		70%,
+		100% {
+			transform: scale(1.5);
+			opacity: 0;
+		}
+	}
 	.count {
-		margin-left: auto;
-		background: var(--accent-soft);
-		color: var(--accent-ink);
-		border-radius: 999px;
-		font-size: 12px;
-		font-weight: 700;
-		min-width: 20px;
-		height: 20px;
+		flex: none;
+		min-width: 42px;
+		height: 42px;
+		padding: 0 10px;
+		box-sizing: border-box;
 		display: grid;
 		place-items: center;
-		padding: 0 6px;
+		border-radius: 13px;
+		background: var(--accent);
+		color: var(--text-on-accent, #fff);
+		font-family: var(--font-display);
+		font-size: 20px;
+		font-weight: 700;
+		font-variant-numeric: tabular-nums;
+		box-shadow: var(--shadow-accent);
+		transition:
+			background 140ms var(--ease),
+			color 140ms var(--ease),
+			box-shadow 140ms var(--ease);
 	}
+	.count.zero {
+		background: var(--surface-3);
+		color: var(--text-faint);
+		box-shadow: none;
+	}
+
+	/* ── Empty state ── */
 	.empty {
 		flex: 1;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 8px;
+		padding: 24px;
+		text-align: center;
+		border: 1px dashed var(--border-strong);
+		border-radius: var(--r-lg);
+		color: var(--text-faint);
+	}
+	.etile {
+		width: 56px;
+		height: 56px;
 		display: grid;
 		place-items: center;
-		color: var(--text-faint);
-		font-size: 13px;
+		margin-bottom: 4px;
+		border-radius: 16px;
+		background: var(--accent-soft);
+		color: var(--accent-fg);
 	}
+	.empty .et {
+		font-family: var(--font-display);
+		font-size: 16px;
+		font-weight: 600;
+		color: var(--text);
+	}
+	.empty p {
+		margin: 0;
+		max-width: 32ch;
+		font-size: 13px;
+		line-height: 1.5;
+	}
+
+	/* ── Session cards ── */
 	.list {
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
+		gap: 10px;
 		overflow-y: auto;
+		/* room for the card hover shadow at the edges of the scroller */
+		margin: -2px;
+		padding: 2px;
 	}
-	/* the card: a session row + (optionally) its inline message composer */
 	.pitem {
+		flex: none;
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		padding: 14px;
 		background: var(--surface);
 		border: 1px solid var(--border);
-		border-radius: var(--r-md);
-		padding: 9px 11px;
+		border-radius: var(--r-lg);
+		animation: cardin 220ms var(--ease-out, var(--ease)) both;
+		transition:
+			border-color 140ms var(--ease),
+			box-shadow 140ms var(--ease);
+	}
+	.pitem:hover {
+		border-color: var(--border-strong);
+		box-shadow: var(--shadow-sm);
+	}
+	@keyframes cardin {
+		from {
+			opacity: 0;
+			transform: translateY(4px);
+		}
 	}
 	.prow {
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: 12px;
+		min-width: 0;
 	}
 	.pavatar {
-		width: 32px;
-		height: 32px;
-		border-radius: 50%;
+		position: relative;
+		width: 42px;
+		height: 42px;
+		border-radius: 13px;
 		background: var(--accent-soft);
-		color: var(--accent-ink);
+		color: var(--accent-fg);
 		display: grid;
 		place-items: center;
-		font-size: 12px;
-		font-weight: 700;
-		text-transform: uppercase;
 		flex: none;
-		/* the pushed identity image must stay inside the round chip */
-		overflow: hidden;
 	}
 	.pavatar img {
 		width: 100%;
 		height: 100%;
 		object-fit: cover;
 		display: block;
+		/* the pushed identity image stays inside the rounded tile */
+		border-radius: inherit;
+	}
+	.init {
+		font-family: var(--font-display);
+		font-size: 14px;
+		font-weight: 700;
+		text-transform: uppercase;
+	}
+	/* connected = always online; the dot only marks it as a live session */
+	.pres {
+		position: absolute;
+		right: -3px;
+		bottom: -3px;
+		width: 13px;
+		height: 13px;
+		box-sizing: border-box;
+		border-radius: 50%;
+		background: var(--ok);
+		border: 3px solid var(--surface);
 	}
 	.pmeta {
 		display: flex;
 		flex-direction: column;
+		gap: 3px;
 		min-width: 0;
 		flex: 1;
 	}
 	.pname {
-		font-size: 13px;
+		font-size: 14.5px;
+		font-weight: 600;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
-	.ptime {
-		font-size: 11px;
+	.psub {
+		font-weight: 500;
 		color: var(--text-faint);
 	}
-	/* per-row actions, right-aligned (AnyDesk-style) */
-	.acts {
-		margin-left: auto;
+	.ptime {
 		display: flex;
 		align-items: center;
 		gap: 6px;
-		flex: none;
+		min-width: 0;
+		font-size: 11.5px;
+		color: var(--text-faint);
+		white-space: nowrap;
+		overflow: hidden;
 	}
-	.act {
+	.ptime .mono {
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.ptime .mono:last-child {
+		flex: none;
+		font-variant-numeric: tabular-nums;
+	}
+	.sep {
+		opacity: 0.6;
+	}
+	/* "View only" status chip */
+	.tag {
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		padding: 3px 9px 3px 7px;
+		border-radius: var(--r-pill);
+		background: var(--warn-soft);
+		color: color-mix(in oklch, var(--warn) 70%, var(--text));
+		font-size: 11px;
+		font-weight: 600;
+		white-space: nowrap;
+	}
+
+	/* per-session actions: tool chips left, Disconnect right */
+	.acts {
 		display: flex;
 		align-items: center;
-		gap: 4px;
-		background: none;
-		border: 1px solid var(--border-strong);
-		border-radius: var(--r-sm);
-		color: var(--text-muted);
-		font: inherit;
-		font-size: 11px;
-		padding: 5px 8px;
-		cursor: pointer;
-		flex: none;
+		gap: 6px;
+		padding-top: 12px;
+		border-top: 1px solid var(--border);
 	}
-	.act:hover {
+	.act {
+		position: relative;
+		width: 34px;
+		height: 34px;
+		display: grid;
+		place-items: center;
+		flex: none;
+		padding: 0;
+		border: 1px solid var(--border);
+		border-radius: var(--r-pill);
+		background: var(--surface-2);
+		color: var(--text-muted);
+		cursor: pointer;
+		transition:
+			background 120ms var(--ease),
+			color 120ms var(--ease),
+			border-color 120ms var(--ease);
+	}
+	.act:hover:not(:disabled) {
 		background: var(--accent-soft);
+		border-color: var(--accent-soft-2);
 		color: var(--accent-ink);
 	}
-	.act.kick {
-		color: var(--danger-text);
+	.act:focus-visible,
+	.kick:focus-visible {
+		outline: 2px solid var(--accent-ring);
+		outline-offset: 2px;
 	}
 	/* Remote control turned off for this viewer: red, like the other "off" states. */
 	.act.off,
 	.act.off:hover {
-		background: color-mix(in oklch, var(--danger, red) 10%, transparent);
-		border-color: color-mix(in oklch, var(--danger, red) 45%, transparent);
+		background: var(--danger-soft);
+		border-color: color-mix(in oklch, var(--danger) 45%, transparent);
 		color: var(--danger-text);
+	}
+	.act.unread {
+		color: var(--accent-ink);
+		border-color: var(--accent-soft-2);
 	}
 	.act.call.ringing {
 		color: var(--accent-ink);
@@ -583,31 +791,249 @@
 		opacity: 0.4;
 		cursor: default;
 	}
-	/* Not `.live`: that is the header's 8 px status dot, and it shrank this button into one. */
-	.act.call.oncall {
-		color: var(--danger-text);
+	/* Not `.live`: that is the header's status dot. */
+	.act.call.oncall,
+	.act.call.oncall:hover {
+		background: var(--danger);
+		border-color: var(--danger);
+		color: var(--text-on-accent, #fff);
 	}
 	@keyframes callpulse {
 		50% {
 			background: var(--accent-soft);
 		}
 	}
-	.act.kick:hover {
-		background: color-mix(in oklch, var(--danger, red) 10%, transparent);
-		color: var(--danger-text);
+	.abadge {
+		position: absolute;
+		top: -5px;
+		right: -5px;
+		min-width: 17px;
+		height: 17px;
+		padding: 0 4px;
+		box-sizing: border-box;
+		border-radius: var(--r-pill);
+		background: var(--accent);
+		color: var(--text-on-accent, #fff);
+		border: 2px solid var(--surface);
+		font-size: 9.5px;
+		font-weight: 700;
+		display: grid;
+		place-items: center;
 	}
-	/* chat composer: one rounded field with the send button inside it */
-	/* Same look as the client menu's composer: a sunken well, no ring; the outline turns
-	   accent once there is text, and the send button lights up with it. */
+	.kick {
+		margin-left: auto;
+		height: 34px;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+		padding: 0 14px 0 11px;
+		border: 1px solid color-mix(in oklch, var(--danger) 35%, transparent);
+		border-radius: var(--r-pill);
+		background: transparent;
+		color: var(--danger-text);
+		font: inherit;
+		font-size: 12.5px;
+		font-weight: 600;
+		cursor: pointer;
+		transition:
+			background 120ms var(--ease),
+			color 120ms var(--ease),
+			border-color 120ms var(--ease);
+	}
+	.kick :global(svg) {
+		flex: none;
+	}
+	.klabel {
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.kick:hover {
+		background: var(--danger);
+		border-color: var(--danger);
+		color: var(--text-on-accent, #fff);
+	}
+	/* very narrow window: Disconnect collapses to its icon */
+	@media (max-width: 300px) {
+		.klabel {
+			display: none;
+		}
+		.kick {
+			width: 34px;
+			padding: 0;
+			justify-content: center;
+		}
+	}
+
+	/* ── Message popup ── */
+	.mmask {
+		position: fixed;
+		inset: 0;
+		background: oklch(0.2 0.02 265 / 0.45);
+		backdrop-filter: blur(3px);
+		display: grid;
+		place-items: center;
+		z-index: 20;
+		animation: fadein 140ms var(--ease) both;
+	}
+	.mbox {
+		width: min(calc(100vw - 24px), 400px);
+		max-height: calc(100vh - 24px);
+		box-sizing: border-box;
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		background: var(--surface);
+		border: 1px solid var(--border);
+		border-radius: var(--r-lg);
+		padding: 12px;
+		box-shadow: var(--shadow-lg);
+		animation: boxin 180ms var(--ease-out, var(--ease)) both;
+	}
+	@keyframes fadein {
+		from {
+			opacity: 0;
+		}
+	}
+	@keyframes boxin {
+		from {
+			opacity: 0;
+			transform: translateY(6px) scale(0.98);
+		}
+	}
+	.mhdr {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		padding: 2px 2px 10px;
+		border-bottom: 1px solid var(--border);
+	}
+	.mwho {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		min-width: 0;
+		flex: 1;
+	}
+	.mwho b {
+		font-size: 14px;
+		font-weight: 600;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.mid {
+		color: var(--text-faint);
+		font-size: 11px;
+	}
+	.mclose {
+		flex: none;
+		width: 30px;
+		height: 30px;
+		border: none;
+		background: transparent;
+		color: var(--text-muted);
+		cursor: pointer;
+		display: grid;
+		place-items: center;
+		border-radius: var(--r-pill);
+		transition:
+			background 120ms var(--ease),
+			color 120ms var(--ease);
+	}
+	.mclose:hover {
+		background: var(--surface-3);
+		color: var(--text);
+	}
+	.pavatar.small {
+		width: 34px;
+		height: 34px;
+		border-radius: 11px;
+	}
+	.pavatar.small .init {
+		font-size: 12px;
+	}
+	.pavatar.small .pres {
+		width: 11px;
+		height: 11px;
+		border-width: 2px;
+	}
+	.mlog {
+		flex: 1;
+		min-height: 140px;
+		overflow-y: auto;
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		padding: 4px 2px;
+	}
+	/* "———— New ————" above the first message that was unread when the modal opened. */
+	.mnew {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		margin: 4px 0;
+		color: var(--danger-text);
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+	}
+	.mnew::before,
+	.mnew::after {
+		content: '';
+		flex: 1;
+		height: 1px;
+		background: color-mix(in oklch, var(--danger) 55%, transparent);
+	}
+	.mempty {
+		margin: auto;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 8px;
+		max-width: 30ch;
+		text-align: center;
+		color: var(--text-faint);
+		font-size: 12.5px;
+		line-height: 1.45;
+	}
+	.mline {
+		max-width: 85%;
+		padding: 8px 12px;
+		border-radius: 16px 16px 16px 5px;
+		background: var(--surface-3);
+		color: var(--text);
+		font-size: 13.5px;
+		line-height: 1.4;
+		align-self: flex-start;
+		word-break: break-word;
+	}
+	.mline.me {
+		align-self: flex-end;
+		border-radius: 16px 16px 5px 16px;
+		background: var(--accent);
+		color: var(--text-on-accent, #fff);
+	}
+	.merr {
+		font-size: 12px;
+		color: var(--danger-text);
+		padding: 7px 10px;
+		border-radius: var(--r-sm);
+		background: var(--danger-soft);
+	}
+	/* chat composer: one pill field with the send button inside it. A sunken well, no
+	   ring; the outline turns accent once there is text, and the send button lights up. */
 	.composer {
 		display: flex;
 		align-items: flex-end;
 		gap: 8px;
-		padding: 5px 5px 5px 14px;
+		padding: 4px 4px 4px 16px;
 		background: var(--bg);
 		border: 1px solid var(--border);
-		border-radius: 14px;
-		transition: border-color 0.15s;
+		border-radius: 22px;
+		transition: border-color 140ms var(--ease);
 	}
 	.composer:focus-within {
 		border-color: var(--border-strong);
@@ -642,138 +1068,37 @@
 		color: var(--text-on-accent, #fff);
 		background: var(--accent);
 		border: none;
-		border-radius: 11px;
+		border-radius: 50%;
 		cursor: pointer;
 		transition:
-			background 0.15s,
-			color 0.15s;
+			background 120ms var(--ease),
+			color 120ms var(--ease);
 	}
 	.msgsend:hover:not(:disabled) {
 		background: var(--accent-hover);
-	}
-	.act {
-		position: relative;
-	}
-	.abadge {
-		position: absolute;
-		top: -5px;
-		right: -5px;
-		min-width: 15px;
-		height: 15px;
-		padding: 0 4px;
-		border-radius: 999px;
-		background: var(--accent);
-		color: var(--text-on-accent, #fff);
-		font-size: 10px;
-		font-weight: 700;
-		display: grid;
-		place-items: center;
-	}
-
-	/* Message popup */
-	.mmask {
-		position: fixed;
-		inset: 0;
-		background: oklch(0.2 0.02 265 / 0.45);
-		display: grid;
-		place-items: center;
-		z-index: 20;
-	}
-	.mbox {
-		width: min(92vw, 380px);
-		max-height: 80vh;
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-		background: var(--surface);
-		border: 1px solid var(--border);
-		border-radius: 12px;
-		padding: 12px;
-		box-shadow: var(--shadow-2, 0 18px 40px oklch(0.2 0.03 265 / 0.25));
-	}
-	.mhdr {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
-	.mhdr .mid {
-		color: var(--text-faint);
-		font-size: 11px;
-		margin-left: auto;
-	}
-	.mclose {
-		border: none;
-		background: transparent;
-		color: var(--text-muted);
-		cursor: pointer;
-		display: grid;
-		place-items: center;
-		padding: 4px;
-		border-radius: 6px;
-	}
-	.mclose:hover {
-		background: var(--accent-soft);
-	}
-	.pavatar.small {
-		width: 26px;
-		height: 26px;
-		font-size: 10px;
-	}
-	.mlog {
-		flex: 1;
-		min-height: 140px;
-		overflow-y: auto;
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-		padding: 4px 2px;
-	}
-	/* "———— New ————" above the first message that was unread when the modal opened. */
-	.mnew {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		margin: 4px 0;
-		color: var(--danger);
-		font-size: 11px;
-		font-weight: 700;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-	}
-	.mnew::before,
-	.mnew::after {
-		content: '';
-		flex: 1;
-		height: 1px;
-		background: color-mix(in oklch, var(--danger) 55%, transparent);
-	}
-	.mempty {
-		color: var(--text-faint);
-		font-size: 12.5px;
-		margin: auto;
-	}
-	.mline {
-		max-width: 85%;
-		padding: 7px 12px;
-		border-radius: 12px;
-		background: var(--surface-3);
-		color: var(--text);
-		font-size: 13.5px;
-		align-self: flex-start;
-		word-break: break-word;
-	}
-	.mline.me {
-		align-self: flex-end;
-		background: var(--accent);
-		color: var(--text-on-accent, #fff);
 	}
 	.msgsend:disabled {
 		background: var(--surface-3);
 		color: var(--text-faint);
 		cursor: default;
 	}
-	.merr {
-		font-size: 12px;
-		color: var(--danger-text);
+
+	@media (prefers-reduced-motion: reduce) {
+		.live::after,
+		.pitem,
+		.act.call.ringing,
+		.mmask,
+		.mbox {
+			animation: none;
+		}
+		.pitem,
+		.act,
+		.kick,
+		.count,
+		.composer,
+		.mclose,
+		.msgsend {
+			transition: none;
+		}
 	}
 </style>

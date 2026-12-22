@@ -280,43 +280,27 @@ fn enum_display_modes(dev_name: &str) -> Vec<(u32, u32)> {
 }
 
 pub fn capture_from_str(s: &str) -> CaptureMethod {
-	match s {
-		"x11grab" => CaptureMethod::X11grab,
+	match CaptureMethod::from_wire(s) {
 		// "kmsgrab" is intentionally NOT accepted here: it produces DRM_PRIME
 		// hwframes and the encode_command pipeline has no hwdownload/hwmap stage
 		// to bring those frames into a usable pixel format.  Every encoder would
 		// receive an incompatible hwframe and the stream would be dead.  Fall
 		// through to default_for_os() (x11grab on Linux) until a real
 		// encoder-aware KMS filter chain exists.
-		"gdigrab" => CaptureMethod::Gdigrab,
-		"ddagrab" => CaptureMethod::Ddagrab,
-		"avfoundation" => CaptureMethod::AvFoundation,
-		_ => CaptureMethod::default_for_os(),
+		Some(CaptureMethod::Kmsgrab) | None => CaptureMethod::default_for_os(),
+		Some(m) => m,
 	}
 }
 
+/// The encoder of a settings / wire id (`HwEncoder::from_wire`, which still takes the legacy
+/// "quicksync" and "mf" ids of persisted configs); anything else is Auto.
 pub fn encoder_from_str(s: &str) -> HwEncoder {
-	match s {
-		"nvenc" => HwEncoder::Nvenc,
-		"amf" => HwEncoder::Amf,
-		"vaapi" => HwEncoder::Vaapi,
-		// "quicksync" was the UI's old value for QSV — keep accepting persisted configs.
-		"qsv" | "quicksync" => HwEncoder::Qsv,
-		"videotoolbox" => HwEncoder::VideoToolbox,
-		"vulkan" => HwEncoder::Vulkan,
-		"mediafoundation" | "mf" => HwEncoder::MediaFoundation,
-		"rkmpp" => HwEncoder::Rkmpp,
-		"software" => HwEncoder::Software,
-		_ => HwEncoder::Auto,
-	}
+	HwEncoder::from_wire(s).unwrap_or(HwEncoder::Auto)
 }
 
+/// The codec of an exact wire id (`VCodec::from_wire`); anything else is H.264.
 pub fn codec_from_str(s: &str) -> VCodec {
-	match s {
-		"h265" => VCodec::H265,
-		"av1" => VCodec::Av1,
-		_ => VCodec::H264,
-	}
+	VCodec::from_wire(s).unwrap_or(VCodec::H264)
 }
 
 /// Probe whether the fully zero-copy ddagrab→CUDA→NVENC path works on THIS box —
@@ -573,18 +557,7 @@ pub fn native_serves(encoder: HwEncoder) -> bool {
 
 /// UI/wire id for an encoder backend (the `StreamCaps.encoders` / settings vocabulary).
 pub fn encoder_wire_id(e: HwEncoder) -> &'static str {
-	match e {
-		HwEncoder::Auto => "auto",
-		HwEncoder::Nvenc => "nvenc",
-		HwEncoder::Amf => "amf",
-		HwEncoder::Vaapi => "vaapi",
-		HwEncoder::Qsv => "qsv",
-		HwEncoder::VideoToolbox => "videotoolbox",
-		HwEncoder::Vulkan => "vulkan",
-		HwEncoder::MediaFoundation => "mediafoundation",
-		HwEncoder::Rkmpp => "rkmpp",
-		HwEncoder::Software => "software",
-	}
+	e.wire_id()
 }
 
 /// Encoder backends that ACTUALLY work on this machine, preference-ordered. Every candidate must

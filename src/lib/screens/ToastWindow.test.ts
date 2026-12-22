@@ -26,7 +26,8 @@ const list: PulsarToast[] = [
 		path: null
 	},
 	{ id: 5, kind: 'call-in', name: '', peer: 'Salon PC', path: null, since: 0 },
-	{ id: 6, kind: 'call-on', name: '', peer: 'Ofis', path: null, since: Date.now() - 65_000 }
+	{ id: 6, kind: 'call-on', name: '', peer: 'Ofis', path: null, since: Date.now() - 65_000 },
+	{ id: 7, kind: 'connected', name: '', peer: 'Mutfak PC', path: null }
 ];
 
 const toastCall = vi.fn(() => Promise.resolve());
@@ -69,6 +70,14 @@ describe('Toast window', () => {
 		const line = screen.getByText(/kuralı kuruldu/);
 		expect(line).toHaveClass('wrap');
 		expect(line.closest('.card')?.querySelector('.ic')).not.toHaveClass('del');
+	});
+
+	it('says who connected and offers to open the Connections window', async () => {
+		render(ToastWindow);
+		expect(await screen.findByText('Bağlandı')).toBeInTheDocument();
+		const card = screen.getByText('Bağlandı').closest('.card');
+		expect(card).toHaveAttribute('title', "Bağlantılar'ı açmak için tıkla");
+		expect(card).toHaveTextContent('Mutfak PC');
 	});
 
 	it('rings with Answer / Decline on an incoming call card', async () => {

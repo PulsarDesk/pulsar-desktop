@@ -520,20 +520,20 @@
 		position: fixed;
 		z-index: 400;
 		min-width: 190px;
-		padding: 4px;
+		padding: 5px;
 		border: 1px solid var(--border);
-		border-radius: 8px;
+		border-radius: var(--r);
 		background: var(--surface);
-		box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+		box-shadow: var(--shadow-lg);
 	}
 	.tmenu button {
 		display: flex;
 		align-items: center;
 		gap: 8px;
 		width: 100%;
-		padding: 7px 10px;
+		padding: 8px 10px;
 		border: 0;
-		border-radius: 6px;
+		border-radius: var(--r-xs);
 		background: transparent;
 		color: var(--text);
 		font-size: 13px;
@@ -543,40 +543,61 @@
 	.tmenu button:hover {
 		background: var(--surface-2, rgba(127, 127, 127, 0.15));
 	}
-	/* tab strip (home + connected hosts) */
+	/* tab strip (home + connected hosts): part of the app frame, under the title bar. Tabs
+	   are pills; the shown one is a raised card. */
 	.tabs {
 		flex: none;
 		display: flex;
 		align-items: stretch;
-		gap: 2px;
-		height: 36px;
-		padding: 0 8px;
-		background: var(--surface-2);
-		border-bottom: 1px solid var(--border);
+		gap: 4px;
+		height: 40px;
+		padding: 2px 10px 6px;
+		background: var(--frame);
 		overflow-x: auto;
+		scrollbar-width: none;
+	}
+	.tabs::-webkit-scrollbar {
+		display: none;
 	}
 	.tab {
 		display: inline-flex;
 		align-items: center;
 		gap: 7px;
 		max-width: 220px;
-		padding: 0 10px;
-		border: none;
-		border-bottom: 2px solid transparent;
+		padding: 0 8px 0 11px;
+		border: 1px solid transparent;
+		border-radius: var(--r-sm);
 		background: transparent;
 		color: var(--text-muted);
 		font-size: 13px;
 		font-weight: 500;
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			background 140ms var(--ease),
+			color 140ms var(--ease),
+			border-color 140ms var(--ease);
+	}
+	/* The home tab has no close button: even out its padding. */
+	button.tab {
+		padding-right: 12px;
 	}
 	.tab:hover {
-		background: var(--surface-3);
+		color: var(--text);
+		background: color-mix(in oklch, var(--surface-3) 70%, transparent);
 	}
 	.tab.on {
-		color: var(--accent-ink);
-		border-bottom-color: var(--accent);
+		color: var(--text);
+		font-weight: 600;
+		border-color: var(--border);
 		background: var(--surface);
+		box-shadow: var(--shadow-xs);
+	}
+	.tab.on :global(svg) {
+		color: var(--accent-fg);
+	}
+	.tab.on .tx :global(svg) {
+		color: inherit;
 	}
 	/* A tab dropped in from another window: drops into place with an accent flash. */
 	.tab.arrived {
@@ -600,10 +621,10 @@
 	.tgroup {
 		display: inline-flex;
 		align-items: stretch;
-		gap: 1px;
-		margin: 4px 2px;
+		gap: 2px;
+		padding: 2px;
 		border: 1px solid var(--border-strong);
-		border-radius: 7px;
+		border-radius: var(--r);
 		background: color-mix(in srgb, var(--accent) 6%, transparent);
 	}
 	.tgroup.on {
@@ -618,21 +639,16 @@
 		display: grid;
 		place-items: center;
 		width: 24px;
-		color: var(--accent-ink);
+		color: var(--accent-fg);
 		cursor: grab;
-		border-right: 1px solid var(--border);
+		border-radius: var(--r-xs);
 	}
 	.ghandle:hover {
 		background: var(--surface-3);
 	}
 	.tab.member {
 		max-width: 160px;
-		border-bottom-width: 0;
-		border-radius: 0;
-	}
-	.tab.member.on {
-		background: var(--surface);
-		box-shadow: inset 0 -2px 0 var(--accent);
+		border-radius: var(--r-xs);
 	}
 	/* Neighbours slide aside while a tab is dragged past them. */
 	.tab.sliding {
@@ -680,6 +696,7 @@
 	}
 	.tdot.live {
 		background: var(--ok);
+		box-shadow: 0 0 0 3px color-mix(in oklch, var(--ok) 22%, transparent);
 	}
 	.tx {
 		display: grid;
@@ -691,7 +708,7 @@
 		   background. */
 		padding: 0;
 		border: none;
-		border-radius: 5px;
+		border-radius: var(--r-pill);
 		background: transparent;
 		color: var(--text-faint);
 		cursor: pointer;
@@ -711,5 +728,15 @@
 	.tab:hover .tpen,
 	.tpen:focus-visible {
 		opacity: 1;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.tab,
+		.tab.sliding,
+		.tpen {
+			transition: none;
+		}
+		.tab.arrived {
+			animation: none;
+		}
 	}
 </style>

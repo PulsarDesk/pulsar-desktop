@@ -21,7 +21,7 @@
 //! Instances are registered per play id so the session loop (`play/hold.rs`) can route
 //! host messages to the right pads without new plumbing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -29,37 +29,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pulsar_core::input::ds5::degrade::Ds5Prefs;
+use pulsar_core::input::ds5::pacing::InputPacer;
 use pulsar_core::input::ds5::pad::{Pad, PadInput};
-use pulsar_core::input::ds5::report::{SetState, PID_DUALSENSE, PID_DUALSENSE_EDGE};
+use pulsar_core::input::ds5::report::{
+	released, SetState, PID_DUALSENSE, PID_DUALSENSE_EDGE,
+};
 use pulsar_core::input::ds5::wire::{Ds5Media, Ds5Report, Ds5Transport};
 use pulsar_core::input::ds5::Ds5Features;
 use pulsar_core::service::{DataMsg, InputEvent};
 
 use super::client_audio::{MediaTx, PadAudio};
-use super::headset::{notice_key, notice_text as headset_notice, PadHeadset};
+use super::headset::{notice_keys, notice_text as headset_notice, PadHeadset};
 use super::hid::{enumerate, Ds5Device, SdlHid};
 use super::policy::{notice_text, PadPolicy};
-
-/// `r` with every control let go — sticks centred, triggers, buttons (PS / touchpad click /
-/// mute included) and both touch points up. Motion + timestamps stay as read, so the host
-/// sees a pad lying still rather than a jump.
-fn released(r: Ds5Report) -> Ds5Report {
-	let mut s = r.0;
-	s[0..4].fill(0x80); // LX LY RX RY
-	s[4] = 0; // L2
-	s[5] = 0; // R2
-	s[7] = 0x08; // hat neutral, no face buttons
-	s[8] = 0; // L1 R1 L2 R2 create options L3 R3
-	s[9] = 0; // PS, touchpad click, mute (+ Edge paddles / Fn)
-	s[32] |= 0x80; // touch point 0 lifted
-	s[36] |= 0x80; // touch point 1 lifted
-	Ds5Report(s)
-}
-
-/// Least gap between two `Ds5Input` sends (250 Hz).
-const INPUT_GAP: Duration = Duration::from_millis(4);
-/// Send the input at least this often even if unchanged (keepalive, like `GamepadSlot`).
-const INPUT_KEEPALIVE: Duration = Duration::from_secs(1);
 
 enum Cmd {
 	Output(SetState),
@@ -322,14 +304,33 @@ fn find_device(path: Option<&CString>) -> Option<Ds5Device> {
 	(devs.len() == 1).then(|| devs[0].clone())
 }
 
-/// A state that releases both adaptive triggers.
-fn triggers_off() -> SetState {
-	let mut s = SetState::default();
-	s.0[0] = pulsar_core::input::ds5::report::flag::B0_RIGHT_TRIGGER
-		| pulsar_core::input::ds5::report::flag::B0_LEFT_TRIGGER;
-	s.0[10] = 0x05;
-	s.0[21] = 0x05;
-	s
+/// Pads (uuid) whose vibration test pulse waits for their pad thread
+/// (`controllers::apply_rumble` hands it over: SDL must not write to a passthrough pad).
+fn test_pulses() -> &'static Mutex<HashSet<String>> {
+	static T: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+	T.get_or_init(Default::default)
+}
+
+/// Play the Controllers vibration test on a passthrough pad.
+pub fn request_test_pulse(uuid: &str) {
+	test_pulses().lock().unwrap().insert(uuid.to_string());
+}
+
+fn take_test_pulse(uuid: &str) -> bool {
+	test_pulses().lock().unwrap().remove(uuid)
+}
+
+/// How long the vibration test runs (as `controllers::TEST_RUMBLE_MS`).
+const TEST_PULSE: Duration = Duration::from_millis(500);
+
+/// What the pad applies: the policy's features, minus HD haptics while the pad's
+/// vibration strength is "off" (`controllers::rumble_level`; the motors are scaled by
+/// `Pad::set_rumble_level`).
+fn with_level(mut f: Ds5Features, rumble_level: u8) -> Ds5Features {
+	if rumble_level == 0 {
+		f.haptics = false;
+	}
+	f
 }
 
 struct PadCtx {
@@ -383,7 +384,14 @@ impl PadCtx {
 		let (pre, max) = self.prefs.jitter_slots();
 		pad.set_jitter_buffer(pre, max);
 		let mut policy = PadPolicy::new(self.prefs, self.dev.transport, &pad, Instant::now());
-		pad.set_features(policy.features());
+		// The per-pad Controllers settings (vibration strength, disabled), re-read every loop.
+		let mut level = crate::controllers::rumble_level(&self.uuid);
+		let mut disabled = crate::controllers::is_controller_disabled(&self.uuid);
+		let mut test_until: Option<Instant> = None;
+		pad.set_rumble_level(level);
+		pad.set_features(with_level(policy.features(), level));
+		// Haptics off from the start: play their energy as classic rumble right away.
+		pad.set_rumble_fallback(policy.fallback());
 		tracing::info!(slot, transport = ?self.dev.transport, "ds5 client: driving pad");
 		self.send_caps(slot, policy.caps());
 		if let Some(tx) = &self.data_tx {
@@ -394,20 +402,51 @@ impl PadCtx {
 			}
 		}
 		let mut audio = PadAudio::new(slot, &self.dev, self.media_tx.clone());
+		audio.set_jitter_ms(self.prefs.jitter_ms);
 		let mut headset =
 			PadHeadset::new(self.play_id, slot, self.uuid.clone(), self.dev.transport);
 		let mut buf = [0u8; 600];
 		let mut latest: Option<Ds5Report> = None;
-		let mut sent: Option<(Ds5Report, Instant)> = None;
+		// `Ds5Input` pacing: ≤ 250 Hz (`INPUT_GAP`), 1 s keepalive while unchanged.
+		let mut sent: InputPacer<Ds5Report> = InputPacer::default();
 		let mut last_log = Instant::now();
 		// Media arrival jitter (diagnostics): slots per window and the longest gap.
 		let (mut media_n, mut media_gap_max, mut media_last) =
 			(0u32, Duration::ZERO, None::<Instant>);
 		while !self.stop.load(Ordering::Relaxed) {
+			let now_level = crate::controllers::rumble_level(&self.uuid);
+			if now_level != level {
+				level = now_level;
+				pad.set_rumble_level(level);
+				pad.set_features(with_level(policy.features(), level));
+			}
+			let now_disabled = crate::controllers::is_controller_disabled(&self.uuid);
+			if now_disabled && !disabled {
+				// Disabled in Controllers: stop what the game left running on the pad.
+				pad.release(true, true, false);
+			}
+			disabled = now_disabled;
+			// Vibration test: full motors scaled by the pad's level (masked when rumble is
+			// off), then stopped.
+			if take_test_pulse(&self.uuid) && !disabled {
+				let mut s = SetState::default();
+				s.set_rumble(255, 255);
+				pad.set_output(s);
+				test_until = Some(Instant::now() + TEST_PULSE);
+			}
+			if test_until.is_some_and(|t| Instant::now() >= t) {
+				test_until = None;
+				pad.release(false, true, false);
+			}
 			while let Ok(cmd) = self.rx.try_recv() {
 				match cmd {
+					// A disabled pad gets nothing from the host (as on the SDL path).
+					Cmd::Output(_) | Cmd::Media(_) if disabled => {}
 					Cmd::Output(s) => {
-						headset.on_host_state(&s);
+						// The volume-bar label takes the pad's colour: only what reaches the pad.
+						let mut shown = s;
+						shown.mask(&policy.features());
+						headset.on_host_state(&shown);
 						pad.set_output(s);
 					}
 					Cmd::Media(Ds5Media::Slot {
@@ -419,9 +458,17 @@ impl PadCtx {
 						}
 						media_last = Some(now);
 						media_n += 1;
-						if headset.on_host_slot(haptics, speaker.as_ref(), &policy.features()) {
+						policy.on_media(
+							now,
+							speaker.is_some(),
+							haptics.is_some_and(|h| h.iter().any(|&b| b != 0)),
+						);
+						// Any transport, whichever way the slot's audio is played below.
+						pad.feed_rumble_fallback(haptics.as_ref());
+						let feats = with_level(policy.features(), level);
+						if headset.on_host_slot(haptics, speaker.as_ref(), &feats) {
 							// Mixed into the headset stream (session audio + pad speaker).
-						} else if !audio.on_slot(haptics, speaker.clone(), &policy.features())
+						} else if !audio.on_slot(haptics, speaker.clone(), &feats)
 							&& self.dev.transport == Ds5Transport::Bt
 						{
 							pad.push_slot(haptics, speaker);
@@ -429,15 +476,13 @@ impl PadCtx {
 					}
 					Cmd::Media(_) => {}
 					Cmd::Prefs(p) => {
-						let was = policy.features();
 						policy.set_prefs(p);
-						if was.triggers && !policy.features().triggers {
-							// Masking only stops new effects; release the one in force.
-							pad.set_output(triggers_off());
-						}
 						let (pre, max) = p.jitter_slots();
 						pad.set_jitter_buffer(pre, max);
-						pad.set_features(policy.features());
+						audio.set_jitter_ms(p.jitter_ms);
+						// Masking only stops new effects; `set_features` also releases the
+						// triggers / rumble / LEDs in force when one is turned off.
+						pad.set_features(with_level(policy.features(), level));
 						pad.set_rumble_fallback(policy.fallback());
 						self.send_caps(slot, policy.caps());
 					}
@@ -445,23 +490,29 @@ impl PadCtx {
 				}
 			}
 			// Mic on/off follows the host + what the policy allows (mic shed = not allowed).
-			audio.tick(&mut pad, &policy.allowed());
+			audio.tick(&mut pad, &with_level(policy.allowed(), level));
 			policy.set_mic_live(audio.pad_mic());
+			let was_shed =
+				policy.headset() == pulsar_core::input::ds5::headset::Route::Shed;
 			if let Some(change) = policy.tick(Instant::now(), &mut pad) {
-				pad.set_features(policy.features());
+				pad.set_features(with_level(policy.features(), level));
 				pad.set_rumble_fallback(policy.fallback());
 				self.send_caps(slot, policy.caps());
 				crate::play_notice::push(self.play_id, notice_text(change));
 			}
 			// Headphones in the jack: session audio to the pad (or silent while shed).
 			let was_routed = headset.routed();
-			for sw in headset.tick(policy.headset(), &mut pad, &mut audio, &policy.features()) {
-				if let Some(k) = notice_key(sw, was_routed) {
-					crate::play_notice::push(
-						self.play_id,
-						headset_notice(k, slot, pad_count(self.play_id)),
-					);
-				}
+			let switches = headset.tick(
+				policy.headset(),
+				&mut pad,
+				&mut audio,
+				&with_level(policy.features(), level),
+			);
+			for k in notice_keys(&switches, was_routed, was_shed) {
+				crate::play_notice::push(
+					self.play_id,
+					headset_notice(k, slot, pad_count(self.play_id)),
+				);
 			}
 			policy.set_headset_live(headset.routed());
 			let wait = pad.poll(Instant::now(), &mut hid);
@@ -487,22 +538,19 @@ impl PadCtx {
 			// Focus gate (focus_gate.rs): while another app is focused — or this session's menu
 			// is open (the pad drives the menu then, like the other pads in play.rs) — the host
 			// gets this pad as released (keepalive keeps repeating it); host output still plays.
-			let hold = !crate::focus_gate::pad_forward_allowed() || crate::focus_gate::overlay_open(self.play_id);
+			// A pad disabled in Controllers is held released too.
+			let hold = disabled
+				|| !crate::focus_gate::pad_forward_allowed()
+				|| crate::focus_gate::overlay_open(self.play_id);
 			let gated = hold.then(|| latest.map(released)).flatten();
 			if let Some(r) = gated.or(latest) {
-				let due = match sent {
-					Some((last, at)) => {
-						at.elapsed() >= INPUT_GAP && (last != r || at.elapsed() >= INPUT_KEEPALIVE)
-					}
-					None => true,
-				};
-				if due
+				if sent.due(&r, Instant::now())
 					&& self
 						.input_tx
 						.try_send(InputEvent::Ds5Input { slot, report: r })
 						.is_ok()
 				{
-					sent = Some((r, Instant::now()));
+					sent.mark_sent(r, Instant::now());
 				}
 			}
 			if last_log.elapsed() > Duration::from_secs(10) {
@@ -524,7 +572,7 @@ impl PadCtx {
 		// The host's virtual pad keeps its last input: let every control go there first, so
 		// a button held when this session stops driving (tab switch, pad handed to another
 		// session) doesn't stay pressed on that host.
-		if let Some(r) = sent.map(|(r, _)| r) {
+		if let Some(r) = sent.last() {
 			let _ = self.input_tx.try_send(InputEvent::Ds5Input {
 				slot,
 				report: released(r),
@@ -538,41 +586,10 @@ impl PadCtx {
 			mic: false,
 			..Ds5Features::all()
 		});
-		pad.set_output(triggers_off());
+		pad.release(true, true, false);
 		let _ = pad.poll(Instant::now() + Duration::from_millis(10), &mut hid);
 		crate::controllers::clear_ds5_input(&self.dev.path);
 		tracing::info!(slot, "ds5 client: pad released");
-	}
-}
-
-#[cfg(test)]
-mod focus_tests {
-	use super::released;
-	use pulsar_core::input::ds5::report::STATE_LEN;
-	use pulsar_core::input::ds5::wire::Ds5Report;
-
-	#[test]
-	fn released_report_lets_every_control_go() {
-		let mut s = [0u8; STATE_LEN];
-		s[0..4].copy_from_slice(&[0x00, 0xff, 0x10, 0xe0]); // sticks deflected
-		s[4] = 0xff; // L2
-		s[5] = 0x80; // R2
-		s[6] = 0x42; // sequence counter
-		s[7] = 0x20 | 0x02; // cross + hat right
-		s[8] = 0x03; // L1 R1
-		s[9] = 0x01; // PS
-		s[15] = 0x55; // gyro byte
-		s[32] = 0x05; // touch 0 down (bit 7 clear)
-		s[36] = 0x86; // touch 1 already up
-		let r = released(Ds5Report(s)).0;
-		assert_eq!(&r[0..4], &[0x80; 4]);
-		assert_eq!((r[4], r[5]), (0, 0));
-		assert_eq!(r[7], 0x08, "hat neutral, no face buttons");
-		assert_eq!((r[8], r[9]), (0, 0));
-		assert_eq!(r[32] & 0x80, 0x80);
-		assert_eq!(r[36], 0x86);
-		assert_eq!((r[6], r[15]), (0x42, 0x55), "counter + motion untouched");
-		assert_eq!(released(Ds5Report(r)).0, r, "idempotent");
 	}
 }
 

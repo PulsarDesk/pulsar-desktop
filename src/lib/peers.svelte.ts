@@ -29,6 +29,12 @@ export interface Peer {
 	 * the built-in line icons, or a small data URL for an uploaded picture. Takes
 	 * precedence over the pushed `avatar` when displaying a saved device. */
 	image?: string;
+	/** epoch ms the user saved this device to the address book (Devices); absent on
+	 * entries saved before it was recorded. */
+	addedAt?: number;
+	/** epoch ms this device was last SEEN reachable (on this LAN or in a live session) —
+	 * "last online" while it isn't (see `markSeen`). */
+	lastSeen?: number;
 }
 
 const KEY = 'pulsar.peers.v1';
@@ -265,14 +271,27 @@ export function addPeer(name: string, id: string, cat: PeerCategory = 'pc', imag
 	if (existing) {
 		if (existing.saved) return false; // already in the address book
 		existing.saved = true;
+		existing.addedAt = Date.now();
 		if (name) existing.name = name;
 		if (image) existing.image = image;
 		persist();
 		return true;
 	}
-	peers.push({ id, name: name || id, cat, fav: false, saved: true, lastConnected: null, image });
+	peers.push({ id, name: name || id, cat, fav: false, saved: true, lastConnected: null, image, addedAt: Date.now() });
 	persist();
 	return true;
+}
+
+/** Record that `id` is reachable right now (LAN beacon / live session). Persists at most
+ * once a minute per device, so the pollers can call it on every tick. */
+export function markSeen(id: string) {
+	id = normalizeId(id);
+	const p = peers.find((x) => x.id === id);
+	if (!p) return;
+	const now = Date.now();
+	if (p.lastSeen && now - p.lastSeen < 60_000) return;
+	p.lastSeen = now;
+	persist();
 }
 
 /** Edit a saved device in place. A changed id re-keys the entry (merging into an

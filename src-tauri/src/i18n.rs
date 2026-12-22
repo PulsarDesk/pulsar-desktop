@@ -1,25 +1,35 @@
-//! Backend i18n: user-visible strings the RUST side produces (error messages shown
-//! in frontend modals, dialog window titles) live in `lang/tr.json` + `lang/en.json`
-//! and are looked up by key via [`t`] — same model as the frontend's i18n.tr.ts /
-//! i18n.en.ts and the renderer's `lang/*.json`. The active language follows
-//! `Config.language` ([`set_lang`] runs at config load and on every set_config).
-//! English is the default; missing keys fall back to English, then to the key itself.
+//! The webview selects the UI language. Before it loads, use the last
+//! splash language hint and the core's English/Turkish config. Wire text
+//! always uses English.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 static TR_JSON: &str = include_str!("../lang/tr.json");
 static EN_JSON: &str = include_str!("../lang/en.json");
+static ZH_JSON: &str = include_str!("../lang/zh.json");
 
-static ENGLISH: AtomicBool = AtomicBool::new(true);
+const EN: u8 = 0;
+const TR: u8 = 1;
+const ZH: u8 = 2;
+static LANGUAGE: AtomicU8 = AtomicU8::new(EN);
 
-/// Follow `Config.language` (Tr → Turkish; anything else English).
+pub(crate) fn set_ui_language(code: &str) {
+	let language = match code {
+		"tr" => TR,
+		"zh" => ZH,
+		_ => EN,
+	};
+	LANGUAGE.store(language, Ordering::Relaxed);
+}
+
 pub(crate) fn set_lang(language: &pulsar_core::config::Language) {
-	ENGLISH.store(
-		!matches!(language, pulsar_core::config::Language::Tr),
-		Ordering::Relaxed,
-	);
+	set_ui_language(if matches!(language, pulsar_core::config::Language::Tr) {
+		"tr"
+	} else {
+		"en"
+	});
 }
 
 /// The OS UI language is Turkish. Decides the language of a NEW config (no saved choice):
@@ -64,10 +74,10 @@ pub(crate) fn config_language(cfg: &pulsar_core::config::Config, path: &std::pat
 
 /// The active language code for child processes (the renderer's `--lang`).
 pub(crate) fn lang() -> &'static str {
-	if ENGLISH.load(Ordering::Relaxed) {
-		"en"
-	} else {
-		"tr"
+	match LANGUAGE.load(Ordering::Relaxed) {
+		TR => "tr",
+		ZH => "zh",
+		_ => "en",
 	}
 }
 
@@ -96,18 +106,25 @@ fn en() -> &'static HashMap<&'static str, &'static str> {
 	T.get_or_init(|| parse(EN_JSON))
 }
 
-/// Localized string for `key` (active language → EN fallback → the key, so typos stay visible).
-pub(crate) fn t(key: &str) -> &'static str {
-	t_in(key, ENGLISH.load(Ordering::Relaxed))
+fn zh() -> &'static HashMap<&'static str, &'static str> {
+	static T: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+	T.get_or_init(|| parse(ZH_JSON))
 }
 
-/// [`t`] in an explicit language instead of the active one. Use `t_in(key, true)` for
-/// text that leaves this machine (host → client): English is the project's wire language.
-pub(crate) fn t_in(key: &str, english: bool) -> &'static str {
-	if !english {
-		if let Some(s) = tr().get(key) {
-			return s;
-		}
+/// Localized string in the active language.
+pub(crate) fn t(key: &str) -> &'static str {
+	t_in(key, lang())
+}
+
+/// Explicit locale for session notices, splash text and the wire protocol.
+pub(crate) fn t_in(key: &str, code: &str) -> &'static str {
+	let local = match code {
+		"zh" => zh().get(key),
+		"tr" => tr().get(key),
+		_ => None,
+	};
+	if let Some(s) = local {
+		return s;
 	}
 	if let Some(s) = en().get(key) {
 		return s;
@@ -118,7 +135,7 @@ pub(crate) fn t_in(key: &str, english: bool) -> &'static str {
 /// English text for `key`, whatever the UI language: for everything that travels to
 /// another machine (host → client errors, HUD stats, window titles) or into a log.
 pub(crate) fn wire(key: &str) -> &'static str {
-	t_in(key, true)
+	t_in(key, "en")
 }
 
 #[cfg(test)]
@@ -131,6 +148,16 @@ mod tests {
 		for k in tr().keys() {
 			assert!(en().contains_key(k), "lang/en.json is missing {k}");
 		}
-		assert_eq!(t_in("no.such.key", false), "no.such.key");
+		assert_eq!(t_in("no.such.key", "tr"), "no.such.key");
+	}
+
+	#[test]
+	fn chinese_covers_local_strings_and_wire_stays_english() {
+		for key in en().keys() {
+			assert!(zh().contains_key(key), "missing zh translation for {key}");
+		}
+		assert_eq!(t_in("tray.quit", "zh"), "退出");
+		assert_eq!(wire("tray.quit"), "Quit");
+		assert_eq!(t_in("tray.quit", "ru"), "Quit");
 	}
 }

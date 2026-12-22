@@ -355,7 +355,7 @@ client's decoder after an unused-reference gap), display rotation.
 | Intra refresh | yes | no | x264 / NVENC | no | no |
 | Timers | 1 ms while streaming (`timer_res.rs`) | same | fine already | fine already | App Nap held off while streaming (`timer_res.rs`, NSProcessInfo activity) |
 | Wi-Fi | media-streaming mode + no background scan (`wlan_lowlat.rs`) | same | hint logged: power save on → `sudo iw dev … set power_save off` (no root-free switch; bgscan has none) | same | hint logged: AWDL active → `sudo ifconfig awdl0 down` |
-| Pacer learned boost cap | all OSes (`handlers/pacer.rs`, no cfg) | same | same | same | same |
+| Pacer learned boost cap | all OSes (`pulsar_core::adapt::pacer`, no cfg) | same | same | same | same |
 
 Linux / macOS cells are code-read + compile-checked where possible (`pulsar-capture` /
 `pulsar-render` for `aarch64-apple-darwin`; the App Nap code in a scratch crate — `pulsar-tauri`
@@ -695,7 +695,7 @@ GPU runs the **same NVENC SDK session as Windows**:
 
 ## Poor-link host path (2026-11-09, LOCAL, unpushed, untested on a GPU / the field link)
 
-- **Wire pacer** (`src-tauri/src/host/handlers/pacer.rs`, in the media-over-session video
+- **Wire pacer** (`pulsar-core` `adapt/pacer.rs`, formerly `src-tauri/src/host/handlers/pacer.rs`, in the media-over-session video
   forwarder, every encoder): one token bucket for video, FEC parity and NACK retransmits
   (retransmits jump queued video; parity right after its frame; a NACK for a still-queued seq
   is not duplicated). Rate = 2 × live target × (1 + FEC ratio), ≥ 2 Mbit, ≥ 1.25 × intake;

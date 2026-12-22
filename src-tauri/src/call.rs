@@ -385,6 +385,16 @@ pub(crate) async fn pick_ringtone() -> Option<String> {
 		.map(|f| f.path().to_string_lossy().into_owned())
 }
 
+/// Games → Add game: pick the game's program (`None` = cancelled). Windows lists programs and
+/// shortcuts; elsewhere any file (Linux binaries / scripts have no extension).
+#[tauri::command]
+pub(crate) async fn pick_program() -> Option<String> {
+	let d = rfd::AsyncFileDialog::new();
+	#[cfg(windows)]
+	let d = d.add_filter("Programs", &["exe", "lnk", "bat", "cmd", "url"]);
+	d.pick_file().await.map(|f| f.path().to_string_lossy().into_owned())
+}
+
 /// Settings: play the picked ringtone for a few seconds (`stop` = silence it).
 #[tauri::command]
 pub(crate) fn ringtone_preview(tone: String, path: String, stop: bool) {

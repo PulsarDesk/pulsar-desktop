@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Icon from '#lib/Icon.svelte';
 	import ScreenPermissionNotice from './ScreenPermissionNotice.svelte';
+	import ReadyInfo from './ReadyInfo.svelte';
 	import { api, copyText } from '#lib/api.js';
 	import { fmtPeerId } from '#lib/peers.svelte.js';
 	import { t } from '#lib/i18n.svelte.js';
@@ -90,14 +91,14 @@
 	}
 </script>
 
-<div class="card">
+<div class="card self">
 	<div class="row sb">
 		<span class="eyebrow mono">{t('home.allowThis')}</span>
-		<span class="badge" class:online class:pending={connecting && !online} class:off={!online && !connecting}>
-			<span class="dot"></span>
-			{#if connecting}{t('status.connecting')}{:else if online}{t('home.ready')}{:else}{t('status.offline')}{/if}
-		</span>
+		<!-- Status badge; hover / focus opens the connection-info popover. -->
+		<ReadyInfo {online} {connecting} {localIp} {nodePort} />
 	</div>
+	<div class="cols">
+	<div class="col">
 	<div class="lab">{primaryLabel}</div>
 	<div class="row">
 		<span class="bigid mono selectable">{primaryValue}</span>
@@ -121,7 +122,8 @@
 			<Icon name={addrCopied ? 'check' : 'copy'} size={12} />
 		</button>
 	{/if}
-	<div class="sep"></div>
+	</div>
+	<div class="col">
 	<div class="lab">{t('home.otp')}</div>
 	{#if otpOff && !unattended}
 		<div class="otpoff">{t('home.otpOff')}</div>
@@ -148,19 +150,8 @@
 		</button>
 	</div>
 	{/if}
-	{#if unattended}
-		<!-- Unattended access bypasses the one-time-password gate entirely: warn loudly so
-		     the operator knows anyone who can reach this ID connects without approval. -->
-		<div class="warn" role="alert">
-			<Icon name="shield" size={15} />
-			<div>
-				<div class="warn-title">{t('home.unattendedOn')}</div>
-				<div class="warn-body">{t('home.unattendedWarn')}</div>
-			</div>
-		</div>
-	{/if}
-	<ScreenPermissionNotice />
-	<div class="sep"></div>
+	</div>
+	<div class="col">
 	<div class="connhdr">{t('home.connectedHdr')}</div>
 	{#if hostSessions.length === 0}
 		<div class="connempty">{t('home.noConnected')}</div>
@@ -174,6 +165,20 @@
 			</div>
 		{/each}
 	{/if}
+	</div>
+	</div>
+	{#if unattended}
+		<!-- Unattended access bypasses the one-time-password gate entirely: warn loudly so
+		     the operator knows anyone who can reach this ID connects without approval. -->
+		<div class="warn" role="alert">
+			<Icon name="shield" size={15} />
+			<div>
+				<div class="warn-title">{t('home.unattendedOn')}</div>
+				<div class="warn-body">{t('home.unattendedWarn')}</div>
+			</div>
+		</div>
+	{/if}
+	<ScreenPermissionNotice />
 	{#if debug && activity.length > 0}
 		<div class="actlog">
 			{#each activity as line, i (i)}<div class="actline selectable">{line}</div>{/each}
@@ -182,6 +187,35 @@
 </div>
 
 <style>
+	/* Horizontal: ID · one-time password · who is connected, side by side. */
+	.self .cols {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		margin-top: 14px;
+	}
+	.self .col {
+		min-width: 0;
+		padding: 0 22px;
+		border-left: 1px solid var(--border);
+	}
+	.self .col:first-child {
+		padding-left: 0;
+		border-left: none;
+	}
+	.self .col:last-child {
+		padding-right: 0;
+	}
+	@media (max-width: 860px) {
+		.self .cols {
+			grid-template-columns: 1fr;
+			gap: 16px;
+		}
+		.self .col {
+			padding: 0;
+			border-left: none;
+		}
+	}
+
 	.otpoff {
 		font-size: 13px;
 		color: var(--text-faint);
@@ -267,11 +301,6 @@
 		line-height: 1.45;
 		margin-top: 2px;
 		color: var(--text-muted);
-	}
-	.sep {
-		height: 1px;
-		background: var(--border);
-		margin: 20px 0;
 	}
 	.connhdr {
 		font-size: 11.5px;

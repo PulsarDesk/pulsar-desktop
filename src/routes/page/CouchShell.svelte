@@ -27,6 +27,7 @@
 	import CouchKeyboard from '#lib/screens/Couch/CouchKeyboard.svelte';
 	import CouchGameStream from '#lib/screens/Couch/CouchGameStream.svelte';
 	import CouchQuick from '#lib/screens/Couch/CouchQuick.svelte';
+	import CouchUpdate from '#lib/screens/Couch/CouchUpdate.svelte';
 	import { libImport, importLibraries, autoImportDue } from '#lib/libraryImport.svelte.js';
 	import CouchBluetooth from '#lib/screens/Couch/CouchBluetooth.svelte';
 	import { gameStreamKey } from '#lib/streamPicks.js';
@@ -57,6 +58,7 @@
 	} from '#lib/couchStore.svelte.js';
 	import { t, i18n } from '#lib/i18n.svelte.js';
 	import { ui } from '#lib/settings.svelte.js';
+	import { update } from '#lib/update.svelte.js';
 	import type { Target } from './sessions.svelte';
 
 	type Props = {
@@ -79,6 +81,8 @@
 		/** Open session tabs: couch lists them so a hidden tab bar never strands a game. */
 		running?: { tabId: number; name: string }[];
 		onResume?: (tabId: number) => void;
+		/** Sessions this machine hosts (installing an update ends them too). */
+		hostCount?: number;
 		/** Split set-up's "Choose host" for screen `pickFor` (0-based): this home, limited to
 		 *  picking (Home / Library / Devices, no menu or split); a pick connects into that screen
 		 *  (`onConnect` is the caller's), Back at the top cancels (`onPickCancel`). */
@@ -101,6 +105,7 @@
 		modeLocked = false,
 		running = [],
 		onResume,
+		hostCount = 0,
 		pickFor = null,
 		onPickCancel
 	}: Props = $props();
@@ -371,10 +376,11 @@
 	let streamFor = $state<CouchGame | null>(null);
 	let streamReturn: HTMLElement | null = null;
 	// ---- quick settings / Bluetooth sheets (from the menu) -------------------------------------
-	let sheet = $state<'' | 'quick' | 'bt'>('');
-	function openSheet(s: 'quick' | 'bt') {
+	let sheet = $state<'' | 'quick' | 'bt' | 'update'>('');
+	function openSheet(s: 'quick' | 'bt' | 'update') {
 		sheet = s;
 		nav.pushBack(closeSheet);
+		if (s === 'update') tick().then(() => nav.focusFirst());
 	}
 	function closeSheet() {
 		sheet = '';
@@ -719,6 +725,18 @@
 					<span class="ldot"></span><span class="lname">{r.name}</span>
 				</button>
 			{/each}
+			{#if update.available && update.installable}
+				<!-- A release this install can put in itself: the couch's update sheet. One that
+				     needs a manual update isn't offered on the couch. -->
+				<button
+					class="cpill upd"
+					use:navItem
+					onclick={() => openSheet('update')}
+					title={t('update.available') + ' · v' + update.to}
+				>
+					<Icon name="download" size={18} /><span>{t('couch.update')}</span>
+				</button>
+			{/if}
 			{#if !online}
 				<button class="cpill warn" use:navItem onclick={onGoOnline} title={connError}>
 					{connecting ? t('status.connecting') : t('status.goOnline')}
@@ -904,7 +922,11 @@
 	</CouchSheet>
 {/if}
 
-{#if sheet === 'quick'}
+{#if sheet === 'update' && update.available}
+	<CouchSheet title={t('update.available')} onClose={closeSheet} wide ps={ps && !kbdMode} kbd={kbdMode} backGlyph={glyph.b} selectGlyph={glyph.a}>
+		<CouchUpdate {nav} openSessions={running.length + hostCount} onClose={closeSheet} />
+	</CouchSheet>
+{:else if sheet === 'quick'}
 	<CouchSheet title={t('couch.qsTitle')} sub={t('couch.qsSub')} onClose={closeSheet} wide ps={ps && !kbdMode} kbd={kbdMode} backGlyph={glyph.b} selectGlyph={glyph.a}>
 		<CouchQuick {nav} />
 	</CouchSheet>
@@ -974,6 +996,11 @@
 				</button>
 			{/if}
 			<div class="ssep"></div>
+		{/if}
+		{#if update.available && update.installable}
+			<button class="srow" use:navItem onclick={() => menuDo(() => openSheet('update'))}>
+				<Icon name="download" size={20} />{t('couch.update')}<span class="ssub">v{update.to}</span>
+			</button>
 		{/if}
 		<button class="srow" use:navItem onclick={() => menuDo(() => openSheet('quick'))}>
 			<Icon name="sun" size={20} />{t('couch.qsTitle')}
@@ -1489,6 +1516,10 @@
 	}
 	.cpill.warn {
 		border-color: color-mix(in oklch, var(--warn, orange) 60%, transparent);
+	}
+	.cpill.upd {
+		border-color: color-mix(in oklch, var(--accent) 70%, transparent);
+		color: var(--accent);
 	}
 	.batt {
 		font-size: 12.5px;

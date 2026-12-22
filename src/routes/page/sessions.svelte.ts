@@ -95,6 +95,10 @@ const POST_AUTH_TIMEOUT_MS = 30_000;
 function friendlyConnectError(raw: string): string {
 	const m = raw.toLowerCase();
 	if (m.includes(CONNECT_TIMEOUT)) return t('connErr.timeout');
+	// Post-quantum / identity pins (util.rs check_pq_pin, connect_pinned): refused on purpose.
+	if (m.includes('pq_downgrade:')) return t('connErr.pqDowngrade');
+	if (m.includes('identity_changed:')) return t('connErr.identityChanged');
+	if (m.includes('post-quantum key exchange failed')) return t('connErr.pqFailed');
 	if (m.includes('relay did not respond')) return t('connErr.relayDown');
 	if (m.includes('could not be reached via the relay')) return t('connErr.peerUnreachable');
 	if (m.includes('not registered with a relay yet')) return t('connErr.notOnline');

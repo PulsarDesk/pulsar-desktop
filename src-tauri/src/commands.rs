@@ -17,7 +17,7 @@ use crate::events::{AutoConnect, ConnInfo, ControllerInfo, LanDevice, ScannedApp
 use crate::process::no_window;
 use crate::process::{detect_encoders, ffmpeg_bin, HostGame};
 use crate::state::{AppState, StreamCfg};
-use crate::util::{config_path, connect_target, forget_peer_key, is_executable, AUTO_CONNECT};
+use crate::util::{config_path, connect_target, forget_peer_key, forget_peer_pq_key, is_executable, AUTO_CONNECT};
 
 /// Where the app log lives (Settings shows it next to the "open" button).
 #[tauri::command]
@@ -45,7 +45,11 @@ pub(crate) async fn set_config(
 	state: State<'_, AppState>,
 	mut config: Config,
 ) -> Result<(), String> {
-	crate::i18n::set_lang(&config.language);
+	// Config only represents English and Turkish. Saving an unrelated setting
+	// must not overwrite the active Chinese UI with its English fallback.
+	if crate::i18n::lang() != "zh" {
+		crate::i18n::set_lang(&config.language);
+	}
 	// The one-time password can only be off while a connect password is set; removing the
 	// password turns it back on (the UI applies the same rule, this is the backstop).
 	config.enforce_otp_rule();
@@ -58,25 +62,21 @@ pub(crate) async fn set_config(
 	config.save(config_path(&app)).map_err(|e| e.to_string())
 }
 
-/// Set the UI language from the frontend's switcher. The webview's i18n lives in
-/// localStorage and was never reflected here, so everything Rust renders (tray,
-/// host strings, the native overlay's `--lang`) stayed on `Config.language`'s
-/// default — an English UI still got a Turkish in-session overlay. Persisted into
-/// the config so child processes and the next launch agree.
+/// Keep native messages and the overlay in sync with the webview. The UI
+/// stores its exact locale in localStorage and the splash hint.
 #[tauri::command]
 pub(crate) async fn set_language(
 	app: AppHandle,
 	state: State<'_, AppState>,
 	lang: String,
 ) -> Result<(), String> {
-	// The Rust side has Turkish + English catalogs only: a Russian / Kazakh UI gets English
-	// (it used to get Turkish — tray, overlay, the received-files folder name).
+	crate::i18n::set_ui_language(&lang);
+	// Keep the two-value config readable by existing core versions.
 	let language = if lang == "tr" {
 		pulsar_core::config::Language::Tr
 	} else {
 		pulsar_core::config::Language::En
 	};
-	crate::i18n::set_lang(&language);
 	let cfg = {
 		let mut g = state.config.lock().unwrap();
 		if g.language == language {
@@ -103,6 +103,7 @@ pub(crate) async fn forget_peer(
 		.ok_or_else(|| crate::i18n::t("err.badTarget").to_string())?;
 	let relay = state.config.lock().unwrap().relay.clone();
 	forget_peer_key(&app, &relay, &device_id);
+	forget_peer_pq_key(&app, &relay, &device_id);
 	Ok(())
 }
 
@@ -1026,20 +1027,19 @@ pub(crate) fn gamepad_nav_start(app: AppHandle, state: State<'_, AppState>) {
 				.map(|p| (p.kind, p.state))
 				.collect();
 			// `left_y` is up-positive (see input/hub.rs), so up = positive deflection.
-			let nav = pads
-				.first()
-				.map(|(_, st)| NavInput {
-					up: st.is_pressed(button::DPAD_UP) || st.left_y > T,
-					down: st.is_pressed(button::DPAD_DOWN) || st.left_y < -T,
-					left: st.is_pressed(button::DPAD_LEFT) || st.left_x < -T,
-					right: st.is_pressed(button::DPAD_RIGHT) || st.left_x > T,
-					a: st.is_pressed(button::A),
-					b: st.is_pressed(button::B),
-					x: st.is_pressed(button::X),
-					lb: st.is_pressed(button::LB),
-					rb: st.is_pressed(button::RB),
-				})
-				.unwrap_or_default();
+			// EVERY connected pad drives the menu (OR of all): reading only the first pad
+			// (sorted by uuid) left every other controller dead in gaming mode.
+			let nav = pads.iter().fold(NavInput::default(), |n, (_, st)| NavInput {
+				up: n.up || st.is_pressed(button::DPAD_UP) || st.left_y > T,
+				down: n.down || st.is_pressed(button::DPAD_DOWN) || st.left_y < -T,
+				left: n.left || st.is_pressed(button::DPAD_LEFT) || st.left_x < -T,
+				right: n.right || st.is_pressed(button::DPAD_RIGHT) || st.left_x > T,
+				a: n.a || st.is_pressed(button::A),
+				b: n.b || st.is_pressed(button::B),
+				x: n.x || st.is_pressed(button::X),
+				lb: n.lb || st.is_pressed(button::LB),
+				rb: n.rb || st.is_pressed(button::RB),
+			});
 			// Another app is focused: the menu ignores the pad (all released), and after
 			// refocus only once everything was let go (a held A must not click in Pulsar).
 			let any = nav != NavInput::default();

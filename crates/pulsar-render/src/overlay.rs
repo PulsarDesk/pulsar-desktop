@@ -1035,6 +1035,23 @@ fn res_opts() -> [(&'static str, &'static str); 5] {
 		("4K", "4K"),
 	]
 }
+/// The resolution row's key for `cur`: the saved pick may be a preset ("1080p") while the row
+/// lists the host's modes ("1920x1080"), or the other way round.
+fn res_row_key<'a>(cur: &'a str, opts: &[(&'a str, &'a str)]) -> &'a str {
+	if opts.iter().any(|(v, _)| *v == cur) {
+		return cur;
+	}
+	const ALIAS: [(&str, &str); 4] =
+		[("720p", "1280x720"), ("1080p", "1920x1080"), ("1440p", "2560x1440"), ("4K", "3840x2160")];
+	ALIAS
+		.iter()
+		.find_map(|&(p, wh)| {
+			let other = if cur == p { wh } else if cur == wh { p } else { return None };
+			opts.iter().find(|(v, _)| *v == other).map(|(v, _)| *v)
+		})
+		.unwrap_or(cur)
+}
+
 fn fps_opts() -> [(&'static str, &'static str); 4] {
 	[("auto", t("auto")), ("30", "30"), ("60", "60"), ("120", "120")]
 }
@@ -1198,6 +1215,31 @@ pub fn parse_displays(s: &str) -> Vec<(u32, String)> {
 		.collect()
 }
 
+/// egui's bundled fonts lack Chinese glyphs. Load a system CJK font only
+/// for the Chinese overlay. Fall back to English if no font is available.
+fn chinese_font() -> Option<Vec<u8>> {
+	#[cfg(windows)]
+	{
+		let dir = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+		["msyh.ttc", "simsun.ttc", "msjh.ttc"]
+			.iter()
+			.find_map(|face| std::fs::read(dir.join(face)).ok())
+	}
+	#[cfg(not(windows))]
+	{
+		[
+			"/System/Library/Fonts/PingFang.ttc",
+			"/System/Library/Fonts/STHeiti Light.ttc",
+			"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+		]
+		.iter()
+		.find_map(|face| std::fs::read(face).ok())
+	}
+}
+
 pub fn apply_theme(ctx: &egui::Context) {
 	// Install the Phosphor icon font into egui's fonts BEFORE any frame tessellates, so its
 	// glyphs land in the font atlas. This is the single shared font-setup point — every backend
@@ -1217,6 +1259,19 @@ pub fn apply_theme(ctx: &egui::Context) {
 	);
 	if let Some(keys) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
 		keys.insert(1, "phosphor".into());
+	}
+	if crate::i18n::is_chinese() {
+		if let Some(data) = chinese_font() {
+			fonts.font_data.insert(
+				"cjk".into(),
+				std::sync::Arc::new(egui::FontData::from_owned(data)),
+			);
+			for names in fonts.families.values_mut() {
+				names.push("cjk".into());
+			}
+		} else {
+			crate::i18n::set_language("en");
+		}
 	}
 	ctx.set_fonts(fonts);
 
@@ -2240,7 +2295,7 @@ fn draw_stream(
 	// "Otomatik" rows say what the automatic choice is right now: "Otomatik · 60 fps".
 	let codec_cur = staged(deferred, "codec", &st.codec);
 	let enc_cur = staged(deferred, "encoder", &st.encoder);
-	let res_cur = staged(deferred, "res", &st.res);
+	let res_cur = res_row_key(staged(deferred, "res", &st.res), res);
 	let fps_cur = staged(deferred, "fps", &st.fps_sel);
 	let target_mbit = host_parts(st).1.map(|v| format!("{v:.0} Mbit")).unwrap_or_default();
 	let codecs_l = auto_now(&codecs, codec_cur, &stream_codec(st));

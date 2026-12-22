@@ -121,6 +121,7 @@
 		{modeLocked}
 		{running}
 		{onResume}
+		hostCount={hostSessions.length}
 		{pickFor}
 		{onPickCancel}
 	/>

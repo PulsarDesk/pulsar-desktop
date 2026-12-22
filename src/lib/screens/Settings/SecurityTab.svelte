@@ -94,6 +94,10 @@
 	<button class="toggle" aria-label={t('settings.startViewOnly')} class:on={config?.start_view_only ?? false} aria-pressed={config?.start_view_only ?? false} onclick={() => { if (config) { config.start_view_only = !config.start_view_only; saveConfig?.(); } }}><span class="knob"></span></button>
 </div>
 <div class="srow">
+	<div class="st"><b>{t('settings.connWindowForward')}</b><span>{t('settings.connWindowForwardDesc')}</span></div>
+	<button class="toggle" aria-label={t('settings.connWindowForward')} class:on={config?.connections_window_forward ?? false} aria-pressed={config?.connections_window_forward ?? false} onclick={() => { if (config) { config.connections_window_forward = !config.connections_window_forward; saveConfig?.(); } }}><span class="knob"></span></button>
+</div>
+<div class="srow">
 	<div class="st"><b>{t('settings.watchOnly')}</b><span>{t('settings.watchOnlyDesc')}</span></div>
 	<button class="toggle" aria-label={t('settings.watchOnly')} class:on={config?.watch_only ?? false} aria-pressed={config?.watch_only ?? false} onclick={() => { if (config) { config.watch_only = !config.watch_only; saveConfig?.(); } }}><span class="knob"></span></button>
 </div>

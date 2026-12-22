@@ -18,16 +18,13 @@ mod hdr_ref;
 #[allow(dead_code)] // each backend uses its own part
 mod colour;
 
-/// `--lang tr|en` (from the app's `Config.language`) — picks the native UI language
-/// for the overlay/hints (the renderer can't share the webview's i18n tables; the
-/// catalogs live in `lang/tr.json` + `lang/en.json`, see `i18n.rs`). Only `tr` selects
-/// Turkish; anything else, or no flag, is English.
+/// Select the native overlay language from the app's `--lang tr|en|zh` argument.
 fn apply_lang() {
 	let mut args = std::env::args();
 	while let Some(a) = args.next() {
 		if a == "--lang" {
 			if let Some(v) = args.next() {
-				i18n::set_english(!v.starts_with("tr"));
+				i18n::set_language(&v);
 			}
 		}
 	}

@@ -20,7 +20,8 @@ export const LANGS: { value: Lang; label: string; short: string }[] = [
 	{ value: 'tr', label: 'Türkçe', short: 'TR' },
 	{ value: 'en', label: 'English', short: 'EN' },
 	{ value: 'ru', label: 'Русский', short: 'RU' },
-	{ value: 'kk', label: 'Қазақша', short: 'KK' }
+	{ value: 'kk', label: 'Қазақша', short: 'KK' },
+	{ value: 'zh', label: '简体中文', short: 'ZH' }
 ];
 
 /** English is always the ultimate fallback for a missing key. */
@@ -69,6 +70,7 @@ export function detect(
 		if (p.startsWith('tr')) return 'tr';
 		if (p.startsWith('ru')) return 'ru';
 		if (p.startsWith('kk')) return 'kk';
+		if (/^zh(?:$|[-_](?:hans|cn|sg)(?:[-_]|$))/.test(p)) return 'zh';
 		if (p.startsWith('en')) return 'en';
 	}
 	return 'en';

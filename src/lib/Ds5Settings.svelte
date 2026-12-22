@@ -5,7 +5,7 @@
 	// (`set_ds5_settings`), which applies it live to running pads.
 	import { api } from '#lib/api.js';
 	import { t } from '#lib/i18n.svelte.js';
-	import { ui, saveUi, DS5_FEATURES, type Ds5Mode } from '#lib/settings.svelte.js';
+	import { ui, saveUi, DS5_FEATURES, ds5ModeSelected, type Ds5Mode } from '#lib/settings.svelte.js';
 	import type { Action } from 'svelte/action';
 
 	const noopAction: Action<HTMLElement> = () => {};
@@ -30,8 +30,11 @@
 	}
 
 	function setJitter(e: Event) {
-		const n = Math.round(Number((e.currentTarget as HTMLInputElement).value));
+		const input = e.currentTarget as HTMLInputElement;
+		const n = Math.round(Number(input.value));
 		ui.ds5.jitterMs = Number.isFinite(n) ? Math.min(500, Math.max(11, n)) : 64;
+		// Clamped to the value already set: no re-render, so show what is used.
+		input.value = String(ui.ds5.jitterMs);
 		push();
 	}
 </script>
@@ -62,8 +65,8 @@
 				<li class="seg-row">
 					<span class="seg-lab">{t(f.label)}</span>
 					<div class="seg" role="group" aria-label={t(f.label)}>
-						{#each MODES as m (m.v)}
-							{@const on = ui.ds5[f.key] === m.v}
+						{#each f.sheddable ? MODES : MODES.filter((m) => m.v !== 'auto') as m (m.v)}
+							{@const on = ds5ModeSelected(f.sheddable, ui.ds5[f.key], m.v)}
 							<button
 								class="seg-btn"
 								class:on

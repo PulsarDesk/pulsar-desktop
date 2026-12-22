@@ -57,13 +57,17 @@
 				? 'x'
 				: k === 'kbd-perm'
 					? 'keyboard'
-					: k === 'pad-off'
+					: k === 'pq-off'
+						? 'shield'
+						: k === 'pad-off'
 						? 'gaming'
 						: k === 'input-off' || k === 'input-on'
 							? 'keyboard'
 							: k === 'chat-in'
 								? 'chat'
-								: 'edit';
+								: k === 'connected'
+									? 'connect'
+									: 'edit';
 </script>
 
 <div class="stack">
@@ -100,27 +104,29 @@
 				? t('toast.reveal')
 				: n.kind === 'kbd-perm'
 					? t('toast.kbd-perm-open')
-					: n.kind === 'pad-off' || n.kind === 'input-off' || n.kind === 'input-on'
+					: n.kind === 'pad-off' || n.kind === 'pq-off' || n.kind === 'input-off' || n.kind === 'input-on'
 						? n.name
 						: n.kind === 'chat-in'
 							? t('toast.chat-open')
-							: undefined}
+							: n.kind === 'connected'
+								? t('toast.connected-open')
+								: undefined}
 			onclick={() => api.toastOpen(n.id).catch(() => {})}
 			onkeydown={(e) => {
 				if (e.key === 'Enter' || e.key === ' ') api.toastOpen(n.id).catch(() => {});
 			}}
 		>
-			<span class="ic" class:del={n.kind === 'file-del' || n.kind === 'pad-off' || n.kind === 'input-off' || n.kind === 'call-missed' || n.kind === 'call-declined' || n.kind === 'call-noanswer'}><Icon name={icon(n.kind)} size={16} /></span>
+			<span class="ic" class:del={n.kind === 'file-del' || n.kind === 'pq-off' || n.kind === 'pad-off' || n.kind === 'input-off' || n.kind === 'call-missed' || n.kind === 'call-declined' || n.kind === 'call-noanswer'}><Icon name={icon(n.kind)} size={16} /></span>
 			<div class="txt">
 				{#if n.kind === 'chat-in'}
 					<div class="ttl">{n.peer || t('toast.chat-in')}</div>
 					<div class="nm wrap">{n.name}</div>
-				{:else if n.kind.startsWith('call-')}
+				{:else if n.kind.startsWith('call-') || n.kind === 'connected'}
 					<div class="ttl">{t(`toast.${n.kind}`)}</div>
 					<div class="nm">{n.peer || t('home.remoteDevice')}</div>
 				{:else}
 					<div class="ttl">{t(`toast.${n.kind}`)}</div>
-					<div class="nm" class:wrap={n.kind === 'pad-off' || n.kind === 'input-off' || n.kind === 'input-on'}>{n.kind === 'kbd-perm' ? t('toast.kbd-perm-body') : n.name}</div>
+					<div class="nm" class:wrap={n.kind === 'pad-off' || n.kind === 'pq-off' || n.kind === 'input-off' || n.kind === 'input-on'}>{n.kind === 'kbd-perm' ? t('toast.kbd-perm-body') : n.name}</div>
 					{#if n.peer}<div class="sub">{t('toast.from', { peer: n.peer })}</div>{/if}
 				{/if}
 			</div>

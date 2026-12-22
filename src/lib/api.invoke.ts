@@ -32,6 +32,7 @@ const DEFAULT_CONFIG: Config = {
 	show_remote_cursor: true,
 	share_cursor_label: true,
 	start_view_only: false,
+	connections_window_forward: false,
 	watch_only: false
 };
 
@@ -541,6 +542,9 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 		case 'call_states':
 			return Promise.resolve([] as unknown as T);
 		case 'pick_ringtone':
+		case 'pick_program':
+		case 'inspect_game_file':
+		case 'desktop_wallpaper':
 			return Promise.resolve(null as unknown as T);
 		default:
 			return Promise.reject(new Error(`unknown command: ${cmd}`));

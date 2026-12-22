@@ -59,7 +59,7 @@
 
 	let showAllHistory = $state(false);
 	const allHistory = $derived(historyPeers());
-	const recents = $derived(showAllHistory ? allHistory : allHistory.slice(0, 3));
+	const recents = $derived(showAllHistory ? allHistory : allHistory.slice(0, 6));
 
 	// Local IP + the node's ACTUAL bound port (direct-connect target "ip:port").
 	// Snapshot at mount for late opens; the node-port event keeps it live across
@@ -116,6 +116,16 @@
 		// its own screen now), so a plain connect here is always remote desktop.
 		if (canConnect) onConnect({ name: t('home.remoteDevice'), id: fmtTarget(target) });
 	}
+	// "5 min ago" for a recent's last connection.
+	function ago(ms: number): string {
+		const m = Math.floor((Date.now() - ms) / 60000);
+		if (m < 1) return t('devices.justNow');
+		if (m < 60) return t('devices.minAgo', { n: m });
+		const h = Math.floor(m / 60);
+		if (h < 24) return t('devices.hourAgo', { n: h });
+		return t('devices.dayAgo', { n: Math.floor(h / 24) });
+	}
+
 	function initials(name: string) {
 		return name
 			.split(' ')
@@ -126,16 +136,33 @@
 	}
 </script>
 
-{#if !connectOnly}
-	<div class="head">
-		<div>
-			<h1>{t('home.title')}</h1>
-			<p class="sub">{t('home.sub')}</p>
+{#if !hostOnly}
+	<!-- Connect: the screen's main action, a wide bar on top. -->
+	<section class="connect" class:compact={connectOnly}>
+		<span class="eyebrow"><Icon name="connect" size={14} />{t('home.connectRemote')}</span>
+		{#if !connectOnly}<h1>{t('home.title')}</h1>{/if}
+		<div class="bar">
+			<div class="idfield">
+				<Icon name="devices" size={20} />
+				<input
+					value={target}
+					oninput={(e) => (target = reformatInput(e.currentTarget))}
+					onkeydown={(e) => (e.key === 'Enter' ? go() : guardIdSpaces(e))}
+					placeholder="000 000 000"
+					aria-label={t('home.targetAria')}
+					spellcheck="false"
+					autocomplete="off"
+				/>
+			</div>
+			<button class="btn btn-primary go" disabled={!canConnect} onclick={go}>
+				<Icon name="connect" size={18} />{t('home.connect')}
+			</button>
 		</div>
-	</div>
+		<p class="hint">{t('home.idOrIp')}</p>
+	</section>
 {/if}
 
-<div class="grid" class:single={connectOnly || hostOnly}>
+<div class="stack">
 	{#if !connectOnly}
 		<SelfCard
 			{selfId}
@@ -157,34 +184,15 @@
 	{/if}
 
 	{#if !hostOnly}
-	<div class="card col">
-		<span class="eyebrow mono">{t('home.connectRemote')}</span>
-		<div class="lab mt">{t('home.deviceId')}</div>
-		<div class="field">
-			<Icon name="connect" size={17} />
-			<input
-				value={target}
-				oninput={(e) => (target = reformatInput(e.currentTarget))}
-				onkeydown={(e) => (e.key === 'Enter' ? go() : guardIdSpaces(e))}
-				placeholder="000 000 000"
-				aria-label={t('home.targetAria')}
-				style="font-family:var(--font-mono);font-size:19px;letter-spacing:0.06em"
-			/>
-		</div>
-		<div style="font-size:12px;color:var(--text-faint);margin-top:7px">{t('home.idOrIp')}</div>
-		<button class="btn btn-primary go" disabled={!canConnect} onclick={go}>
-			<Icon name="connect" size={17} />{t('home.connect')}
-		</button>
+		<LanDevices {onConnect} />
+	{/if}
 
-		<div class="recents">
-			<div class="rlab" style="display:flex;align-items:center;gap:8px">
-				<span>{t('home.recents')}</span>
-				{#if allHistory.length > 3}
-					<button
-						type="button"
-						onclick={() => (showAllHistory = !showAllHistory)}
-						style="margin-left:auto;background:none;border:none;color: var(--accent-ink);font:inherit;font-size:12px;cursor:pointer"
-					>
+	{#if !hostOnly}
+		<section class="card recents">
+			<div class="rhead">
+				<span class="rlab"><Icon name="refresh" size={14} />{t('home.recents')}</span>
+				{#if allHistory.length > 6}
+					<button type="button" class="more" onclick={() => (showAllHistory = !showAllHistory)}>
 						{showAllHistory ? t('home.showLess') : t('home.seeAll')}
 					</button>
 				{/if}
@@ -192,212 +200,311 @@
 			{#if recents.length === 0}
 				<div class="empty">{t('home.noRecents')}</div>
 			{:else}
-				{#each recents as r (r.id)}
-				<div class="rrow">
-					<button class="recent-row" onclick={() => onConnect({ name: r.name, id: r.id })}>
-						<span class="ravatar">
-							{#if r.avatar}<img class="rimg" src={r.avatar} alt="" />{:else}{initials(r.name)}{/if}
-						</span>
-						<span class="rmeta">
-							<span class="rname">
-								<span class="rdot" class:on={isOnline(r.id)} title={isOnline(r.id) ? t('home.online') : t('home.unknown')}></span>
-								{r.name}
-							</span>
-							<span class="rid mono">{fmtPeerId(r.id)}</span>
-						</span>
-						<Icon name="arrowRight" size={15} class="push" />
-					</button>
-					<!-- Save to the address book (Devices) — hidden once it's saved. -->
-					{#if !isSaved(r.id)}
-						<button
-							class="rsave"
-							title={t('home.saveRecent')}
-							aria-label={t('home.saveRecent')}
-							onclick={() => addPeer(r.name, r.id)}><Icon name="star" size={13} /></button
-						>
-					{/if}
-					<button
-						class="rdel"
-						title={t('home.removeRecent')}
-						aria-label={t('home.removeRecent')}
-						onclick={() => removeFromHistory(r.id)}>×</button
-					>
+				<div class="rgrid">
+					{#each recents as r (r.id)}
+						{@const on = isOnline(r.id)}
+						<article class="rcard" class:on>
+							<button class="rmain" onclick={() => onConnect({ name: r.name, id: r.id })}>
+								<span class="ravatar">
+									{#if r.avatar}<img src={r.avatar} alt="" />{:else}{initials(r.name)}{/if}
+									<span class="rdot" class:on title={on ? t('home.online') : t('home.unknown')}></span>
+								</span>
+								<span class="rmeta">
+									<span class="rname">{r.name}</span>
+									<span class="rsub">
+										<span class="rid mono">{fmtPeerId(r.id)}</span>
+										{#if r.lastConnected}<span class="rwhen">{ago(r.lastConnected)}</span>{/if}
+									</span>
+								</span>
+							</button>
+							<div class="racts">
+								{#if !isSaved(r.id)}
+									<!-- Save to the address book (Devices) — hidden once it's saved. -->
+									<button class="ric save" title={t('home.saveRecent')} aria-label={t('home.saveRecent')} onclick={() => addPeer(r.name, r.id)}>
+										<Icon name="star" size={14} />
+									</button>
+								{/if}
+								<button class="ric" title={t('home.removeRecent')} aria-label={t('home.removeRecent')} onclick={() => removeFromHistory(r.id)}>
+									<Icon name="x" size={14} />
+								</button>
+								<button class="btn btn-primary rgo" aria-label={`${t('home.connect')}: ${r.name}`} onclick={() => onConnect({ name: r.name, id: r.id })}>
+									{t('home.connect')}
+								</button>
+							</div>
+						</article>
+					{/each}
 				</div>
-				{/each}
 			{/if}
-		</div>
-	</div>
+		</section>
 	{/if}
 </div>
 
-{#if !hostOnly}
-	<LanDevices {onConnect} />
-{/if}
-
 <style>
-	.head {
-		display: flex;
-		align-items: flex-end;
-		justify-content: space-between;
-		margin-bottom: 28px;
+	/* ---- connect bar ---- */
+	.connect {
+		position: relative;
+		overflow: hidden;
+		padding: 26px 28px 22px;
+		margin-bottom: 18px;
+		border: 1px solid var(--border);
+		border-radius: var(--r-lg);
+		background:
+			radial-gradient(90% 180% at 100% 0%, var(--accent-soft), transparent 55%),
+			radial-gradient(70% 140% at 0% 100%, var(--accent-soft), transparent 60%),
+			var(--surface);
+	}
+	.connect.compact {
+		padding: 20px;
+	}
+	.eyebrow {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		font-size: 12.5px;
+		font-weight: 600;
+		color: var(--text-muted);
 	}
 	h1 {
-		font-size: 27px;
+		margin: 6px 0 0;
+		font-family: var(--font-display);
+		font-size: clamp(24px, 3vw, 34px);
 		letter-spacing: -0.03em;
 	}
-	.sub {
-		color: var(--text-muted);
-		font-size: 14.5px;
-		margin: 7px 0 0;
+	.bar {
+		display: flex;
+		gap: 10px;
+		margin-top: 16px;
 	}
-	.grid {
-		display: grid;
-		grid-template-columns: 1fr 1fr;
+	.idfield {
+		flex: 1;
+		min-width: 0;
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		height: 56px;
+		padding: 0 18px;
+		border: 1.5px solid var(--border-strong);
+		border-radius: 16px;
+		background: var(--bg, var(--surface));
+		color: var(--text-faint);
+		transition:
+			border-color 120ms var(--ease),
+			box-shadow 120ms var(--ease);
+	}
+	.idfield:focus-within {
+		border-color: var(--accent);
+		box-shadow: 0 0 0 4px var(--accent-ring, var(--accent-soft));
+	}
+	.idfield input {
+		flex: 1;
+		min-width: 0;
+		border: none;
+		outline: none;
+		background: none;
+		color: var(--text);
+		font-family: var(--font-mono);
+		font-size: 22px;
+		letter-spacing: 0.08em;
+	}
+	.go {
+		height: 56px;
+		padding: 0 26px;
+		border-radius: 16px;
+		font-size: 15px;
+		justify-content: center;
+	}
+	.hint {
+		margin: 9px 2px 0;
+		font-size: 12px;
+		color: var(--text-faint);
+	}
+
+	/* ---- this device + recents ---- */
+	.stack {
+		display: flex;
+		flex-direction: column;
 		gap: 18px;
 	}
-	/* Connect-only (split pane) variant: drop the device-global SelfCard column so the
-	   connect card fills the pane. */
-	.grid.single {
-		grid-template-columns: 1fr;
-	}
-	.card.col {
+	.recents {
 		display: flex;
 		flex-direction: column;
 	}
-	.eyebrow {
-		font-size: 11px;
-		letter-spacing: 0.1em;
-		text-transform: uppercase;
-		color: var(--text-faint);
-	}
-	.lab {
-		font-size: 12.5px;
-		color: var(--text-muted);
-		font-weight: 600;
-		margin-bottom: 7px;
-	}
-	.lab.mt {
-		margin-top: 18px;
-	}
-	.go {
-		justify-content: center;
-		margin-top: 12px;
-	}
-	.recents {
-		margin-top: auto;
-		padding-top: 20px;
+	.rhead {
+		display: flex;
+		align-items: center;
+		margin-bottom: 12px;
 	}
 	.rlab {
-		font-size: 11.5px;
-		color: var(--text-faint);
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		font-size: 12px;
 		font-weight: 600;
+		color: var(--text-muted);
 		text-transform: uppercase;
-		letter-spacing: 0.08em;
-		margin-bottom: 10px;
+		letter-spacing: 0.07em;
+	}
+	.more {
+		margin-left: auto;
+		background: none;
+		border: none;
+		color: var(--accent-ink);
+		font: inherit;
+		font-size: 12px;
+		cursor: pointer;
 	}
 	.empty {
 		font-size: 12.5px;
 		color: var(--text-faint);
 		line-height: 1.5;
-		padding: 10px 12px;
+		padding: 14px;
 		border: 1px dashed var(--border);
 		border-radius: var(--r-sm);
 	}
-	.recents .recent-row {
-		margin-bottom: 6px;
+	.rgrid {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+		gap: 10px;
 	}
-	/* row wrapper: the connect button + the history-remove × side by side */
-	.rrow {
+	/* Same card as "On your network" (LanDevices.svelte). */
+	.rcard {
 		display: flex;
 		align-items: center;
-		gap: 6px;
+		gap: 8px;
+		padding: 12px 12px 12px 14px;
+		border: 1px solid var(--border);
+		border-radius: 14px;
+		background: var(--surface);
+		transition:
+			border-color 140ms var(--ease),
+			box-shadow 140ms var(--ease),
+			transform 140ms var(--ease);
 	}
-	.rrow .recent-row {
+	.rcard:hover {
+		border-color: var(--border-strong);
+		box-shadow: 0 8px 20px rgb(0 0 0 / 0.12);
+		transform: translateY(-1px);
+	}
+	.rmain {
 		flex: 1;
 		min-width: 0;
-	}
-	.rsave {
-		flex: none;
-		width: 26px;
-		height: 26px;
-		margin-bottom: 6px;
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		padding: 0;
 		border: none;
-		border-radius: 7px;
-		background: transparent;
-		color: var(--text-faint);
+		background: none;
+		color: var(--text);
+		font: inherit;
+		text-align: left;
 		cursor: pointer;
-		display: grid;
-		place-items: center;
-	}
-	.rsave:hover {
-		color: var(--warn);
-		background: var(--surface-3);
-	}
-	.rdel {
-		flex: none;
-		width: 26px;
-		height: 26px;
-		margin-bottom: 6px;
-		border: none;
-		border-radius: 7px;
-		background: transparent;
-		color: var(--text-faint);
-		font-size: 16px;
-		line-height: 1;
-		cursor: pointer;
-		display: grid;
-		place-items: center;
-	}
-	.rdel:hover {
-		background: var(--accent-soft);
-		color: var(--accent-fg);
 	}
 	.ravatar {
-		overflow: hidden;
-	}
-	.rimg {
-		width: 100%;
-		height: 100%;
-		object-fit: cover;
-	}
-	.ravatar {
-		width: 30px;
-		height: 30px;
-		border-radius: 8px;
+		position: relative;
+		width: 42px;
+		height: 42px;
+		border-radius: 12px;
 		background: var(--accent-soft);
 		color: var(--accent-fg);
 		display: grid;
 		place-items: center;
 		font-weight: 700;
-		font-size: 11px;
+		font-size: 14px;
 		font-family: var(--font-display);
 		flex: none;
+	}
+	.ravatar img {
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		border-radius: 12px;
+	}
+	.rdot {
+		position: absolute;
+		right: -3px;
+		bottom: -3px;
+		width: 12px;
+		height: 12px;
+		border-radius: 50%;
+		background: var(--text-faint);
+		border: 2.5px solid var(--surface);
+	}
+	.rdot.on {
+		background: var(--ok);
 	}
 	.rmeta {
 		display: flex;
 		flex-direction: column;
-		line-height: 1.25;
+		min-width: 0;
 	}
 	.rname {
-		font-size: 13.5px;
+		font-size: 14px;
 		font-weight: 600;
-		display: inline-flex;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.rsub {
+		display: flex;
 		align-items: center;
 		gap: 6px;
-	}
-	.rdot {
-		width: 7px;
-		height: 7px;
-		border-radius: 50%;
-		background: var(--text-faint);
-		flex: none;
-	}
-	.rdot.on {
-		background: var(--ok);
-		box-shadow: 0 0 0 2px color-mix(in oklch, var(--ok) 22%, transparent);
+		margin-top: 3px;
+		font-size: 11.5px;
+		color: var(--text-faint);
+		white-space: nowrap;
+		overflow: hidden;
 	}
 	.rid {
-		font-size: 11px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.rwhen {
+		flex: none;
+		padding: 0 6px;
+		border-radius: 6px;
+		background: var(--surface-3, var(--accent-soft));
+		color: var(--text-muted);
+		font-size: 10.5px;
+		font-weight: 600;
+	}
+	.racts {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		flex: none;
+	}
+	.ric {
+		width: 30px;
+		height: 30px;
+		border: none;
+		border-radius: 9px;
+		background: transparent;
 		color: var(--text-faint);
+		cursor: pointer;
+		display: grid;
+		place-items: center;
+		opacity: 0;
+		transition: opacity 120ms var(--ease);
+	}
+	.rcard:hover .ric,
+	.ric:focus-visible {
+		opacity: 1;
+	}
+	.ric:hover {
+		background: var(--surface-3, var(--accent-soft));
+		color: var(--text);
+	}
+	.ric.save:hover {
+		color: var(--warn);
+	}
+	.rgo {
+		padding: 7px 14px;
+		font-size: 13px;
+		border-radius: 999px;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.rcard {
+			transition: none;
+		}
 	}
 </style>

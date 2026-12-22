@@ -25,6 +25,22 @@ describe('Update modal', () => {
 		expect(screen.getByText('Kurulum Pulsar\'ı yeniden başlatır: açık 2 oturum kapanacak.')).toBeInTheDocument();
 	});
 
+	it('is a controller-driven window in gaming mode, Install first', () => {
+		show();
+		render(UpdateModal, { props: { openSessions: 0, nav: true } });
+		const dlg = screen.getByRole('dialog');
+		expect(dlg).toHaveAttribute('data-navmodal');
+		// On <body>, above the couch screens.
+		expect(dlg.parentElement).toBe(document.body);
+		expect(screen.getByRole('button', { name: 'Kur' })).toHaveAttribute('data-navdefault');
+	});
+
+	it('stays a plain window outside gaming mode', () => {
+		show();
+		render(UpdateModal, { props: { openSessions: 0 } });
+		expect(screen.getByRole('dialog')).not.toHaveAttribute('data-navmodal');
+	});
+
 	it('says nothing about sessions when none is open', () => {
 		show();
 		render(UpdateModal, { props: { openSessions: 0 } });

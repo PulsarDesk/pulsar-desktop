@@ -4,10 +4,28 @@
 	import { update } from '#lib/update.svelte.js';
 	import { installUpdate } from '#lib/updater.js';
 	import { closeOnEscape } from '#lib/escapeStack.js';
+	import { gamingNav } from '#lib/gamepadNav.svelte.js';
+	import { portal } from '#lib/portal.js';
 
 	/** Open sessions (outgoing + the ones this machine hosts). Installing restarts the app and
 	 *  ends them all, so the modal warns before the user clicks Install. */
-	let { openSessions = 0 }: { openSessions?: number } = $props();
+	let { openSessions = 0, nav = false, hidden = false }: {
+		openSessions?: number;
+		/** The couch is on screen: it shows the update in its own sheet (CouchUpdate). */
+		hidden?: boolean;
+		/** Gaming mode (couch included): the controller drives the window — its buttons join
+		 *  the gaming nav, focus stays inside it (`data-navmodal`, Install first) and B closes it.
+		 *  It also moves to <body> above the couch screens, which cover the app. */
+		nav?: boolean;
+	} = $props();
+
+	// Each action decides once, when its node mounts (the window is rebuilt on every open).
+	function navItem(node: HTMLElement) {
+		if (nav) return gamingNav.item(node);
+	}
+	function navPortal(node: HTMLElement) {
+		if (nav) return portal(node);
+	}
 
 	// Close is allowed in every phase except the terminal restart (the app is about
 	// to relaunch anyway); an in-flight download keeps running in the background and
@@ -16,7 +34,17 @@
 
 	// Escape = the × button.
 	$effect(() => {
-		if (update.open && update.available) return closeOnEscape(() => (update.open = false));
+		if (update.open && update.available && !hidden) return closeOnEscape(() => (update.open = false));
+	});
+	// Gaming mode: the pad's B closes it too (the nav's back handler, ahead of the shell's) —
+	// except while it restarts, like the Close button.
+	$effect(() => {
+		if (!nav || hidden || !update.open || !update.available) return;
+		const back = () => {
+			if (update.phase !== 'restarting') update.open = false;
+		};
+		gamingNav.pushBack(back);
+		return () => gamingNav.popBack(back);
 	});
 
 	function fmtMB(bytes: number): string {
@@ -33,13 +61,21 @@
 	}
 </script>
 
-{#if update.open && update.available}
-	<div class="umodal" role="dialog" aria-modal="true" aria-label={t('update.available')}>
+{#if update.open && update.available && !hidden}
+	<div
+		class="umodal"
+		class:nav
+		use:navPortal
+		role="dialog"
+		aria-modal="true"
+		aria-label={t('update.available')}
+		data-navmodal={nav ? '' : undefined}
+	>
 		<div class="ucard">
 			<div class="uhdr">
 				<Icon name="download" size={18} />
 				<span>{t('update.available')}</span>
-				<button class="uclose" aria-label={t('update.close')} onclick={() => (update.open = false)}>
+				<button class="uclose" aria-label={t('update.close')} use:navItem onclick={() => (update.open = false)}>
 					<Icon name="x" size={14} />
 				</button>
 			</div>
@@ -118,12 +154,14 @@
 			{/if}
 
 			<div class="uact">
-				<button class="ubtn ghost" disabled={update.phase === 'restarting'} onclick={() => (update.open = false)}>
+				<button class="ubtn ghost" disabled={update.phase === 'restarting'} use:navItem onclick={() => (update.open = false)}>
 					{t('update.close')}
 				</button>
 				<button
 					class="ubtn primary"
 					disabled={!update.installable || busy || update.phase === 'restarting'}
+					data-navdefault=""
+					use:navItem
 					onclick={() => void installUpdate()}
 				>
 					{update.phase === 'error' ? t('update.retry') : t('update.install')}
@@ -142,6 +180,11 @@
 		place-items: center;
 		background: oklch(0.2 0.01 265 / 0.45);
 		backdrop-filter: blur(2px);
+	}
+	/* Gaming mode: on <body>, over the couch screens and their sheets (z-index 70/71). */
+	.umodal.nav {
+		position: fixed;
+		z-index: 80;
 	}
 	.ucard {
 		width: 420px;

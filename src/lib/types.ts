@@ -54,6 +54,7 @@ export interface Config {
 	/** Client: let the host show this device's name next to the pointer. Default true. */
 	share_cursor_label?: boolean;
 	start_view_only?: boolean;
+	connections_window_forward?: boolean;
 	watch_only?: boolean;
 }
 
@@ -134,6 +135,8 @@ export type PulsarToast = {
 	 * `input-on`: that fix worked (`name` = what was done).
 	 * `chat-in`: a chat line while the chat is not on screen (`name` = the text, `peer` = who;
 	 * click = open the chat).
+	 * `connected`: a remote session started and the Connections window stayed in the taskbar
+	 * (`peer` = who; click = bring the window forward).
 	 * `call-in` / `call-out` / `call-on`: a voice call ringing here / ringing there / up
 	 * (`peer` = the other side; buttons act on it; stays until the call moves on).
 	 * `call-missed` / `call-declined` / `call-noanswer` / `call-ended`: how a call ended. */
@@ -143,9 +146,11 @@ export type PulsarToast = {
 		| 'file-mod'
 		| 'kbd-perm'
 		| 'pad-off'
+		| 'pq-off'
 		| 'input-off'
 		| 'input-on'
 		| 'chat-in'
+		| 'connected'
 		| 'call-in'
 		| 'call-out'
 		| 'call-on'

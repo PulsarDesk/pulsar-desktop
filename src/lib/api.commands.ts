@@ -254,6 +254,13 @@ export const api = {
 		invoke<void>('ringtone_preview', { tone, path, stop }),
 	/** Settings: pick a custom ringtone file (null = cancelled). */
 	pickRingtone: () => invoke<string | null>('pick_ringtone'),
+	/** Games: pick a game's program file (null = cancelled). */
+	pickProgram: () => invoke<string | null>('pick_program'),
+	/** Games: the desktop wallpaper (16:9 JPEG data URL) for the Desktop entry; null = none. */
+	desktopWallpaper: () => invoke<string | null>('desktop_wallpaper'),
+	/** Games: read a dropped / picked file (.exe / .lnk / .url) into a game (null = unusable). */
+	inspectGameFile: (path: string) =>
+		invoke<{ title: string; type: 'program'; path: string; args: string; image: string } | null>('inspect_game_file', { path }),
 	/** Couch interface: play a navigation sound (native, so pad presses need no webview gesture). */
 	uiSound: (cue: 'move' | 'select' | 'back' | 'page' | 'startup', volume?: number) =>
 		invoke<void>('ui_sound', { cue, volume: volume == null ? null : Math.round(volume) }),

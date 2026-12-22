@@ -8,7 +8,7 @@
 //! session tab (`window.rs` — macOS has no cross-process child windows).
 //!
 //! Usage: pulsar-render <stream.sdp> --wid <app windowNumber> [--mode game|remote]
-//!        [--pace on|off] [--hold-reveal] [--lang tr|en]
+//!        [--pace on|off] [--hold-reveal] [--lang tr|en|zh]
 //! IPC: the same stdin / stdout lines as `win/mod.rs` (render_stats.rs reads them), except:
 //!   - `viewrect <x> <y> <w> <h>` is in POINTS from the app window's top-left (Cocoa's unit);
 //!   - `reparent 0x<windowNumber>` moves the picture to another app window (tab tear-off);

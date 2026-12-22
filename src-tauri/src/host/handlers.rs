@@ -5,9 +5,6 @@
 
 use super::*;
 
-/// Wire pacer shared by the video forwarder's video, parity and retransmit datagrams.
-mod pacer;
-
 /// In-process Opus/RTP encoder for the system-mix audio (Windows process loopback, macOS
 /// ScreenCaptureKit, Linux `parec`) — no ffmpeg in the audio path.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -1859,7 +1856,8 @@ fn spawn_media_forwarders(
 	// behaviour), for A/B against the pacer.
 	let pace_on = std::env::var("PULSAR_MOS_PACE").map(|v| v != "0").unwrap_or(true);
 	let vh = tokio::spawn(async move {
-		use pacer::{Class, Pacer};
+		// Wire pacer shared by the video forwarder's video, parity and retransmit datagrams.
+		use pulsar_core::adapt::pacer::{self, Class, Pacer};
 		use std::sync::atomic::Ordering;
 		// seq → datagram retransmit ring (linear scan is fine at this size).
 		let mut ring: std::collections::VecDeque<(u16, Vec<u8>)> =
@@ -1870,10 +1868,10 @@ fn spawn_media_forwarders(
 		let mut buf = vec![0u8; 2048];
 		// Every video-path datagram (video, its FEC parity, NACK retransmits) leaves through ONE
 		// pacer, so parity and retransmits share the video's budget instead of bursting on top
-		// of it (see pacer.rs for why and how).
+		// of it (see pulsar_core::adapt::pacer for why and how).
 		let mut pacer = Pacer::new(pace_on, std::time::Instant::now());
 		// Last loss window the pacer has seen (pace_loss high bits).
-		let mut loss_gen = pace_loss.load(Ordering::Relaxed) >> 32;
+		let mut loss_gen = pacer::loss_word_gen(pace_loss.load(Ordering::Relaxed));
 		// 2 s measurement window (intake + what actually left, per class) — the "video reaches
 		// the client mangled/not at all" debugging needs to know WHERE the chain loses data,
 		// and a field test on a poor link must tell congestion from policing/MTU loss: the
@@ -2001,9 +1999,9 @@ fn spawn_media_forwarders(
 					let milli = fec.as_ref().map_or(0, |(_, r)| r.load(Ordering::Relaxed));
 					pacer.set_target(pace_target_kbps.load(Ordering::Relaxed), milli as f32 / 1000.0, now);
 					let pl = pace_loss.load(Ordering::Relaxed);
-					if pl >> 32 != loss_gen {
-						loss_gen = pl >> 32;
-						pacer.on_loss_window((pl & 0xFFFF_FFFF) as f64 / 1000.0);
+					if pacer::loss_word_gen(pl) != loss_gen {
+						loss_gen = pacer::loss_word_gen(pl);
+						pacer.on_loss_window(pacer::loss_word_loss(pl));
 					}
 					pacer.push(Class::Video, media::frame(media::TAG_VIDEO, rtp), seq, now);
 					// FEC parity behind every frame / group (zero-RTT repair on lossy paths).
@@ -2950,18 +2948,35 @@ pub(super) fn make_on_stream(
 				.lock()
 				.unwrap()
 				.insert(sid, (peer.clone(), out_tx.clone()));
-			// Open or update the connections window: bring forward for Remote, keep it
-			// minimized (taskbar only) for Game — it must not cover the game, steal its focus
-			// or appear in a Desktop game stream; the host opens it from the sidebar. If the
-			// window was opened minimized at accept time, Remote upgrades it here.
+			// Open or update the connections window. Game: keep it minimized (taskbar only) —
+			// it must not cover the game, steal its focus or appear in a Desktop game stream;
+			// the host opens it from the sidebar. Remote: bring it forward only when the host
+			// asked for that (Settings → Security); by default it also stays in the taskbar
+			// and a toast says who connected, so the host's own game or work keeps the focus
+			// (issue #31). Clicking the toast brings the window forward.
+			let forward = !req.game_mode
+				&& app_h.state::<AppState>().config.lock().unwrap().connections_window_forward;
 			crate::connections::open_or_update(
 				&app_h,
-				if req.game_mode {
-					crate::connections::Surface::Background
-				} else {
+				if forward {
 					crate::connections::Surface::Forward
+				} else {
+					crate::connections::Surface::Background
 				},
 			);
+			if !req.game_mode && !forward {
+				let st = app_h.state::<AppState>();
+				let name = st
+					.peer_meta
+					.lock()
+					.unwrap()
+					.get(&peer)
+					.and_then(|m| m.0.clone())
+					.filter(|n| !n.trim().is_empty())
+					.or_else(|| st.peer_ids.lock().unwrap().get(&peer).cloned())
+					.unwrap_or_default();
+				crate::toast::connected(&app_h, &name);
+			}
 			// Identity push (host → client) is ALSO deferred to here: at accept time
 			// the client is still inside query_stream_caps' wait loop, which discards
 			// every non-StreamCaps frame — a PeerName/Avatar queued there never
@@ -4049,11 +4064,7 @@ pub(super) fn make_on_stream(
 		// 4:4:4 only when the client asked AND decodes it in the codec actually streamed (its
 		// renderer's probe really decoded a 4:4:4 keyframe — `StreamReq::decode_yuv444`). Every
 		// other client gets 4:2:0: a 4:4:4 stream on a 4:2:0-only decoder was a black screen.
-		let yuv444 = req.wants_yuv444(match codec {
-			pipeline::VCodec::H264 => "h264",
-			pipeline::VCodec::H265 => "h265",
-			pipeline::VCodec::Av1 => "av1",
-		});
+		let yuv444 = req.wants_yuv444(codec.wire_id());
 		if req.yuv444 && !yuv444 {
 			tracing::info!(?codec, decode_yuv444 = ?req.decode_yuv444, "4:4:4 asked for, but the client cannot show it in this codec: 4:2:0");
 		}

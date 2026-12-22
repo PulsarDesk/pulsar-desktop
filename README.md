@@ -32,16 +32,16 @@
 
 <p align="center"><img src=".github/assets/feat-remote.png" alt="Remote desktop: tabs and split screen, file transfer, shared clipboard, chat and voice, every monitor, take control back in one click" width="100%"></p>
 
-<p align="center"><img src=".github/assets/feat-security.png" alt="Security: always encrypted, forward secrecy, allow or deny, two-factor codes, direct first, your own server" width="100%"></p>
+<p align="center"><img src=".github/assets/feat-security.png" alt="Security: quantum-safe encryption (ML-KEM-1024 + ML-DSA-87), forward secrecy, allow or deny, two-factor codes, direct first, your own server" width="100%"></p>
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/connect-light.png" alt="Connect screen"></td>
+<td width="50%"><img src="docs/screenshots/connect-light.png" alt="Connect screen: connect bar, this device, devices on your network and recent connections"></td>
 <td width="50%"><img src="docs/screenshots/gaming-dark.png" alt="Game mode"></td>
 </tr>
 <tr>
 <td width="50%"><img src="docs/screenshots/settings-light.png" alt="Streaming settings"></td>
-<td width="50%"><img src="docs/screenshots/devices-dark.png" alt="Saved devices, dark theme"></td>
+<td width="50%"><img src="docs/screenshots/devices-dark.png" alt="Devices: online status, last seen, last connection and date added, dark theme"></td>
 </tr>
 </table>
 
@@ -72,8 +72,9 @@ path exists, it uses a relay automatically.
 </details>
 
 <details><summary><b>Can anyone else see my screen?</b></summary><br>
-No. Every session is end-to-end encrypted, the relay only forwards data it can't read, and Pulsar sends no
-telemetry.
+No. Every session is end-to-end encrypted and quantum-safe: the keys come from a hybrid X25519 + ML-KEM-1024
+exchange, signed with each device's ML-DSA-87 identity, so even a future quantum computer can't read a recorded
+session. The relay only forwards data it can't read, and Pulsar sends no telemetry.
 </details>
 
 <details><summary><b>Is it finished?</b></summary><br>
@@ -136,8 +137,12 @@ helps.
 - **Same-PC co-op:** split the screen, give each pane its own game window and controller.
 - **Sessions:** tabs you can tear off and merge, split screen, multi-monitor, file manager, clipboard, chat,
   microphone, free cursor with the host's pointer labelled "Host", block control, switch sides.
-- **Security:** PAKE with forward secrecy, one-time / fixed password, Allow / Deny, trusted devices, unattended
-  access, TOTP two-factor.
+- **Security:** post-quantum sessions (hybrid X25519 + ML-KEM-1024 keys, ML-DSA-87 device identity, pinned per
+  host, with a warning when the other side runs an older Pulsar), PAKE with forward secrecy, one-time / fixed
+  password, Allow / Deny, trusted devices, unattended access, TOTP two-factor.
+- **App:** Connect screen with devices on your network, recent connections and a live connection-info popover;
+  Devices with online status, last seen and last connection; a Games library with cover art and drag-and-drop;
+  a Connections window for everyone connected to this computer.
 - **Network:** NAT punching, UPnP / NAT-PMP, works over ZeroTier, Tailscale and other VPNs, relay fallback,
   [self-hostable relay](https://github.com/PulsarDesk/relay) (or `pulsar --relay`), LAN discovery.
 

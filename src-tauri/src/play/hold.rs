@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use pulsar_core::service::{
-	decode_data, media, request_stream, send_data, send_input, send_keepalive, ClientStats,
+	decode_data, media, request_stream, send_data, send_input, send_input_held, send_keepalive, ClientStats,
 	DataMsg, InputEvent, LossRecovery, QualityPref, StreamReq,
 };
 use pulsar_core::Session;
@@ -25,7 +25,8 @@ use pulsar_core::adapt::repair::{
 };
 use pulsar_core::adapt::caps::path_cap_kbps;
 use pulsar_core::adapt::pong::PongMatcher;
-use pulsar_core::adapt::Controller;
+use pulsar_core::adapt::recovery::{flip_recovery, rfi_reach};
+use pulsar_core::adapt::{Controller, ShortfallNotice};
 use crate::events::{
 	AvatarPayload, DataPayload, FilePayload, FsEntriesPayload, PlayRtt, PlayStats,
 };
@@ -69,26 +70,6 @@ fn host_takes(ev: &InputEvent, host_mouse_x: bool) -> bool {
 	}
 }
 
-/// The point a stream runs at: the controller's while it adapts; with "Otomatik ayar" off the
-/// top rung — the picks (fitted to the monitor), else the native size.
-fn stream_point(ctl: &Controller, auto: bool) -> pulsar_core::adapt::Point {
-	if auto {
-		ctl.point()
-	} else {
-		ctl.points().first().copied().unwrap_or_else(|| ctl.point())
-	}
-}
-
-/// The fixed rate with "Otomatik ayar" off (kbit/s): the user's bitrate pick (`user_cap`, under
-/// the transport's cap), else what the controller measured as good (`fixed_rate_kbps`).
-fn fixed_rate(ctl: &Controller) -> u32 {
-	if ctl.user_cap() > 0 {
-		ctl.user_cap().min(ctl.cap())
-	} else {
-		ctl.fixed_rate_kbps()
-	}
-}
-
 /// The renderer hold after an unrepaired loss in this recovery mode (ms), None = none.
 /// Intra refresh: none. No keyframe is coming to end it early, and the decoder conceals the loss
 /// while the rolling wave heals the picture within its period — a hold only froze a third of
@@ -102,32 +83,6 @@ fn fixed_rate(ctl: &Controller) -> u32 {
 /// picture for the full HOLD_MS (Linux; the other renderers ignore `hold`).
 fn loss_hold_ms(recovery: LossRecovery, rfi: bool) -> Option<u32> {
 	(recovery != LossRecovery::IntraRefresh && !rfi).then_some(HOLD_MS)
-}
-
-/// The recovery mode to stream in for the controller's flip to `want`, on the current codec.
-/// An intra-refresh flip becomes the short GOP while RFI reaches (H.264 / HEVC from an RFI
-/// host): the client turns RFI off under intra refresh (`rfi 0`), and a host whose encoder was
-/// built without the wave (it cannot start one live) then left every loss smeared until its
-/// long-GOP IDR. The short GOP keeps RFI, which the RFI hosts absorb. Re-derived on a codec
-/// switch: AV1 has no recovery tag, so there the flip stays intra refresh (the Linux renderer
-/// resumes on it). Only a FLIP is mapped — a session that started in intra refresh on purpose
-/// (play.rs `ir_bad_link`) never flips.
-fn flip_recovery(want: LossRecovery, host_rfi: bool, codec: &str) -> LossRecovery {
-	if want == LossRecovery::IntraRefresh && rfi_reach(host_rfi, codec) {
-		LossRecovery::ShortGop
-	} else {
-		want
-	}
-}
-
-/// Reference-frame invalidation is the recovery: the host does it and the codec has the
-/// recovery tag (H.264 / HEVC). Whether a reported hole still lies within the encoder's
-/// reference buffer is the HOST's call — it knows its DPB depth and sends a keyframe itself
-/// when the lost frame is out of reach or the invalidation fails. (The client used to gate on
-/// RTT × fps ≤ 4 frames, which a 120 fps stream over any WAN never met: every loss became a
-/// keyframe request.)
-fn rfi_reach(host_rfi: bool, codec: &str) -> bool {
-	host_rfi && codec != "av1"
 }
 
 /// Host-silence watchdog bounds. Nothing at all from the host (control OR media) for
@@ -158,36 +113,11 @@ fn video_stopped(video_seen: bool, since_video: std::time::Duration, since_contr
 	video_seen && since_video >= VIDEO_STOPPED && since_control < SILENT_ANY
 }
 
-/// A ladder point as (width, height, fps) — what the user sees, without the codec-dependent
-/// minimum rate.
-type PointKey = (u32, u32, u32);
-
-fn point_key(p: &pulsar_core::adapt::Point) -> PointKey {
-	(p.width, p.height, p.fps)
-}
-
-/// Minimum gap between two "the link can't carry your pick" notices, so a point that flaps
-/// between two lighter rungs doesn't toast every window.
-const SHORTFALL_NOTICE_GAP: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Whether to tell the user about the current pick shortfall (`now` = `Controller::
-/// pick_shortfall` as (picked, current)): when there is one and it differs from the last one
-/// told (`last`, `since_last` ago), at most once per `SHORTFALL_NOTICE_GAP`. The same shortfall
-/// coming back after the link recovered is not repeated.
-fn shortfall_due(
-	last: Option<(PointKey, PointKey)>,
-	since_last: Option<std::time::Duration>,
-	now: Option<(PointKey, PointKey)>,
-) -> bool {
-	match now {
-		None => false,
-		Some(n) => last != Some(n) && since_last.is_none_or(|e| e >= SHORTFALL_NOTICE_GAP),
-	}
-}
-
-/// The shortfall notice text in the UI language (`stream.shortfall`, English unless Turkish).
-fn shortfall_text(picked: &str, current: &str, english: bool) -> String {
-	crate::i18n::t_in("stream.shortfall", english).replace("{picked}", picked).replace("{current}", current)
+/// The shortfall notice text in the UI language (`stream.shortfall`).
+fn shortfall_text(picked: &str, current: &str, lang: &str) -> String {
+	crate::i18n::t_in("stream.shortfall", lang)
+		.replace("{picked}", picked)
+		.replace("{current}", current)
 }
 
 /// Hold the control session open full-duplex: forward input + side-channel data,
@@ -444,9 +374,8 @@ pub(super) async fn hold_session(
 		},
 	);
 	let start_path = class_of;
-	// The last pick shortfall told to the user, and when (see `shortfall_due`).
-	let mut shortfall_told: Option<(PointKey, PointKey)> = None;
-	let mut shortfall_told_at: Option<std::time::Instant> = None;
+	// The last pick shortfall told to the user, and when (see `pulsar_core::adapt::shortfall_due`).
+	let mut shortfall_notice = ShortfallNotice::default();
 	// Current stream state; a session-menu change updates one field and re-requests.
 	// Geometry/fps seed from the INITIAL request (the Linux native path negotiates an
 	// explicit startup size — e.g. the deliberate 960x540@30 mpv cap): a re-request
@@ -614,6 +543,12 @@ pub(super) async fn hold_session(
 	// loop comes round at least every `pen_tick` (50 ms), so the edge is seen without new input.
 	let mut held = pulsar_core::input::held::HeldInput::new();
 	let mut was_watching = false;
+	// Every 250 ms while keys / buttons are down (and for a while after the last change), the
+	// held set goes to the host (`Msg::InputHeld`): each key event is one datagram, so a lost up
+	// (a Wi-Fi stall) left Ctrl / Alt pressed on the host; the host lets go of what this list
+	// no longer has (pulsar-core `input::held`). Old hosts ignore the message.
+	let mut held_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+	held_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	// Each pad's latest state while watching (dropped), keyed by slot (`None` = the legacy single pad): turning "Only
 	// watch" off sends them at once, so a button held through the toggle reaches the host without waiting for a change.
 	let mut watched_pads: std::collections::BTreeMap<Option<u8>, InputEvent> = std::collections::BTreeMap::new();
@@ -691,6 +626,12 @@ pub(super) async fn hold_session(
 				}
 				None => break,
 			},
+			_ = held_tick.tick() => {
+				if !watch_only.load(Ordering::Relaxed) && held.snapshot_due(std::time::Duration::from_secs(3)) {
+					let (keys, buttons) = held.snapshot();
+					let _ = send_input_held(&mut sess, keys, buttons).await;
+				}
+			}
 			_ = pen_tick.tick() => {
 				let now = std::time::Instant::now();
 				let mut evs = Vec::new();
@@ -914,7 +855,15 @@ pub(super) async fn hold_session(
 								let keyframe_free =
 									cur_recovery == LossRecovery::IntraRefresh || rfi_reach(host_rfi, &cur_codec);
 								let rtt_med = repair_st.rtt().median(rtt as f32);
-								let fd = fast_drop_on(fast_drop, game_mode, keyframe_free, rtt_med);
+								// The first pongs carry session setup (seen 850-1000 ms on a 28 ms
+								// path, 2026-12-19): deciding on them latched the fast drop on — NACK
+								// off for the whole session (the hysteresis never let a 28 ms median
+								// turn it off). Decide only once a few real samples are in.
+								let fd = if repair_st.rtt().recent().len() >= 4 {
+									fast_drop_on(fast_drop, game_mode, keyframe_free, rtt_med)
+								} else {
+									fast_drop
+								};
 								if fd != fast_drop {
 									fast_drop = fd;
 									nack_on = host_nack && !fd;
@@ -1166,7 +1115,7 @@ pub(super) async fn hold_session(
 								tracing::warn!(slot, %reason, "host has no virtual pad for this controller");
 								crate::play_notice::push(
 									id,
-									crate::pad_notice::client_text(slot, &reason, crate::i18n::lang() == "en"),
+									crate::pad_notice::client_text(slot, &reason, crate::i18n::lang()),
 								);
 							}
 							DataMsg::InputUnavailable { reason } => {
@@ -1178,7 +1127,7 @@ pub(super) async fn hold_session(
 								tracing::warn!(%reason, "host reports remote input does not reach its desktop");
 								crate::play_notice::push(
 									id,
-									crate::input_notice::client_text(&reason, crate::i18n::lang() == "en"),
+									crate::input_notice::client_text(&reason, crate::i18n::lang()),
 								);
 							}
 							DataMsg::FsEntries { path, entries } => {
@@ -1475,12 +1424,15 @@ pub(super) async fn hold_session(
 				}
 				// The renderer fell back to waiting for a keyframe (a gap its reorder window could
 				// not wait out, or a resync) while this loop may count the loss as repaired: ask now.
-				if crate::render_stats::RENDER_WANTS_IDR.swap(false, std::sync::atomic::Ordering::Relaxed)
-					&& host_nack
-					&& kf_pacer.try_request(std::time::Instant::now(), std::time::Duration::ZERO, repair_st.rtt().ema())
-				{
-					let _ = send_data(&sess, &DataMsg::MediaNack(vec![0])).await;
-					tracing::info!("renderer lost its reference picture → keyframe request");
+				if host_nack && crate::render_stats::RENDER_WANTS_IDR.swap(false, std::sync::atomic::Ordering::Relaxed) {
+					if kf_pacer.try_request(std::time::Instant::now(), std::time::Duration::ZERO, repair_st.rtt().ema()) {
+						let _ = send_data(&sess, &DataMsg::MediaNack(vec![0])).await;
+						tracing::info!("renderer lost its reference picture → keyframe request");
+					} else {
+						// Paced out: keep the request for a later pass. Dropping it left the frozen
+						// renderer waiting for the host's 10 s safety keyframe (it asks only once).
+						crate::render_stats::RENDER_WANTS_IDR.store(true, std::sync::atomic::Ordering::Relaxed);
+					}
 				}
 				// Instant replay / a screenshot needs a keyframe (replay.rs: none for 10 s, ≤ 1 per 10 s).
 				if replay_tap.take_idr_request() && host_nack {
@@ -1604,7 +1556,7 @@ pub(super) async fn hold_session(
 					);
 					// Onto the relay: a rate above its cap is dropped there from the next packet —
 					// come under it now, not at the window's decision.
-					let under = if auto_on { ctl.encoder_kbps() } else { fixed_rate(&ctl) };
+					let under = if auto_on { ctl.encoder_kbps() } else { ctl.fixed_rate() };
 					if adapt_enabled && on_relay && under < cur_bitrate {
 						cur_bitrate = under;
 						if request_stream(&mut sess, &make_req!()).await.is_err() {
@@ -1717,7 +1669,7 @@ pub(super) async fn hold_session(
 					let mut rerequest = false;
 					if let Some(r) = d.recovery {
 						flip_want = Some(r);
-						cur_recovery = flip_recovery(r, host_rfi, &cur_codec);
+						cur_recovery = flip_recovery(r, host_rfi, &cur_codec, false);
 						rerequest = true;
 					}
 					if let Some(kbps) = d.bitrate {
@@ -1784,12 +1736,9 @@ pub(super) async fn hold_session(
 					// the controller runs a lighter point, tell the user once (renderer toast; the
 					// webview gets a `play-notice` when there is no native renderer).
 					let shortfall = if auto_on { ctl.pick_shortfall() } else { None };
-					let shortfall_key = shortfall.map(|(a, b)| (point_key(&a), point_key(&b)));
-					if shortfall_due(shortfall_told, shortfall_told_at.map(|t| t.elapsed()), shortfall_key) {
-						if let Some((picked, current)) = shortfall {
-							shortfall_told = shortfall_key;
-							shortfall_told_at = Some(std::time::Instant::now());
-							let text = shortfall_text(&picked.label(), &current.label(), crate::i18n::lang() == "en");
+					{
+						if let Some((picked, current)) = shortfall_notice.check(shortfall, std::time::Instant::now()) {
+							let text = shortfall_text(&picked.label(), &current.label(), crate::i18n::lang());
 							tracing::info!(picked = %picked.label(), current = %current.label(), "pick shortfall → notice");
 							use std::io::Write as _;
 							let mut native = false;
@@ -1819,7 +1768,7 @@ pub(super) async fn hold_session(
 						// The controller's point even under user picks (a pick is a preferred
 						// maximum it goes under when the link can't carry it): the host sizes its
 						// FEC from the point's fps.
-						point: stream_point(&ctl, auto_on).label(),
+						point: ctl.stream_point(auto_on).label(),
 					};
 					let _ = send_data(&sess, &DataMsg::Stats(stats.to_json())).await;
 					// Keep the renderer's resume mode in step with the stream's recovery mode
@@ -1857,7 +1806,7 @@ pub(super) async fn hold_session(
 							if same_monitor {
 								let fps = if hz > 1 { client_fps.min(crate::util::nearest_fps(hz)) } else { client_fps };
 								ctl.set_native(w, h, fps);
-								let p = stream_point(&ctl, auto_on);
+								let p = ctl.stream_point(auto_on);
 								if adapt_enabled || !manual_res {
 									cur_w = p.width;
 									cur_h = p.height;
@@ -1942,7 +1891,7 @@ pub(super) async fn hold_session(
 							// With the controller running, a pick is a preferred maximum: stream its
 							// point (lighter than the pick while the link can't carry it), as its
 							// own decisions do.
-							let p = stream_point(&ctl, auto_on);
+							let p = ctl.stream_point(auto_on);
 							if adapt_enabled || !manual_res {
 								cur_w = p.width;
 								cur_h = p.height;
@@ -1960,7 +1909,7 @@ pub(super) async fn hold_session(
 							cur_hdr = hdr_neg.want(&cur_codec) || (hdr_accepted && hdr_neg.possible(&cur_codec));
 							// RFI reaches the new codec or not: the flip's mode follows.
 							if let Some(w) = flip_want {
-								cur_recovery = flip_recovery(w, host_rfi, &cur_codec);
+								cur_recovery = flip_recovery(w, host_rfi, &cur_codec, false);
 							}
 						}
 						Restream::Fps(f) => {
@@ -1971,7 +1920,7 @@ pub(super) async fn hold_session(
 							// The ladder keeps adapting the size (and the rate) under a pinned fps.
 							ctl.set_pins(manual_res.then_some((cur_w, cur_h)), manual_fps.then_some(cur_fps));
 							// A preferred maximum under the controller (see Resolution above).
-							let p = stream_point(&ctl, auto_on);
+							let p = ctl.stream_point(auto_on);
 							if adapt_enabled || !manual_fps {
 								cur_fps = p.fps;
 							}
@@ -1988,9 +1937,9 @@ pub(super) async fn hold_session(
 						Restream::Bitrate(b) => {
 							ctl.set_user_cap(b);
 							// Fixed ("Otomatik ayar" off): the pick itself, or the measured good rate.
-							cur_bitrate = if auto_on { ctl.encoder_kbps() } else { fixed_rate(&ctl) };
+							cur_bitrate = if auto_on { ctl.encoder_kbps() } else { ctl.fixed_rate() };
 							// Picks are a preferred maximum under the controller (see Resolution).
-							let p = stream_point(&ctl, auto_on);
+							let p = ctl.stream_point(auto_on);
 							if adapt_enabled || !manual_res {
 								cur_w = p.width;
 								cur_h = p.height;
@@ -2020,7 +1969,7 @@ pub(super) async fn hold_session(
 								let fps = if hz > 1 { client_fps.min(crate::util::nearest_fps(hz)) } else { client_fps };
 								ctl.set_native(w, h, fps);
 								// Picks are a preferred maximum under the controller (see Resolution).
-								let p = stream_point(&ctl, auto_on);
+								let p = ctl.stream_point(auto_on);
 								if adapt_enabled || !manual_res {
 									cur_w = p.width;
 									cur_h = p.height;
@@ -2048,9 +1997,9 @@ pub(super) async fn hold_session(
 									cur_bitrate = ctl.encoder_kbps();
 								} else {
 									ctl.set_adaptive(false);
-									cur_bitrate = fixed_rate(&ctl);
+									cur_bitrate = ctl.fixed_rate();
 								}
-								let p = stream_point(&ctl, auto_on);
+								let p = ctl.stream_point(auto_on);
 								cur_w = p.width;
 								cur_h = p.height;
 								cur_fps = p.fps;
@@ -2085,7 +2034,7 @@ pub(super) async fn hold_session(
 							}
 							if let Some((w, h)) = native {
 								ctl.set_native(w, h, fps);
-								let p = stream_point(&ctl, auto_on);
+								let p = ctl.stream_point(auto_on);
 								if adapt_enabled || !manual_res {
 									cur_w = p.width;
 									cur_h = p.height;
@@ -2221,29 +2170,19 @@ mod kf_tests {
 	}
 
 	#[test]
-	fn shortfall_notice_is_told_once_per_change() {
-		let pick = (1920, 1080, 120);
-		let a = Some((pick, (1920, 1080, 60)));
-		let b = Some((pick, (1280, 720, 60)));
-		let s = Duration::from_secs;
-		// Nothing to tell.
-		assert!(!shortfall_due(None, None, None));
-		// First shortfall: told at once.
-		assert!(shortfall_due(None, None, a));
-		// Same one again: not repeated, however long ago.
-		assert!(!shortfall_due(a, Some(s(1)), a));
-		assert!(!shortfall_due(a, Some(s(600)), a));
-		// A different point: told, but not within the gap of the last notice.
-		assert!(!shortfall_due(a, Some(s(5)), b));
-		assert!(shortfall_due(a, Some(SHORTFALL_NOTICE_GAP), b));
-		// The link carries the pick again: nothing to tell.
-		assert!(!shortfall_due(b, Some(s(60)), None));
-	}
-
-	#[test]
 	fn shortfall_text_is_localized() {
-		assert_eq!(shortfall_text("1080p120", "720p60", false), "Bağlantı 1080p120 taşımıyor — 720p60 kullanılıyor");
-		assert_eq!(shortfall_text("1080p120", "720p60", true), "The connection can't carry 1080p120 — using 720p60");
+		assert_eq!(
+			shortfall_text("1080p120", "720p60", "zh"),
+			"网络无法承载 1080p120，已改用 720p60"
+		);
+		assert_eq!(
+			shortfall_text("1080p120", "720p60", "tr"),
+			"Bağlantı 1080p120 taşımıyor — 720p60 kullanılıyor"
+		);
+		assert_eq!(
+			shortfall_text("1080p120", "720p60", "en"),
+			"The connection can't carry 1080p120 — using 720p60"
+		);
 	}
 
 
@@ -2270,29 +2209,6 @@ mod kf_tests {
 		assert_eq!(loss_hold_ms(LossRecovery::IntraRefresh, true), None);
 	}
 
-	#[test]
-	fn an_intra_refresh_flip_keeps_rfi_where_it_reaches() {
-		use LossRecovery::*;
-		// H.264 / HEVC from an RFI host: the short GOP (RFI stays on).
-		assert_eq!(flip_recovery(IntraRefresh, true, "h265"), ShortGop);
-		assert_eq!(flip_recovery(IntraRefresh, true, "h264"), ShortGop);
-		// AV1 (no recovery tag) or a host without RFI: intra refresh as asked.
-		assert_eq!(flip_recovery(IntraRefresh, true, "av1"), IntraRefresh);
-		assert_eq!(flip_recovery(IntraRefresh, false, "h265"), IntraRefresh);
-		// Other flips pass through.
-		assert_eq!(flip_recovery(ShortGop, true, "h265"), ShortGop);
-		assert_eq!(flip_recovery(ShortGop, false, "av1"), ShortGop);
-	}
-
-	#[test]
-	fn rfi_is_the_hosts_call_at_any_rtt_and_fps() {
-		// No RTT × fps gate any more: the host knows its reference buffer.
-		assert!(rfi_reach(true, "h265"));
-		assert!(rfi_reach(true, "h264"));
-		// AV1 has no recovery tag; a host without RFI keeps the keyframe recovery.
-		assert!(!rfi_reach(true, "av1"));
-		assert!(!rfi_reach(false, "h265"));
-	}
 
 
 
