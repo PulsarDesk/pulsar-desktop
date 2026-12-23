@@ -211,6 +211,11 @@ Var DriverNote
     Pop $0
   sysagent_un_done:
   Pop $0
+  ; Its log, or the folders would stay (and Windows would be told to delete them at a restart).
+  ${If} $UpdateMode <> 1
+    Delete "$INSTDIR\resources\logs\sysagent.log*"
+    RMDir "$INSTDIR\resources\logs"
+  ${EndIf}
   IfFileExists "$INSTDIR\pulsar.exe" 0 +2
     ExecWait '"$INSTDIR\pulsar.exe" --firewall-remove'
   Push $0
@@ -221,4 +226,11 @@ Var DriverNote
     !insertmacro PULSAR_DRIVER_REMOVE usbip "virtual DualSense driver" "Pulsar installed the virtual DualSense driver (usbip-win2) and no other program uses it. Remove it too?$\r$\n$\r$\n${USB_PAUSE}"
   ${EndIf}
   Pop $0
+!macroend
+
+; The copy NSIS_HOOK_POSTINSTALL made is not in the package's file list. Here and not above:
+; until now a running Pulsar kept it locked. The folder goes only when it is empty.
+!macro NSIS_HOOK_POSTUNINSTALL
+  Delete "$INSTDIR\interception.dll"
+  RMDir "$INSTDIR"
 !macroend
