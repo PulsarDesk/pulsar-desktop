@@ -95,6 +95,11 @@ are `Outcome::code`. Rules:
   tells) needs it. `--usbip-remove --ignore-other-installs` drops only that last condition.
 - The official installer run next to ours leaves two controllers, which its `usbip.exe`
   refuses. An elevated Pulsar removes its own one at the next start.
+- Putting the filter on (or off) the hubs restarts them: keyboard, mouse, USB network and USB
+  disks are gone for 4 to 10 s. A program that holds a USB device open vetoes that (ASUS Armoury
+  Crate does) and pnputil answers 3010. A new controller works anyway (checked on hardware
+  2026-12-23, sound included), so the setup answers 0 then (`plan::install_needs_restart`). A
+  removal with such a veto is not tested.
 - Everything has a time limit (6 minutes in all). No reboot is ever started: 3010 = "works after
   the next restart", said in plain words.
 
