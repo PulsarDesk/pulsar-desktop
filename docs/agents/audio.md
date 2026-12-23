@@ -44,7 +44,8 @@ ffmpeg CLI; an installed one is the last fallback, always in stereo.
   host's volume (compensated the same way) and whose loopback isn't real-time
   (above): it is paced — no silence fill, `DriftResampler` jitter buffer (30 ms
   target, +5 ms per underrun up to 60 ms, back down after 30 s calm; ratio =
-  measured source rate ±3 % × a ±0.5 % fill trim; crossfaded drop past target +
+  measured source rate ±3 % (idle time does not count, or the next sound plays
+  flat) × a ±0.5 % fill trim; crossfaded drop past target +
   60 ms; faded silence on underrun) drained by a wall-clock pacer in 5 ms
   blocks. Stats every 10 s: `audio: virtual-sink jitter buffer`. A default-device change restarts the
   endpoint capture on the new id (process loopback meanwhile). The endpoint is
