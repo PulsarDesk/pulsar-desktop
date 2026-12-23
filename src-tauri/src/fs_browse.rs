@@ -11,6 +11,7 @@
 //! (config, identity, logs) are not served at all (`is_own`).
 
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use pulsar_core::service::{DataMsg, FsEntry};
 use tokio::sync::mpsc::Sender;
@@ -22,6 +23,14 @@ use tokio::sync::mpsc::Sender;
 /// limit (net.inet.udp.maxdgram). Bigger chunks fail EMSGSIZE and are silently
 /// dropped (serve_with/hold swallow send errors) → broken transfers.
 const CHUNK: usize = 2048;
+/// Nothing sends a lost chunk again there, and the queue itself is drained at line rate, which lost
+/// most of a file on a gigabit network. So this many go out at once, ...
+const BURST: u32 = 12;
+/// ... and then no more until this long after them (4 MB/s of file).
+const BURST_TIME: Duration = Duration::from_millis(6);
+/// The end waits this long after the last chunk: it is small, overtakes the chunks (they are split
+/// on the wire), and an old client drops the file when it comes first.
+const END_AFTER: Duration = Duration::from_millis(250);
 
 /// A process-unique id for one file transfer. Tags every `FileBegin`/`FileChunk`/
 /// `FileEnd` of a single stream so concurrent transfers on the same session (two
@@ -233,7 +242,12 @@ async fn stream_file(
 	let mut f = tokio::fs::File::open(abs).await.ok()?;
 	let mut buf = vec![0u8; CHUNK];
 	let mut index = 0u32;
+	let mut burst = tokio::time::Instant::now();
 	loop {
+		if index > 0 && index % BURST == 0 {
+			tokio::time::sleep_until(burst + BURST_TIME).await;
+			burst = tokio::time::Instant::now();
+		}
 		let mut filled = 0;
 		while filled < CHUNK {
 			match f.read(&mut buf[filled..]).await {
@@ -256,6 +270,9 @@ async fn stream_file(
 		.await
 		.ok()?;
 		index += 1;
+	}
+	if index > 0 {
+		tokio::time::sleep(END_AFTER).await;
 	}
 	tx.send(DataMsg::FileEnd { id }).await.ok()?;
 	Some(())
@@ -545,6 +562,35 @@ mod tests {
 		let Some(DataMsg::FsEntries { entries, .. }) = rx.recv().await else { panic!("no reply") };
 		assert_eq!(entries.is_empty(), want == 0);
 		assert!(entries.iter().all(|e| e.name != no_control()[0].name));
+	}
+
+	/// A client from before the new transfers loses what comes too fast, and the whole file when
+	/// its end overtakes a chunk.
+	#[tokio::test]
+	async fn an_old_client_gets_a_file_slowly_and_its_end_last() {
+		let (home, _) = home("pace");
+		let f = home.join("big");
+		std::fs::write(&f, vec![1u8; CHUNK * 100]).unwrap();
+		let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+		let start = std::time::Instant::now();
+		let read = tokio::spawn(async move {
+			let (mut chunks, mut last, mut end) = (0, start, None);
+			while let Some(m) = rx.recv().await {
+				match m {
+					DataMsg::FileChunk { .. } => (chunks, last) = (chunks + 1, std::time::Instant::now()),
+					DataMsg::FileEnd { .. } => end = Some(last.elapsed()),
+					_ => {}
+				}
+			}
+			(chunks, last - start, end)
+		});
+		assert!(stream_file(&tx, &f, &|| true).await.is_some());
+		drop(tx);
+		let (chunks, took, end) = read.await.unwrap();
+		assert_eq!(chunks, 100);
+		assert!(took >= BURST_TIME * 7, "{took:?}");
+		assert!(end.unwrap() >= END_AFTER * 9 / 10, "{end:?}");
+		let _ = std::fs::remove_dir_all(&home);
 	}
 
 	/// Losing control stops a transfer that is under way.
