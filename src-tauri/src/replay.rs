@@ -1026,14 +1026,21 @@ pub fn save_shot_ffmpeg(bin: &str, codec: VCodec, aus: &[Stored], out: &Path) ->
 		for skip in [n.saturating_sub(4), 0] {
 			let vf = if skip > 0 { format!("select='gte(n\\,{skip})',{post}") } else { post.to_string() };
 			let _ = std::fs::remove_file(out);
-			let o = ffmpeg(
-				bin,
-				&[
-					"-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-flags2", "+showall", "-f", fmt, "-i",
-					&tmp_s, "-map", "0:v:0", "-vf", &vf, "-fps_mode", "passthrough", "-update", "1", "-c:v", "png",
-					"-f", "image2", &out_s,
-				],
-			)?;
+			let shot = |mode| {
+				ffmpeg(
+					bin,
+					&[
+						"-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-flags2", "+showall", "-f", fmt, "-i",
+						&tmp_s, "-map", "0:v:0", "-vf", &vf, mode, "passthrough", "-update", "1", "-c:v", "png",
+						"-f", "image2", &out_s,
+					],
+				)
+			};
+			let mut o = shot("-fps_mode")?;
+			// Before ffmpeg 5.1 (Ubuntu 22.04 has 4.4) the option had another name.
+			if !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("fps_mode") {
+				o = shot("-vsync")?;
+			}
 			if o.status.success() && out.is_file() && std::fs::metadata(out).map_or(0, |m| m.len()) > 0 {
 				return Ok(tonemap);
 			}
@@ -1639,6 +1646,13 @@ mod tests {
 			eprintln!("SKIPPED: no ffmpeg in src-tauri/resources or on PATH (run scripts/fetch-ffmpeg.mjs)");
 			return;
 		};
+		if codec == VCodec::Av1 {
+			let o = ffmpeg(&bin, &["-hide_banner", "-muxers"]).unwrap();
+			if !String::from_utf8_lossy(&o.stdout).lines().any(|l| l.split_whitespace().nth(1) == Some("obu")) {
+				eprintln!("SKIPPED: this ffmpeg writes no AV1 elementary stream (4.4 does not)");
+				return;
+			}
+		}
 		let dir = std::env::temp_dir().join(format!("pulsar-replay-test-{codec:?}-{hdr}-{w}x{h}-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();

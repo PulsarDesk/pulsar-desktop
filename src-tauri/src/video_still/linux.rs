@@ -154,8 +154,10 @@ pub fn last_picture(codec: VCodec, aus: &[Stored]) -> Result<Picture, String> {
 			let Some(cmd) = launchers().into_iter().nth(stack) else { break };
 			// The size is pinned, so what comes out is exactly the frames counted here; the
 			// conversion only repacks (no colour conversion: `to_rgb` does that).
+			// An old libde265dec (GStreamer 1.20) passes a 10-bit picture on as 8-bit: garbage.
+			let depth = if p010 { "video/x-raw,format={P010_10LE,I420_10LE} ! " } else { "" };
 			let pipeline = format!(
-				"fdsrc fd=0 blocksize=262144 ! {dec} ! videoconvert matrix-mode=none ! \
+				"fdsrc fd=0 blocksize=262144 ! {dec} ! {depth}videoconvert matrix-mode=none ! \
 				 video/x-raw,format={},width={w},height={h} ! fdsink fd=1 sync=false",
 				if p010 { "P010_10LE" } else { "NV12" }
 			);
