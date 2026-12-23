@@ -234,7 +234,7 @@ leaves them for the next elevated one). It does not delete `ffmpeg.exe`: a dev c
 there on purpose. Other packages need nothing: dpkg / rpm delete files the new version no longer
 owns, the macOS updater swaps the whole `.app`, an AppImage is one file.
 A local full `tauri build` needs it too:
-`cargo build --profile setup -p pulsar-setup && cp target/setup/pulsar-setup.exe src-tauri/resources/pulsar-update.exe`.
+`cargo build --release -p pulsar-setup && cp target/release/pulsar-setup.exe src-tauri/resources/pulsar-update.exe`.
 Mock run for screenshots: `pulsar-setup --updating 0.0.0 --mock-updating`.
 
 **Installer size:** pulsar-setup carries the app as one xz stream over all files
@@ -242,8 +242,9 @@ Mock run for screenshots: `pulsar-setup --updating 0.0.0 --mock-updating`.
 A sha256 over the whole package is checked before the old Pulsar is closed, so a damaged or
 cut-off download changes nothing; each file is checked again while unpacking.
 `pulsar-setup.exe --check-payload` unpacks everything into nowhere and exits 0 or 1 (CI runs it on the
-finished x64 installer). The exe is built with the `setup` profile (opt-level "s"). NSIS uses a 32 MB
-dictionary (`SetCompressorDictSize` in `installer-hooks.nsh`); unpacking needs that much memory.
+finished x64 installer). That exe is built with the `setup` profile (opt-level "s");
+`pulsar-update.exe` is not, because it then packs worse into the NSIS package (0.6 MB). NSIS uses a
+32 MB dictionary (`SetCompressorDictSize` in `installer-hooks.nsh`); unpacking needs that much memory.
 
 ## Mouse input inside a Duo seat (investigated 2026-11-11)
 

@@ -214,17 +214,18 @@ jobs:
 
       # The branded "Pulsar is updating" window (pulsar-setup --updating, NO payload): the
       # in-app updater runs the NSIS installer quietly and shows this instead of the wizard.
-      # Bundled as resources/pulsar-update.exe (tauri.windows.conf.json).
+      # Bundled as resources/pulsar-update.exe (tauri.windows.conf.json). With the `release`
+      # profile, not `setup` (see Cargo.toml).
       - name: Build update window (pulsar-update)
         if: startsWith(matrix.os, 'windows')
         shell: bash
         run: |
           if [ -n "${{ matrix.rust_targets }}" ]; then
-            cargo build --profile setup -p pulsar-setup --target "${{ matrix.rust_targets }}"
-            BIN="target/${{ matrix.rust_targets }}/setup/pulsar-setup.exe"
+            cargo build --release -p pulsar-setup --target "${{ matrix.rust_targets }}"
+            BIN="target/${{ matrix.rust_targets }}/release/pulsar-setup.exe"
           else
-            cargo build --profile setup -p pulsar-setup
-            BIN="target/setup/pulsar-setup.exe"
+            cargo build --release -p pulsar-setup
+            BIN="target/release/pulsar-setup.exe"
           fi
           mkdir -p src-tauri/resources
           cp "$BIN" src-tauri/resources/pulsar-update.exe
