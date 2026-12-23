@@ -216,11 +216,11 @@ jobs:
         shell: bash
         run: |
           if [ -n "${{ matrix.rust_targets }}" ]; then
-            cargo build --release -p pulsar-setup --target "${{ matrix.rust_targets }}"
-            BIN="target/${{ matrix.rust_targets }}/release/pulsar-setup.exe"
+            cargo build --profile setup -p pulsar-setup --target "${{ matrix.rust_targets }}"
+            BIN="target/${{ matrix.rust_targets }}/setup/pulsar-setup.exe"
           else
-            cargo build --release -p pulsar-setup
-            BIN="target/release/pulsar-setup.exe"
+            cargo build --profile setup -p pulsar-setup
+            BIN="target/setup/pulsar-setup.exe"
           fi
           mkdir -p src-tauri/resources
           cp "$BIN" src-tauri/resources/pulsar-update.exe
@@ -421,7 +421,7 @@ jobs:
           echo "signatures:"; ls release-artifacts/*.sig 2>/dev/null || echo "  (none — check signing env)"
 
       # Branded bootstrapper (crates/pulsar-setup): a Discord-style single-window
-      # installer with the app EMBEDDED as a zip — offered alongside the NSIS
+      # installer with the app EMBEDDED as one xz stream (scripts/pack-setup.py) — offered alongside the NSIS
       # installer (which remains the updater's install vehicle). Payload mirrors
       # what NSIS installs: the app exe + the bundled resources tree.
       - name: Build branded setup (pulsar-setup, embedded payload)
@@ -442,15 +442,22 @@ jobs:
           cp src-tauri/resources/nefcon/arm64/nefconw.exe setup-payload/resources/nefcon/arm64/
           # usbip-win2 drivers for this arch + their licence (`pulsar.exe --usbip-setup` installs them).
           cp src-tauri/resources/usbip/* setup-payload/resources/usbip/
-          (cd setup-payload && 7z a -tzip ../setup-payload.zip . >/dev/null)
-          if [ -n "${{ matrix.rust_targets }}" ]; then
-            PULSAR_SETUP_PAYLOAD="$PWD/setup-payload.zip" cargo build --release -p pulsar-setup --target "${{ matrix.rust_targets }}"
-          else
-            PULSAR_SETUP_PAYLOAD="$PWD/setup-payload.zip" cargo build --release -p pulsar-setup
-          fi
           SARCH=x64
           case '${{ matrix.name }}' in windows-arm64) SARCH=arm64 ;; esac
-          cp "$TDIR/pulsar-setup.exe" "release-artifacts/Pulsar-Setup_${{ needs.prepare.outputs.version }}_${SARCH}.exe"
+          python -I scripts/pack-setup.test.py
+          python -I scripts/pack-setup.py "$SARCH" setup-payload setup-payload.bin
+          # cargo is a Windows program: give it a path it understands.
+          export PULSAR_SETUP_PAYLOAD="$(cygpath -m "$PWD/setup-payload.bin")"
+          if [ -n "${{ matrix.rust_targets }}" ]; then
+            cargo build --profile setup -p pulsar-setup --target "${{ matrix.rust_targets }}"
+          else
+            cargo build --profile setup -p pulsar-setup
+          fi
+          OUT="release-artifacts/Pulsar-Setup_${{ needs.prepare.outputs.version }}_${SARCH}.exe"
+          cp "${TDIR%/release}/setup/pulsar-setup.exe" "$OUT"
+          # The finished installer unpacks every file of its own package (the runner is x64, so
+          # it can not start the arm64 one).
+          if [ "$SARCH" = x64 ]; then "./$OUT" --check-payload; fi
           ls -la release-artifacts
 
       - uses: actions/upload-artifact@v4

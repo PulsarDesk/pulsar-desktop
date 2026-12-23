@@ -69,3 +69,11 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
+
+# pulsar-setup only (the installer, also shipped as resources/pulsar-update.exe): it draws one
+# small window and unpacks files, so size counts more than speed. 0.7 MB smaller than `release`.
+# Unwinding stays on here too: the install runs in a thread, and a panic there must not close the
+# window without a word.
+[profile.setup]
+inherits = "release"
+opt-level = "s"

@@ -3,6 +3,8 @@
 //! Modes:
 //!   (none)          branded UI install
 //!   /S, --silent    headless install/update into the registered (or default) dir
+//!   --check-payload unpack the embedded app package without writing anything; exit code 0 =
+//!                   every file is intact (CI runs it on the finished installer)
 //!   --uninstall     remove the install (branded confirm → progressless removal)
 //!   --updating <ver> --old-pid <pid> --app <exe>
 //!                   the in-app updater's progress window (the app runs the NSIS installer
@@ -22,6 +24,7 @@ mod firewall;
 mod i18n;
 mod install;
 mod mock;
+mod payload;
 mod ui;
 
 use std::path::PathBuf;
@@ -38,6 +41,17 @@ fn main() {
 	if has("/S") || has("--silent") {
 		// Headless: updater / scripted install. Exit code carries the outcome.
 		std::process::exit(match install::silent_install() {
+			Ok(()) => 0,
+			Err(e) => {
+				eprintln!("pulsar-setup: {e}");
+				1
+			}
+		});
+	}
+
+	if has("--check-payload") {
+		let r = payload::Payload::open(payload::embedded()).and_then(|p| p.unpack(None, |_, _| {}));
+		std::process::exit(match r {
 			Ok(()) => 0,
 			Err(e) => {
 				eprintln!("pulsar-setup: {e}");

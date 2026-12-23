@@ -5,13 +5,10 @@
 //! are `#[cfg(windows)]`; on other OSes they're no-ops so the crate compiles and
 //! the extract path stays locally testable.
 
-use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
-/// The embedded app payload (zip of pulsar.exe + resources/). CI sets
-/// `PULSAR_SETUP_PAYLOAD`; a dev build embeds an empty placeholder instead.
-static PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
+use crate::payload::{self, Payload};
 
 pub const APP_NAME: &str = "Pulsar";
 pub const UNINSTALL_EXE: &str = "pulsar-setup.exe";
@@ -33,7 +30,7 @@ pub enum Msg {
 }
 
 pub fn have_payload() -> bool {
-	!PAYLOAD.is_empty()
+	!payload::embedded().is_empty()
 }
 
 pub fn version() -> &'static str {
@@ -81,36 +78,15 @@ pub fn install(dir: &Path, desktop_shortcut: bool, drivers: bool, tx: &Sender<Ms
 		if !have_payload() {
 			return Err("this installer has no app package (development build)".into());
 		}
+		// Checked as a whole before anything on the PC changes: a damaged download must not leave
+		// a half-installed Pulsar behind.
+		let package = Payload::open(payload::embedded())?;
 		kill_running();
 		std::fs::create_dir_all(dir).map_err(|e| format!("could not create the folder: {e}"))?;
-
-		let mut zip =
-			zip::ZipArchive::new(Cursor::new(PAYLOAD)).map_err(|e| format!("package is corrupt: {e}"))?;
-		let total = zip.len();
-		let _ = tx.send(Msg::Total(total));
-		for i in 0..total {
-			let mut entry = zip.by_index(i).map_err(|e| format!("could not read the package: {e}"))?;
-			let Some(rel) = entry.enclosed_name() else { continue };
-			// zip 9: the stored name is a fallible decode; only used for progress/errors here.
-			let name = entry
-				.name()
-				.map(|n| n.into_owned())
-				.unwrap_or_else(|_| rel.display().to_string());
-			let out = dir.join(rel);
-			if entry.is_dir() {
-				std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-			} else {
-				if let Some(parent) = out.parent() {
-					std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-				}
-				let mut buf = Vec::with_capacity(entry.size() as usize);
-				entry
-					.read_to_end(&mut buf)
-					.map_err(|e| format!("{name}: {e}"))?;
-				std::fs::write(&out, &buf).map_err(|e| format!("{}: {e}", out.display()))?;
-			}
-			let _ = tx.send(Msg::Entry(i, name));
-		}
+		let _ = tx.send(Msg::Total(package.files.len()));
+		package.unpack(Some(dir), |i, name| {
+			let _ = tx.send(Msg::Entry(i, name.to_string()));
+		})?;
 
 		let _ = tx.send(Msg::Finishing);
 		// Copy THIS exe into the install dir as the uninstaller (registry points at it).

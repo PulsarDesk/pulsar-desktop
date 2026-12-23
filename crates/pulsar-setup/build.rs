@@ -1,5 +1,5 @@
-// Embeds the app payload zip. CI sets PULSAR_SETUP_PAYLOAD to the zip it
-// assembled from the built app (pulsar.exe + resources/); dev builds without the
+// Embeds the app payload. CI sets PULSAR_SETUP_PAYLOAD to the package that
+// scripts/pack-setup.py made of the built app (pulsar.exe + resources/); dev builds without the
 // env get a tiny placeholder so the crate always compiles (the UI then refuses
 // to install with a clear "no payload" error).
 //
@@ -13,14 +13,14 @@ fn main() {
 	// Windows: must start on a PC without the Visual C++ runtime (no VCRUNTIME140.dll import).
 	static_vcruntime::metabuild();
 	println!("cargo:rerun-if-env-changed=PULSAR_SETUP_PAYLOAD");
-	let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("payload.zip");
+	let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("payload.bin");
 	match env::var("PULSAR_SETUP_PAYLOAD") {
 		Ok(src) if !src.is_empty() => {
 			println!("cargo:rerun-if-changed={src}");
 			fs::copy(&src, &out).expect("PULSAR_SETUP_PAYLOAD copy failed");
 		}
 		_ => {
-			// Placeholder: an EMPTY file (not a valid zip) — runtime detects and refuses.
+			// Placeholder: an EMPTY file (not a valid package) — runtime detects and refuses.
 			fs::write(&out, b"").unwrap();
 		}
 	}

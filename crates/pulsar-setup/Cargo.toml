@@ -1,8 +1,8 @@
 # Pulsar Setup — branded Windows installer (Discord-style bootstrapper, NOT a wizard).
 #
 # One small exe: brand visuals + a progress bar. The app payload (pulsar.exe +
-# resources) is EMBEDDED as a zip at build time (`PULSAR_SETUP_PAYLOAD` env →
-# build.rs → include_bytes!), so the installer works fully offline. It installs
+# resources) is EMBEDDED at build time (packed by scripts/pack-setup.py, `PULSAR_SETUP_PAYLOAD`
+# env → build.rs → include_bytes!, src/payload.rs), so the installer works fully offline. It installs
 # per-user to %LOCALAPPDATA%\Programs\Pulsar (no UAC), writes the HKCU uninstall
 # registry entry + Start-Menu/Desktop shortcuts, copies itself as the uninstaller,
 # and launches the app. `--uninstall` reverses all of it; `/S`/`--silent` installs
@@ -32,7 +32,9 @@ path = "src/main.rs"
 # Windows-only): eframe 0.37 no longer pulls winit's Linux backends in via glutin-winit's
 # defaults, and winit refuses to compile with no backend. Both are no-ops on Windows.
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+# The embedded app package: one xz stream, checked by sha256 (src/payload.rs).
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "optimization"] }
+sha2.workspace = true
 # The window handle for the DWM rounded-corner request (the same 0.6 eframe uses).
 raw-window-handle = "0.6"
 # The EN / TR string catalogs (`lang/*.json`, see src/i18n.rs).
@@ -51,6 +53,10 @@ windows-sys = { version = "0.61", features = [
 	"Win32_UI_Shell",
 	"Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# The payload tests pack small packages of their own.
+lzma-rust2 = { version = "0.27", default-features = false, features = ["encoder"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
