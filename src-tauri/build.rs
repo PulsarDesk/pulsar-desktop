@@ -28,6 +28,7 @@ fn main() {
 	// the env var: `#[cfg]` here would be the BUILD host's OS. Untested on macOS hardware.
 	if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
 		println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+		link_clang_runtime();
 	}
 
 	// Windows: the app imports TaskDialogIndirect (dialogs), which only the Common-Controls v6
@@ -41,6 +42,19 @@ fn main() {
 		println!("cargo:rerun-if-changed={}", manifest.display());
 		println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
 		println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+	}
+}
+
+/// SDL3's `@available` checks call `__isPlatformVersionAtLeast`, which clang's runtime library has.
+/// rustc links with `-nodefaultlibs`, so clang does not add that library itself. Rust's std has the
+/// function too, but fat LTO (`[profile.release]`) drops it: only C code calls it.
+fn link_clang_runtime() {
+	let dir = std::process::Command::new("clang").arg("--print-runtime-dir").output();
+	let dir = dir.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+	let lib = dir.map(|d| std::path::Path::new(&d).join("libclang_rt.osx.a")).filter(|p| p.is_file());
+	match lib {
+		Some(p) => println!("cargo:rustc-link-arg={}", p.display()),
+		None => println!("cargo:warning=libclang_rt.osx.a not found: a release build may not link"),
 	}
 }
 
