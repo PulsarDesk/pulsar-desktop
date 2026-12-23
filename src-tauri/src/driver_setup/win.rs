@@ -575,20 +575,32 @@ fn devices(d: &Driver) -> Vec<String> {
 	ids
 }
 
+/// The devices of `d` without a driver, see [`plan::leftover`].
+fn leftovers(d: &Driver, official: bool) -> Vec<String> {
+	nodes(d)
+		.into_iter()
+		.filter(|(id, n)| plan::leftover(d.is_ours(id), official, driver_version(*n).is_some(), needs_restart(*n)))
+		.map(|n| n.0)
+		.collect()
+}
+
 fn facts(d: &'static Driver) -> Facts {
+	let official = official(d);
 	let mut f = Facts {
 		driver: d,
 		files: files::identify(d, &bundled(d)),
 		native: native_arch(),
 		build: build(),
 		boot: boot_disk(),
-		official: official(d),
+		official,
 		nodes: devices(d),
+		leftovers: leftovers(d, official),
 		marker: read_marker(d),
 		attached: None,
 		works: works(d),
 		other_pulsar: other_pulsar(),
 	};
+	f.nodes.retain(|n| !f.leftovers.contains(n));
 	f.attached = attached(d, f.our_node());
 	f
 }
@@ -885,6 +897,12 @@ fn install(f: &Facts) -> Outcome {
 	if let Err(e) = check(d, &staged.0) {
 		note!("{e}");
 		return Outcome::BadFiles;
+	}
+	// Before the driver comes: Windows would put it on these as well, and only one can work.
+	for id in &f.leftovers {
+		if let Err(e) = remove_node(d, id) {
+			note!("a device without a driver stays: {e}");
+		}
 	}
 	match install_checked(f, &staged.0) {
 		Ok(restart) => {

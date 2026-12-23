@@ -157,6 +157,10 @@ pub struct Facts {
 	pub official: bool,
 	/// Instance ids of this driver's devices on this PC, whoever made them.
 	pub nodes: Vec<String>,
+	/// Devices without any driver, left behind when an official product was removed next to ours.
+	/// Nothing can use them, so they are in the way of nobody but us: not in [`nodes`](Self::nodes),
+	/// and [`Setup::Install`] and [`Setup::Again`] take them away first.
+	pub leftovers: Vec<String>,
 	pub marker: Option<Marker>,
 	/// Pads plugged in; `None` when it does not answer.
 	pub attached: Option<usize>,
@@ -275,6 +279,12 @@ pub fn remove(f: &Facts) -> Remove {
 	Remove::All
 }
 
+/// A device nothing can use any more: another program's, without a driver. Not while its official
+/// product is installed (which can repair it), nor when Windows only waits for a restart.
+pub fn leftover(ours: bool, official: bool, has_driver: bool, needs_restart: bool) -> bool {
+	!ours && !official && !has_driver && !needs_restart
+}
+
 /// Whether an install works only after a restart. `filter`: Windows could not restart every USB
 /// hub to put the filter on it, because a program holds a USB device open (seen with ASUS
 /// Armoury Crate, 2026-11-11). `controller`: it could not start our host controller. `new`:
@@ -347,6 +357,7 @@ mod tests {
 			boot: BootDisk::Internal,
 			official: false,
 			nodes: vec![],
+			leftovers: vec![],
 			marker: None,
 			attached: None,
 			works: false,
@@ -595,10 +606,11 @@ mod tests {
 			assert_eq!(remove(&busy), Remove::Keep(Outcome::InUse));
 		}
 
-		/// Its uninstaller removes every ViGEmBus device and the package.
+		/// Its uninstaller removes the package and one ViGEmBus device: ours, and its own stays
+		/// behind without a driver (seen 2026-12-23).
 		#[test]
 		fn the_official_one_was_removed_later_and_took_ours() {
-			let f = with_ours(&[], false);
+			let f = Facts { leftovers: vec![OFFICIAL.into()], ..with_ours(&[], false) };
 			assert_eq!(setup(&f, false), Setup::Install);
 			assert_eq!(setup(&f, true), Setup::Install);
 		}
@@ -627,6 +639,16 @@ mod tests {
 			assert!(VIGEM.is_ours(OURS) && !VIGEM.is_ours(OFFICIAL));
 			assert!(older("1.16.115.0", "1.17") && !older("1.17.333.0", "1.17"));
 			assert!(!older("1.21.442.0", "1.17") && !older("10.1.0.0", "1.17"));
+		}
+	}
+
+	#[test]
+	fn only_a_dead_device_of_a_removed_product_is_a_leftover() {
+		assert!(leftover(false, false, false, false));
+		for (ours, official, has_driver, needs_restart) in
+			[(true, false, false, false), (false, true, false, false), (false, false, true, false), (false, false, false, true)]
+		{
+			assert!(!leftover(ours, official, has_driver, needs_restart));
 		}
 	}
 

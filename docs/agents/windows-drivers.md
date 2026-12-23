@@ -131,8 +131,9 @@ the result with the committed files. `.gitattributes` keeps git from changing a 
   list. One from an earlier Pulsar counts too: it stays, with its entry in that list.
 - The official installer run after ours: two devices, one of them works; both stay
   (`Driver::alone` is false). Removing then takes only our device and starts the other one.
-- The official uninstaller removes every ViGEmBus device, ours too. The row then offers the
-  repair, and the next setup installs ours again.
+- The official uninstaller, run while ours is there, removes the package and one device: ours. Its
+  own one stays behind without a driver (seen 2026-12-23). `Facts::leftovers` finds such dead
+  devices; the row offers the repair, and it (or the next setup) removes them and installs ours again.
 - An official ViGEmBus before 1.17 works, but its DualShock 4 has no PS button. Pulsar does not
   update it; the row says to install 1.22.0.
 - Windows does not say which programs use the bus. A pad that is plugged in blocks the removal;
