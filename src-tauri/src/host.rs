@@ -294,6 +294,13 @@ pub(crate) const CHOOSE_H264: &str = "Choose H.264 as the codec";
 /// The same for a host whose AV1 encoder did not start (the start of `host.av1Failed`).
 pub(crate) const AV1_FAILED: &str = "AV1 could not start on this host";
 
+/// The codec part of the stats line of a stream that is not in the codec the client `asked` for.
+/// The client looks for it (`play::decoder::host_moved`).
+pub(crate) fn other_codec_part(codec: pulsar_core::pipeline::VCodec, asked: pulsar_core::pipeline::VCodec) -> String {
+	let requested = crate::i18n::wire("stream.fpsRequested");
+	format!("{} ({requested} {})", handlers::vcodec_label(codec), handlers::vcodec_label(asked))
+}
+
 /// What the encoder that carries a stream does about a lost frame without a keyframe:
 /// `(reference-frame invalidation, intra refresh)`.
 #[cfg_attr(target_os = "macos", allow(dead_code))]

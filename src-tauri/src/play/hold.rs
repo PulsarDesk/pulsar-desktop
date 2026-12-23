@@ -879,6 +879,10 @@ pub(super) async fn hold_session(
 								super::decoder::host_failed(&app_ev, id, &cur_codec, label);
 							}
 							DataMsg::Stats(label) => {
+								// The host streams another codec than asked for: the decoder follows.
+								if let Some(to) = super::decoder::host_moved(&label, &cur_codec) {
+									super::decoder::follow_host(&app_ev, id, &cur_codec, to);
+								}
 								crate::hw_report::journal::note_client_host(&label);
 								// Mirror the host's ACTIVE encode summary into the native
 								// overlay ("hostenc <label>" stdin line) so it can show what's

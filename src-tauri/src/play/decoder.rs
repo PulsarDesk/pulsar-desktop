@@ -99,6 +99,40 @@ pub(super) fn host_gave_up(label: &str, cur: &str) -> bool {
 			|| (cur == "av1" && label.contains(crate::host::AV1_FAILED)))
 }
 
+/// The codec the host really streams although the session asked it for `cur`, when its stats line
+/// says so. A late line about another codec than `cur` counts for nothing.
+pub(crate) fn host_moved(label: &str, cur: &str) -> Option<&'static str> {
+	use pulsar_core::pipeline::VCodec;
+	let asked = VCodec::from_wire(cur)?;
+	let first = label.split(" · ").next()?;
+	[VCodec::H265, VCodec::H264, VCodec::Av1]
+		.into_iter()
+		.find(|&c| c != asked && first == crate::host::other_codec_part(c, asked))
+		.map(|c| c.wire_id())
+}
+
+/// Follow the host to `to`: the decoder here is still set up for `codec`. Once per codec and
+/// session, like [`host_failed`].
+pub(super) fn follow_host(app: &AppHandle, id: u64, codec: &str, to: &'static str) {
+	let (app, codec) = (app.clone(), codec.to_string());
+	tauri::async_runtime::spawn(async move {
+		let Some((codecs, _)) = known(&app, id).await else { return };
+		if codecs.iter().any(|c| c == to) && take_codec(&app, id, &codec) {
+			switch(&app, id, &codec, to.to_string(), true).await;
+		}
+	});
+}
+
+/// Take `codec` out of play `id`'s choice; false when it is gone already.
+fn take_codec(app: &AppHandle, id: u64, codec: &str) -> bool {
+	let state = app.state::<AppState>();
+	let mut plays = state.plays.lock().unwrap();
+	let Some(p) = plays.get_mut(&id) else { return false };
+	let had = p.codecs.len();
+	p.codecs.retain(|c| c != codec);
+	p.codecs.len() < had
+}
+
 /// Move play `id` off `codec`, which its host cannot encode (`label` = the host's error, shown when
 /// there is nothing to move to). Once per codec and session; other hosts still get asked for it.
 pub(super) fn host_failed(app: &AppHandle, id: u64, codec: &str, label: String) {
@@ -113,17 +147,8 @@ pub(super) fn host_failed(app: &AppHandle, id: u64, codec: &str, label: String) 
 
 async fn host_fall_back(app: &AppHandle, id: u64, codec: &str, label: &str) -> bool {
 	let Some((codecs, decoders)) = known(app, id).await else { return false };
-	let state = app.state::<AppState>();
 	let Some(next) = host_fallback_codec(label, codec, &codecs, &hw_codecs(&decoders)) else { return false };
-	{
-		let mut plays = state.plays.lock().unwrap();
-		let Some(p) = plays.get_mut(&id) else { return false };
-		if !p.codecs.iter().any(|c| c == codec) {
-			return false;
-		}
-		p.codecs.retain(|c| c != codec);
-	}
-	switch(app, id, codec, next, true).await
+	take_codec(app, id, codec) && switch(app, id, codec, next, true).await
 }
 
 /// The codec to ask the host for instead of `failed`: H.264 where it says so, else the automatic

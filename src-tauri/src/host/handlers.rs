@@ -3237,9 +3237,10 @@ pub(super) fn make_on_stream(
 				req.encoder.clone()
 			};
 			let validated = super::linux_encoders(crate::process::validated_gst_encoders());
-			let (genc, gcodec) = crate::process::pick_gst(&validated, &enc_pref, &req.codec)
+			let ask = codec_to_stream(&req.codec, &req.decode_codecs, |c| validated.iter().any(|(_, have)| have.contains(&c)));
+			let (genc, gcodec) = crate::process::pick_gst(&validated, &enc_pref, &ask)
 				.unwrap_or((pipeline::gst::GstEncoder::X264, pipeline::VCodec::H264));
-			if codec_from_str(&req.codec) == pipeline::VCodec::Av1 && gcodec != pipeline::VCodec::Av1 {
+			if codec_from_str(&ask) == pipeline::VCodec::Av1 && gcodec != pipeline::VCodec::Av1 {
 				// The client's decoder is set up for AV1 and no encoder here has it (any more):
 				// another codec would stay black. Its next connection gets caps without AV1.
 				cap_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3249,7 +3250,7 @@ pub(super) fn make_on_stream(
 				super::linux_av1::report(&stats_out, &app_h, &peer, sid, crate::i18n::wire("host.av1Failed").to_string());
 				return;
 			}
-			if let Some(msg) = other_codec_error(&req.codec, &req.decode_codecs, (!validated.is_empty()).then_some(gcodec)) {
+			if let Some(msg) = other_codec_error(&ask, &req.decode_codecs, (!validated.is_empty()).then_some(gcodec)) {
 				cap_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 				if let Some(old) = cap_slot.lock().unwrap().take() {
 					tokio::spawn(old.stop());
@@ -3287,7 +3288,7 @@ pub(super) fn make_on_stream(
 			};
 			let wl_label = format!(
 				"{} · {} · — · {} · {} {}",
-				vcodec_label(gcodec),
+				codec_part(gcodec, &req.codec),
 				gst_family.unwrap_or(genc).label(),
 				fps_part,
 				(bitrate as f32 / 1000.0).round() as u32,
@@ -3366,7 +3367,7 @@ pub(super) fn make_on_stream(
 			// The stats line once the SDK encoder took the stream (the one above names the gst pick).
 			let sdk_label = format!(
 				"{} · {} · — · {} · {} {}",
-				vcodec_label(gcodec),
+				codec_part(gcodec, &req.codec),
 				HwEncoder::Nvenc.label(),
 				fps_part,
 				(bitrate as f32 / 1000.0).round() as u32,
@@ -3940,16 +3941,42 @@ pub(super) fn make_on_stream(
 		// The codec the client set its decoder up for (its SDP is written before this request, so
 		// it cannot follow another one): an encoder pick that lacks it — "software" while HEVC was
 		// negotiated, on a host whose software encoder is H.264 only — gives way to one that has it.
-		let want = pipeline::VCodec::from_wire(&req.codec);
+		// A codec nothing here encodes gives way to one that both sides have (`codec_to_stream`).
+		#[cfg(any(windows, target_os = "macos"))]
+		let skip = {
+			#[allow(unused_mut)]
+			let mut skip = vec![HwEncoder::Vulkan, HwEncoder::Vaapi];
+			#[cfg(windows)]
+			if native_stalled || !nvenc_told.load(std::sync::atomic::Ordering::SeqCst) {
+				skip.push(HwEncoder::Nvenc);
+			}
+			skip
+		};
+		let ask = codec_to_stream(&req.codec, &req.decode_codecs, |c| {
+			#[cfg(any(windows, target_os = "macos"))]
+			let e = crate::process::encoder_for_codec(&ffmpeg, encoder, c, &cfg.vaapi_device, &skip);
+			#[cfg(target_os = "linux")]
+			let e = encoder;
+			#[cfg(target_os = "linux")]
+			if !cfg!(feature = "libav")
+				&& super::linux_encoders(crate::process::validated_gst_encoders()).iter().any(|(_, have)| have.contains(&c))
+			{
+				return true;
+			}
+			// ffmpeg on Linux: no AV1 (see `av1_wanted` below), and on the CPU only H.264.
+			#[cfg(target_os = "linux")]
+			if !cfg!(feature = "libav") && (c == pipeline::VCodec::Av1 || (e == HwEncoder::Software && c != pipeline::VCodec::H264)) {
+				return false;
+			}
+			crate::process::validated_codecs(&ffmpeg, e, &cfg.vaapi_device).contains(&c)
+		});
+		if ask != req.codec {
+			tracing::warn!(asked = %req.codec, codec = %ask, "no encoder here has the requested codec, streaming another one");
+		}
+		let want = pipeline::VCodec::from_wire(&ask);
 		#[cfg(any(windows, target_os = "macos"))]
 		let encoder = match want {
 			Some(w) => {
-				#[allow(unused_mut)]
-				let mut skip = vec![HwEncoder::Vulkan, HwEncoder::Vaapi];
-				#[cfg(windows)]
-				if native_stalled || !nvenc_told.load(std::sync::atomic::Ordering::SeqCst) {
-					skip.push(HwEncoder::Nvenc);
-				}
 				let e = crate::process::encoder_for_codec(&ffmpeg, encoder, w, &cfg.vaapi_device, &skip);
 				if e != encoder {
 					tracing::info!(picked = ?encoder, encoder = ?e, codec = ?w, "the picked encoder lacks the negotiated codec");
@@ -3964,7 +3991,7 @@ pub(super) fn make_on_stream(
 		let codec = crate::process::resolve_codec_validated(
 			&ffmpeg,
 			encoder,
-			codec_from_str(&req.codec),
+			codec_from_str(&ask),
 			&cfg.vaapi_device,
 		);
 		// Clamp to what the CLIENT can decode (its startup probe travels in the
@@ -4038,7 +4065,7 @@ pub(super) fn make_on_stream(
 			} else {
 				Vec::new()
 			};
-			let picked = crate::process::pick_gst(&hw, &enc_pref, &req.codec);
+			let picked = crate::process::pick_gst(&hw, &enc_pref, &ask);
 			let av1_wanted = want == Some(pipeline::VCodec::Av1);
 			if !libav_engine && av1_wanted && picked.is_none_or(|(_, c)| c != pipeline::VCodec::Av1) {
 				super::linux_av1::report(&stats_out, &app_h, &peer, sid, crate::i18n::wire("host.av1Failed").to_string());
@@ -4054,7 +4081,7 @@ pub(super) fn make_on_stream(
 			// No encoder here has the negotiated codec any more, and an installed ffmpeg has none in
 			// hardware either: the client moves on by this error.
 			if let Some((_, got)) = picked.filter(|_| !libav_engine) {
-				if let Some(msg) = other_codec_error(&req.codec, &req.decode_codecs, Some(got)).filter(|_| !want.is_some_and(&ff_hw)) {
+				if let Some(msg) = other_codec_error(&ask, &req.decode_codecs, Some(got)).filter(|_| !want.is_some_and(&ff_hw)) {
 					super::linux_av1::report(&stats_out, &app_h, &peer, sid, msg);
 					return;
 				}
@@ -4192,7 +4219,7 @@ pub(super) fn make_on_stream(
 						let label = |family: &str| {
 							format!(
 								"{} · {}{} · {} · {} · {} {}",
-								vcodec_label(gcodec),
+								codec_part(gcodec, &req.codec),
 								family,
 								if kms { " (KMS)" } else { "" },
 								res_part,
@@ -4971,7 +4998,7 @@ pub(super) fn make_on_stream(
 		// (`CaptureStats::yuv444`), in the reporter below (the ffmpeg chain is always 4:2:0).
 		let base_label = format!(
 			"{} · {} · {} · {} · {} {}",
-			vcodec_label(codec),
+			codec_part(codec, &req.codec),
 			label_encoder.label(),
 			res_part,
 			fps_part,
@@ -5286,7 +5313,7 @@ pub(super) fn make_on_stream(
 			};
 			let stats_settle = stats_out.clone();
 			let label_settle = live_label.clone();
-			let codec_lbl = vcodec_label(codec);
+			let codec_lbl = codec_part(codec, &req.codec);
 			let res_settle = res_part.clone();
 			let fps_settle = fps_part.clone();
 			let mbit_settle = (eff_bitrate as f32 / 1000.0).round() as u32;
@@ -5709,8 +5736,77 @@ mod no_encoder_message_tests {
 	}
 }
 
+/// The codec to stream for a request that names `asked`: itself while an encoder here has it
+/// (`can`), else HEVC, then H.264, whichever the client decodes and an encoder has. A client that
+/// does not list its decoders gets H.264. `asked` again when nothing fits: the stream then ends in
+/// one clear error. The stats line names the change ([`codec_part`]) and the client follows it.
+fn codec_to_stream(asked: &str, client_decodes: &[String], can: impl Fn(pipeline::VCodec) -> bool) -> String {
+	use pipeline::VCodec::{H264, H265};
+	let Some(want) = pipeline::VCodec::from_wire(asked).filter(|w| !can(*w)) else {
+		return asked.to_string();
+	};
+	let decodes = |c| match client_decodes {
+		[] => c == H264,
+		list => list.iter().any(|x| pipeline::VCodec::from_wire(x) == Some(c)),
+	};
+	let other = [H265, H264].into_iter().find(|&c| c != want && decodes(c) && can(c));
+	other.map_or(asked, |c| c.wire_id()).to_string()
+}
+
+/// The codec part of the stats line: `H.265`, or `H.265 (requested AV1)` when the stream is not in
+/// the codec the client asked for.
+fn codec_part(codec: pipeline::VCodec, asked: &str) -> String {
+	match pipeline::VCodec::from_wire(asked) {
+		Some(a) if a != codec => super::other_codec_part(codec, a),
+		_ => vcodec_label(codec).to_string(),
+	}
+}
+
+#[cfg(test)]
+mod codec_to_stream_tests {
+	use super::{codec_part, codec_to_stream, pipeline::VCodec};
+
+	fn set(v: &[&str]) -> Vec<String> {
+		v.iter().map(|s| s.to_string()).collect()
+	}
+
+	#[test]
+	fn a_codec_no_encoder_has_gives_way_to_one_both_sides_have() {
+		let all = set(&["h264", "h265", "av1"]);
+		let nvenc = |c| c != VCodec::Av1; // RTX 30: no AV1 encoder
+		assert_eq!(codec_to_stream("av1", &all, nvenc), "h265");
+		assert_eq!(codec_to_stream("av1", &set(&["h264", "av1"]), nvenc), "h264");
+		assert_eq!(codec_to_stream("av1", &[], nvenc), "h264", "decoders unknown: the safe one");
+		assert_eq!(codec_to_stream("h265", &all, |c| c == VCodec::H264), "h264");
+		// Never a codec the client does not decode or nothing here encodes.
+		assert_eq!(codec_to_stream("av1", &set(&["av1"]), nvenc), "av1");
+		assert_eq!(codec_to_stream("av1", &all, |_| false), "av1");
+		// What works stays, and so does a name this version does not know.
+		assert_eq!(codec_to_stream("av1", &all, |_| true), "av1");
+		assert_eq!(codec_to_stream("auto", &all, nvenc), "auto");
+	}
+
+	#[test]
+	fn a_live_switch_to_a_missing_codec_is_followed_by_the_client() {
+		let all = set(&["h264", "h265", "av1"]);
+		let nvenc = |c| c != VCodec::Av1;
+		// One session: H.264, then AV1 picked, then the client follows to what really streams.
+		let line = |asked: &str| {
+			let codec = VCodec::from_wire(&codec_to_stream(asked, &all, nvenc)).unwrap();
+			format!("{} · NVIDIA NVENC · 1080p · 60fps · 15 Mbit target", codec_part(codec, asked))
+		};
+		assert_eq!(crate::play::decoder::host_moved(&line("h264"), "h264"), None);
+		assert!(line("av1").starts_with("H.265 (requested AV1) · "), "{}", line("av1"));
+		assert_eq!(crate::play::decoder::host_moved(&line("av1"), "av1"), Some("h265"));
+		assert_eq!(crate::play::decoder::host_moved(&line("h265"), "h265"), None);
+		// Late lines of the stream before a switch move nothing.
+		assert_eq!(crate::play::decoder::host_moved(&line("h264"), "av1"), None);
+		assert_eq!(crate::play::decoder::host_moved(&line("av1"), "h265"), None);
+	}
+}
+
 /// Short human label for a codec (stats panel strings).
-fn vcodec_label(c: pipeline::VCodec) -> &'static str {
+pub(super) fn vcodec_label(c: pipeline::VCodec) -> &'static str {
 	match c {
 		pipeline::VCodec::H265 => "H.265",
 		pipeline::VCodec::Av1 => "AV1",
