@@ -3,8 +3,8 @@
 	// per-feature Auto / On / Off, automatic feature shedding on a weak Bluetooth
 	// link, and the advanced jitter buffer. Every change is saved locally and pushed to Rust
 	// (`set_ds5_settings`), which applies it live to running pads.
-	import { onMount } from 'svelte';
 	import { api } from '#lib/api.js';
+	import DriverRow from '#lib/DriverRow.svelte';
 	import { t } from '#lib/i18n.svelte.js';
 	import { ui, saveUi, DS5_FEATURES, ds5ModeSelected, type Ds5Mode } from '#lib/settings.svelte.js';
 	import type { Action } from 'svelte/action';
@@ -19,26 +19,6 @@
 	];
 
 	let advanced = $state(false);
-
-	// The driver a host PC needs to show a remote player's DualSense as a real one (Windows
-	// only). The row appears only when it does not work; `outcome` is how a repair ended.
-	let driver = $state<{ state: 'ok' | 'repair' | 'blocked'; reason: string | null } | null>(null);
-	let outcome = $state<string | null>(null);
-	let repairing = $state(false);
-
-	async function checkDriver() {
-		driver = await api.usbipDriverStatus().catch(() => null);
-	}
-	onMount(checkDriver);
-
-	async function repairDriver() {
-		if (repairing) return;
-		repairing = true;
-		outcome = null;
-		outcome = await api.usbipDriverRepair().catch(() => 'failed');
-		await checkDriver();
-		repairing = false;
-	}
 
 	function push() {
 		saveUi();
@@ -79,29 +59,7 @@
 		>
 	</div>
 
-	{#if (driver && driver.state !== 'ok') || outcome}
-		<div class="row">
-			<div class="txt">
-				<b>{t('usbip.title')}</b>
-				<span role="status"
-					>{repairing
-						? t('usbip.busy')
-						: t(
-								outcome
-									? `usbip.out.${outcome}`
-									: driver?.reason
-										? `usbip.out.${driver.reason}`
-										: 'usbip.missing'
-							)}</span
-				>
-			</div>
-			{#if driver?.state === 'repair'}
-				<button class="btn btn-ghost" use:navItem disabled={repairing} onclick={repairDriver}
-					>{t('usbip.repair')}</button
-				>
-			{/if}
-		</div>
-	{/if}
+	<DriverRow driver="usbip" {navItem} />
 
 	<div class="body" class:off={!ui.ds5.enabled}>
 		<p class="hint">{t('ds5.modesHint')}</p>

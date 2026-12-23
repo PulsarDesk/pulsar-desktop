@@ -21,10 +21,10 @@ pub enum Msg {
 	Entry(usize, String),
 	/// Post-extract bookkeeping stage (shortcuts / registry / uninstaller copy).
 	Finishing,
-	/// The virtual DualSense driver is being installed (behind the UAC prompt).
+	/// The virtual controllers' drivers are being installed (behind the UAC prompt).
 	Driver,
-	/// It is not (fully) there; what to tell the user (`drivers::Note`).
-	DriverNote(crate::drivers::Note),
+	/// What to tell the user about those that are not (fully) there.
+	DriverNotes(Vec<crate::drivers::Note>),
 	Done,
 	Err(String),
 }
@@ -70,8 +70,8 @@ pub fn default_install_dir() -> PathBuf {
 
 /// The full install: stop a running Pulsar, extract the payload, copy this exe in
 /// as the uninstaller, write shortcuts + the uninstall registry entry. With `drivers`
-/// (the interactive install only), also set up the usbip-win2 driver when there is none
-/// (never fatal, see drivers.rs) and the firewall rules (firewall.rs), both behind one UAC
+/// (the interactive install only), also set up the virtual controllers' drivers when there are
+/// none (never fatal, see drivers.rs) and the firewall rules (firewall.rs), both behind one UAC
 /// prompt. Blocking — run on a worker thread.
 pub fn install(dir: &Path, desktop_shortcut: bool, drivers: bool, tx: &Sender<Msg>) {
 	let r = (|| -> Result<(), String> {
@@ -98,32 +98,21 @@ pub fn install(dir: &Path, desktop_shortcut: bool, drivers: bool, tx: &Sender<Ms
 		}
 		write_shortcuts(dir, desktop_shortcut);
 		write_uninstall_registry(dir);
-		crate::drivers::delete_old_installer(dir);
+		crate::drivers::delete_old_files(dir);
 		if drivers {
-			// One UAC prompt for the driver and the firewall rules together (the rules save one
+			// One UAC prompt for the drivers and the firewall rules together (the rules save one
 			// Windows prompt per program on first use). Interactive install only: a silent
 			// update must not prompt, and it keeps the rules (same paths).
 			let mut flags = Vec::new();
 			if !crate::firewall::rules_present(dir) {
-				flags.push("--firewall-setup");
+				flags.push("--firewall-setup".to_string());
 			}
-			let driver = match crate::drivers::setup_needed(dir) {
-				Ok(needed) => needed,
-				Err(note) => {
-					let _ = tx.send(Msg::DriverNote(note));
-					false
-				}
-			};
-			if driver {
-				flags.push(crate::drivers::SETUP);
+			let (needed, mut notes) = crate::drivers::setup_needed(dir);
+			if !needed.is_empty() {
 				let _ = tx.send(Msg::Driver);
 			}
-			if !flags.is_empty() {
-				let code = crate::firewall::run_elevated(dir, &flags);
-				if let Some(note) = driver.then(|| crate::drivers::setup_outcome(dir, code)).flatten() {
-					let _ = tx.send(Msg::DriverNote(note));
-				}
-			}
+			notes.extend(crate::drivers::run(dir, flags, &needed, false));
+			let _ = tx.send(Msg::DriverNotes(notes));
 		}
 		Ok(())
 	})();
@@ -159,21 +148,17 @@ pub fn silent_install() -> Result<(), String> {
 
 /// Remove the app: kill it, delete shortcuts + the registry entry, then delete the
 /// install dir via a detached `cmd` (this exe LIVES in that dir, so it can't remove
-/// itself while running — the shell does it after we exit). With `driver` (the user ticked
-/// it), also the usbip-win2 driver Pulsar installed. Blocking; what to tell about the driver.
-pub fn uninstall(driver: bool) -> Option<crate::drivers::Note> {
+/// itself while running — the shell does it after we exit). `drivers`: those the
+/// user ticked, installed by Pulsar. Blocking; what to tell about them.
+pub fn uninstall(drivers: &[crate::drivers::Driver]) -> Vec<crate::drivers::Note> {
 	let dir = installed_dir();
 	kill_running();
 	// Our firewall rules go with the app (elevated; declined → they stay, harmless).
 	let mut flags = Vec::new();
 	if crate::firewall::rules_present(&dir) {
-		flags.push("--firewall-remove");
+		flags.push("--firewall-remove".to_string());
 	}
-	if driver {
-		flags.push(crate::drivers::REMOVE);
-	}
-	let code = if flags.is_empty() { 0 } else { crate::firewall::run_elevated(&dir, &flags) };
-	let note = driver.then(|| crate::drivers::remove_note(code)).flatten();
+	let notes = crate::drivers::run(&dir, flags, drivers, true);
 	remove_shortcuts();
 	remove_uninstall_registry();
 	#[cfg(windows)]
@@ -196,7 +181,7 @@ pub fn uninstall(driver: bool) -> Option<crate::drivers::Note> {
 	{
 		let _ = std::fs::remove_dir_all(&dir);
 	}
-	note
+	notes
 }
 
 /// The install an uninstall removes: the registered one, else the folder of this exe.
@@ -568,10 +553,28 @@ pub fn registered_version() -> Option<String> {
 /// A string value of this app's uninstall registry entry (None if absent or empty).
 fn registry_value(name: &str) -> Option<String> {
 	#[cfg(windows)]
+	{
+		read_value(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, UNINSTALL_KEY, name)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = name;
+		None
+	}
+}
+
+/// A text value below HKEY_LOCAL_MACHINE.
+#[cfg(windows)]
+pub fn machine_value(key: &str, name: &str) -> Option<String> {
+	read_value(windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, key, name)
+}
+
+#[cfg(windows)]
+fn read_value(root: windows_sys::Win32::System::Registry::HKEY, key: &str, name: &str) -> Option<String> {
+	use windows_sys::Win32::System::Registry::*;
 	unsafe {
-		use windows_sys::Win32::System::Registry::*;
 		let mut h: HKEY = std::ptr::null_mut();
-		if RegOpenKeyExW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr(), 0, KEY_READ, &mut h) != 0 {
+		if RegOpenKeyExW(root, wide(key).as_ptr(), 0, KEY_READ, &mut h) != 0 {
 			return None;
 		}
 		let mut buf = [0u16; 1024];
@@ -592,11 +595,6 @@ fn registry_value(name: &str) -> Option<String> {
 		let n = (len as usize / 2).saturating_sub(1);
 		let s = String::from_utf16_lossy(&buf[..n]);
 		(!s.is_empty()).then_some(s)
-	}
-	#[cfg(not(windows))]
-	{
-		let _ = name;
-		None
 	}
 }
 

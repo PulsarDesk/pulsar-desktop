@@ -8,11 +8,9 @@
 # and launches the app. `--uninstall` reverses all of it; `/S`/`--silent` installs
 # headlessly (updater / scripted installs).
 #
-# The kernel drivers (Interception/ViGEmBus) are NOT installed here — they need
-# admin + reboot. The app itself elevates at runtime (request_admin); a client-only
-# user never pays the UAC prompt for them. Exception: usbip-win2 (the host's virtual
-# DualSense) — the interactive install lets `pulsar.exe --usbip-setup` install its two
-# signed drivers behind the firewall rules' UAC prompt when there is none (src/drivers.rs).
+# The drivers for a host's virtual controllers (ViGEmBus, usbip-win2) are installed by
+# `pulsar.exe --vigem-setup --usbip-setup` in the interactive install, behind the firewall
+# rules' UAC prompt, when there are none (src/drivers.rs). Interception is NOT installed here.
 # Declining it never fails the install, and the headless `/S` path never prompts.
 [package]
 name = "pulsar-setup"

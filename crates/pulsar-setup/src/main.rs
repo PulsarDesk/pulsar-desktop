@@ -82,10 +82,10 @@ fn main() {
 		update: has("--mock-update"),
 		running: has("--mock-running"),
 		no_payload: has("--mock-no-payload"),
-		driver_note: args
+		driver_code: args
 			.iter()
 			.find_map(|a| a.strip_prefix("--mock-driver="))
-			.and_then(|c| drivers::note(c.parse().ok()?)),
+			.and_then(|c| c.parse().ok()),
 		driver_removable: has("--mock-driver-removable"),
 		at: args.iter().find_map(|a| a.strip_prefix("--mock-at=")).and_then(mock::At::parse),
 	});
@@ -321,16 +321,16 @@ struct SetupApp {
 	done_entries: usize,
 	current: String,
 	finishing: bool,
-	/// The virtual DualSense driver is being installed (after the shortcuts/registry stage).
+	/// The virtual controllers' drivers are being installed (after the shortcuts/registry stage).
 	driver: bool,
-	/// What to tell about that driver on the last screen.
-	driver_note: Option<drivers::Note>,
-	/// Uninstall: the driver can go too (Pulsar installed it, nothing else uses it). Filled in
-	/// by a check in the background; `remove_driver` is the user's choice, off by default.
-	driver_removable: bool,
-	remove_driver: bool,
-	removable_rx: Option<Receiver<bool>>,
-	uninstall_rx: Option<Receiver<Option<drivers::Note>>>,
+	/// What to tell about them on the last screen.
+	driver_notes: Vec<drivers::Note>,
+	/// Uninstall: the drivers that can go too (Pulsar installed them, nothing else is known to
+	/// use them), each with the user's choice, off by default. Filled in by a check in the
+	/// background.
+	removable: Vec<(drivers::Driver, bool)>,
+	removable_rx: Option<Receiver<Vec<drivers::Driver>>>,
+	uninstall_rx: Option<Receiver<Vec<drivers::Note>>>,
 	rx: Option<Receiver<install::Msg>>,
 	wv2: Option<Wv2>,
 	wv2_rx: Option<Receiver<Result<(), String>>>,
@@ -413,9 +413,11 @@ impl SetupApp {
 			current: String::new(),
 			finishing: false,
 			driver: false,
-			driver_note: mock.and_then(|m| m.driver_note),
-			driver_removable: mock.is_some_and(|m| m.driver_removable),
-			remove_driver: false,
+			driver_notes: mock.map(mock::Mock::notes).unwrap_or_default(),
+			removable: match mock {
+				Some(m) if m.driver_removable => drivers::ALL.iter().map(|&d| (d, false)).collect(),
+				_ => Vec::new(),
+			},
 			removable_rx: None,
 			uninstall_rx: None,
 			rx: None,
@@ -490,7 +492,7 @@ impl SetupApp {
 		self.phase = Phase::Installing;
 		(self.total, self.done_entries, self.finishing, self.driver, self.copied) = (0, 0, false, false, false);
 		self.current.clear();
-		self.driver_note = self.mock.and_then(|m| m.driver_note);
+		self.driver_notes = self.mock.map(mock::Mock::notes).unwrap_or_default();
 		let dir = self.dir.clone();
 		let desktop = self.desktop_shortcut;
 		if let Some(m) = self.mock {
@@ -525,7 +527,7 @@ impl SetupApp {
 					}
 					install::Msg::Finishing => self.finishing = true,
 					install::Msg::Driver => self.driver = true,
-					install::Msg::DriverNote(n) => self.driver_note = Some(n),
+					install::Msg::DriverNotes(n) => self.driver_notes = n,
 					install::Msg::Done => {
 						let missing = match self.mock {
 							Some(m) => m.no_webview2,
@@ -539,11 +541,11 @@ impl SetupApp {
 			}
 		}
 		if let Some(Ok(r)) = self.removable_rx.as_ref().map(|rx| rx.try_recv()) {
-			self.driver_removable = r;
+			self.removable = r.into_iter().map(|d| (d, false)).collect();
 			self.removable_rx = None;
 		}
 		if let Some(Ok(note)) = self.uninstall_rx.as_ref().map(|rx| rx.try_recv()) {
-			self.driver_note = note;
+			self.driver_notes = note;
 			self.uninstall_rx = None;
 			self.phase = Phase::Uninstalled;
 		}
@@ -597,13 +599,13 @@ impl SetupApp {
 					self.phase = Phase::Uninstalled;
 					return;
 				}
-				// On a thread: removing the driver can take a while.
-				let driver = self.driver_removable && self.remove_driver;
+				// On a thread: removing a driver can take a while.
+				let chosen: Vec<_> = self.removable.iter().filter(|d| d.1).map(|d| d.0).collect();
 				let (tx, rx) = std::sync::mpsc::channel();
 				self.uninstall_rx = Some(rx);
 				self.phase = Phase::Uninstalling;
 				std::thread::spawn(move || {
-					let _ = tx.send(install::uninstall(driver));
+					let _ = tx.send(install::uninstall(&chosen));
 				});
 			}
 		}
@@ -667,10 +669,11 @@ struct Screen<'a> {
 	closable: bool,
 }
 
-/// What happened to the virtual DualSense driver, in plain words.
-fn driver_banner(p: &egui::Painter, top_left: Pos2, width: f32, t: &Tok, (key, code): drivers::Note) {
-	let text = i18n::t(key).replace("{code}", &code.to_string());
-	ui::banner(p, top_left, width, t, Tone::Info, Icon::Info, None, &text);
+/// What happened to the drivers, in plain words.
+fn driver_banner(p: &egui::Painter, top_left: Pos2, width: f32, t: &Tok, notes: &[drivers::Note]) {
+	if let Some(text) = drivers::text(notes) {
+		ui::banner(p, top_left, width, t, Tone::Info, Icon::Info, None, &text);
+	}
 }
 
 enum Pill {
@@ -1020,9 +1023,7 @@ impl SetupApp {
 							i18n::t(if self.desktop_shortcut { "done.shortcutBoth" } else { "done.shortcutStart" });
 						y += ok(&p, y, shortcuts, None) + 7.0;
 						y += ok(&p, y, i18n::t("done.registration"), None);
-						if let Some(n) = self.driver_note {
-							driver_banner(&p, at(PAD, y + 10.0), bw, t, n);
-						}
+						driver_banner(&p, at(PAD, y + 10.0), bw, t, &self.driver_notes);
 					}
 					Some(w) => {
 						y += ok(&p, y, &i18n::t("done.installed").replace("{ver}", ver), None) + gap;
@@ -1108,22 +1109,18 @@ impl SetupApp {
 				y += rm(&p, y, i18n::t("done.appFiles"), Some(("  %LOCALAPPDATA%\\Programs\\Pulsar", ui::mono(11.0)))) + 7.0;
 				y += rm(&p, y, i18n::t("uninstall.shortcuts"), None) + 7.0;
 				y += rm(&p, y, i18n::t("done.registration"), None) + 12.0;
-				if self.driver_removable {
-					let (_, clicked) =
-						ui::checkbox(ui, at(PAD, y), t, i18n::t("uninstall.driver"), self.remove_driver, ui.scope_id().with("driver"));
-					if clicked {
-						self.remove_driver = !self.remove_driver;
-					}
+				for (d, chosen) in &mut self.removable {
+					let (h, clicked) = ui::checkbox(ui, at(PAD, y), t, d.remove_label(), *chosen, ui.scope_id().with(d.id()));
+					y += h + 5.0;
+					*chosen ^= clicked;
 				}
 			}
 			Phase::Uninstalling => {
-				let hint = if self.remove_driver { "uninstalling.driver" } else { "installing.approveAdmin" };
+				let hint = if self.removable.iter().any(|d| d.1) { "uninstalling.driver" } else { "installing.approveAdmin" };
 				ui::draw_job(&p, at(PAD, y), ui::text_job(i18n::t(hint), ui::regular(13.0), t.muted, 19.0, bw, 0, false));
 			}
 			Phase::Uninstalled => {
-				if let Some(n) = self.driver_note {
-					driver_banner(&p, at(PAD, y + 36.0), bw, t, n);
-				}
+				driver_banner(&p, at(PAD, y + 36.0), bw, t, &self.driver_notes);
 				ui::list_row(
 					&p,
 					at(PAD, y),

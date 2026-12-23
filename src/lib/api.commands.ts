@@ -99,12 +99,13 @@ export const api = {
 	 * switch applies from the next connection. */
 	setDs5Settings: (settings: Ds5Settings) =>
 		invoke<void>('set_ds5_settings', { settings }),
-	/** Can this PC show remote players' DualSense as a real one? (Windows: the virtual USB
-	 * driver; `ok` everywhere else.) `reason` is a `usbip.out.*` key when a repair can't help. */
-	usbipDriverStatus: () =>
-		invoke<{ state: 'ok' | 'repair' | 'blocked'; reason: string | null }>('usbip_driver_status'),
-	/** Install or repair that driver (UAC prompt when needed); how it ended, a `usbip.out.*` key. */
-	usbipDriverRepair: () => invoke<string>('usbip_driver_repair'),
+	/** Does a driver for virtual controllers work on this PC: `usbip` (DualSense), `vigem` (Xbox
+	 * 360, DualShock 4)? `ok` everywhere but on Windows. `reason`: the text key that says why a
+	 * repair can't help. */
+	driverStatus: (driver: string) =>
+		invoke<{ state: 'ok' | 'repair' | 'blocked'; reason: string | null }>('driver_status', { driver }),
+	/** Install or repair that driver (UAC prompt when needed); the text key of how it ended. */
+	driverRepair: (driver: string) => invoke<string | null>('driver_repair', { driver }),
 	/** Pulsar's own volume (0-100) over everything it plays here: session, call, ringtone and a
 	 *  DualSense's headphones. Applied at once; running renderers follow. */
 	setMasterVolume: (level: number) => invoke<void>('set_master_volume', { level }),

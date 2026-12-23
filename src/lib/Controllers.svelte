@@ -5,6 +5,7 @@
 	// state, so the user can see which controllers are available to forward.
 	import { onMount, onDestroy } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
+	import DriverRow from '#lib/DriverRow.svelte';
 	import Ds5Settings from '#lib/Ds5Settings.svelte';
 	import { api } from '#lib/api.js';
 	import type { ControllerInfo } from '#lib/types.js';
@@ -278,6 +279,7 @@
 			</ul>
 		{/if}
 		{#if !only}
+			<DriverRow driver="vigem" {navItem} />
 			<Ds5Settings {navItem} />
 			<p class="both-modes">{t('controllers.bothModes')}</p>
 		{/if}

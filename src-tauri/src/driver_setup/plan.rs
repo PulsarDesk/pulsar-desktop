@@ -1,25 +1,11 @@
-//! What to do about the usbip-win2 driver, decided from facts alone.
+//! What to do about a driver, decided from facts alone.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use super::files::{Arch, FileSet, VERSION};
-
-/// The oldest Windows the filter's INF accepts (`10.0...18362`, version 1903).
-pub const MIN_BUILD: u32 = 18362;
-
-/// The device id Pulsar gives its controller: `ROOT\PULSAR_USBIP\0000`. The official installer,
-/// and programs that copy it, make `ROOT\USB\nnnn`, and Windows gives a freed number to the next
-/// one. With a name of our own, somebody else's controller can never be taken for ours.
-pub const NODE_NAME: &str = "PULSAR_USBIP";
-
-/// Whether this controller is one Pulsar created.
-pub fn is_ours(node: &str) -> bool {
-	let mut parts = node.split('\\');
-	parts.next().is_some_and(|p| p.eq_ignore_ascii_case("ROOT"))
-		&& parts.next().is_some_and(|p| p.eq_ignore_ascii_case(NODE_NAME))
-}
+use super::catalog::Driver;
+use super::files::{Arch, FileSet};
 
 /// How a setup or removal ended. The installers get [`code`](Self::code), the settings
-/// [`name`](Self::name).
+/// [`text_key`](Self::text_key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
 	/// Done.
@@ -42,7 +28,8 @@ pub enum Outcome {
 	NoFiles,
 	/// The driver files were changed, or their signature is not Microsoft's.
 	BadFiles,
-	/// The official usbip-win2 is installed, but does not answer; its own installer repairs it.
+	/// The driver's official product is installed, but does not answer; its own installer
+	/// repairs it.
 	Official,
 	/// Another program installed the driver, or needs it.
 	OtherProgram,
@@ -102,8 +89,16 @@ impl Outcome {
 		Self::ALL.into_iter().find(|o| o.code() == code).unwrap_or(Self::Failed)
 	}
 
-	/// The key the UI texts use (`usbip.out.<name>`).
-	pub fn name(self) -> &'static str {
+	/// The UI text for this outcome. Two of them say something else for each driver.
+	pub fn text_key(self, driver: &Driver) -> String {
+		let whose = match self {
+			Self::OldWindows | Self::Official => driver.id,
+			_ => "driver",
+		};
+		format!("{whose}.out.{}", self.name())
+	}
+
+	fn name(self) -> &'static str {
 		match self {
 			Self::Done | Self::Nothing | Self::WouldAct => "done",
 			Self::RestartNeeded => "restart",
@@ -141,7 +136,7 @@ pub struct Package {
 	pub sha256: String,
 }
 
-/// What Pulsar installed (`HKLM\SOFTWARE\Pulsar\UsbipDriver`).
+/// What Pulsar installed ([`Driver::record`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Marker {
 	pub version: String,
@@ -153,16 +148,17 @@ pub struct Marker {
 
 #[derive(Clone, Debug)]
 pub struct Facts {
+	pub driver: &'static Driver,
 	pub files: FileSet,
 	pub native: Option<Arch>,
 	pub build: u32,
 	pub boot: BootDisk,
-	/// The official usbip-win2 is installed.
+	/// The driver's official product is installed.
 	pub official: bool,
-	/// Instance ids of the usbip-win2 host controllers on this PC.
+	/// Instance ids of this driver's devices on this PC, whoever made them.
 	pub nodes: Vec<String>,
 	pub marker: Option<Marker>,
-	/// Devices attached to our controller; `None` when it does not answer.
+	/// Pads plugged in; `None` when it does not answer.
 	pub attached: Option<usize>,
 	/// The engine can plug a virtual pad in right now.
 	pub works: bool,
@@ -171,10 +167,10 @@ pub struct Facts {
 }
 
 impl Facts {
-	/// Our controller, when it is there. Its name says so, so a setup that died before it wrote
+	/// Our device, when it is there. Its name says so, so a setup that died before it wrote
 	/// the record is recognised too.
 	pub fn our_node(&self) -> Option<&str> {
-		self.nodes.iter().map(String::as_str).find(|n| is_ours(n))
+		self.nodes.iter().map(String::as_str).find(|n| self.driver.is_ours(n))
 	}
 }
 
@@ -185,7 +181,8 @@ pub enum Setup {
 	Install,
 	/// Ours is there: the same steps again on the same device (repair, or a newer driver).
 	Again,
-	/// The official one was installed next to ours: take our device away, keep everything else.
+	/// The official one was installed next to ours and works only alone ([`Driver::alone`]): take
+	/// our device away, keep everything else.
 	RemoveOurNode(String),
 	Refuse(Outcome),
 }
@@ -196,7 +193,7 @@ pub fn setup(f: &Facts, repair: bool) -> Setup {
 	let idle = f.attached.unwrap_or(0) == 0;
 	if f.official {
 		return match f.our_node() {
-			Some(n) if f.nodes.len() > 1 && idle => Setup::RemoveOurNode(n.to_string()),
+			Some(n) if f.driver.alone && f.nodes.len() > 1 && idle => Setup::RemoveOurNode(n.to_string()),
 			_ if repair && !f.works => Setup::Refuse(Outcome::Official),
 			_ => Setup::Nothing,
 		};
@@ -207,7 +204,7 @@ pub fn setup(f: &Facts, repair: bool) -> Setup {
 			Err(o) => Setup::Refuse(o),
 		};
 	}
-	// Nobody's but ours: a driver update goes to every controller on the PC, so with another
+	// Nobody's but ours: a driver update goes to every such device on the PC, so with another
 	// program's next to ours it would change that one as well.
 	if f.our_node().is_none() || f.nodes.len() > 1 {
 		return if repair && !f.works {
@@ -216,7 +213,7 @@ pub fn setup(f: &Facts, repair: bool) -> Setup {
 			Setup::Nothing
 		};
 	}
-	let outdated = f.marker.as_ref().is_some_and(|m| older(&m.version, VERSION));
+	let outdated = f.marker.as_ref().is_some_and(|m| older(&m.version, f.driver.version));
 	if !outdated && (f.works || !repair) {
 		return Setup::Nothing;
 	}
@@ -237,10 +234,10 @@ fn possible(f: &Facts) -> Result<(), Outcome> {
 		(FileSet::Complete(a), n) if Some(a) != n => return Err(Outcome::WrongArch),
 		_ => {}
 	}
-	if f.build < MIN_BUILD {
+	if f.build < f.driver.min_build(f.native) {
 		return Err(Outcome::OldWindows);
 	}
-	if f.boot != BootDisk::Internal {
+	if f.driver.usb_filter.is_some() && f.boot != BootDisk::Internal {
 		return Err(Outcome::UsbBoot);
 	}
 	Ok(())
@@ -252,7 +249,7 @@ pub enum Remove {
 	Nothing,
 	/// Our device and our packages.
 	All,
-	/// Only our device: the official usbip-win2 uses the packages.
+	/// Only our device: the official product uses the packages.
 	OurNode(String),
 	Keep(Outcome),
 }
@@ -291,6 +288,13 @@ pub fn removed(left: bool, refused: bool, restart: bool) -> Outcome {
 	}
 }
 
+/// The official ViGEmBus by its name in Windows' list of programs: "ViGEm Bus Driver", before
+/// 1.17 "Nefarius Virtual Gamepad Emulation Bus Driver".
+pub fn is_official_vigem(display_name: &str) -> bool {
+	let n = display_name.to_ascii_lowercase();
+	n.contains("vigem") || n.contains("virtual gamepad emulation")
+}
+
 /// `a < b` for dotted versions; a missing or odd part counts as 0.
 pub fn older(a: &str, b: &str) -> bool {
 	let parse = |s: &str| -> Vec<u64> {
@@ -305,7 +309,10 @@ pub fn older(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+	use super::super::catalog::{ALL, USBIP, VIGEM};
 	use super::*;
+
+	const VERSION: &str = USBIP.version;
 
 	const OURS: &str = r"ROOT\PULSAR_USBIP\0000";
 	const THEIRS: &str = r"ROOT\USB\0002";
@@ -313,6 +320,7 @@ mod tests {
 	/// A clean PC that can take the driver.
 	fn clean() -> Facts {
 		Facts {
+			driver: &USBIP,
 			files: FileSet::Complete(Arch::X64),
 			native: Some(Arch::X64),
 			build: 26200,
@@ -438,9 +446,9 @@ mod tests {
 
 	#[test]
 	fn names_of_our_controller() {
-		assert!(is_ours(OURS) && is_ours(&OURS.to_lowercase()));
+		assert!(USBIP.is_ours(OURS) && USBIP.is_ours(&OURS.to_lowercase()));
 		for id in [THEIRS, r"ROOT\PULSAR_USBIP2\0000", r"USB\PULSAR_USBIP\0000", "PULSAR_USBIP", ""] {
-			assert!(!is_ours(id), "{id}");
+			assert!(!USBIP.is_ours(id), "{id}");
 		}
 	}
 
@@ -482,6 +490,126 @@ mod tests {
 		assert_eq!(remove(&f), Remove::Keep(Outcome::OtherProgram));
 	}
 
+	/// ViGEmBus: other programs use the same driver, so every way it can be there counts.
+	mod vigem {
+		use super::*;
+
+		const OURS: &str = r"ROOT\PULSAR_VIGEM\0000";
+		const OFFICIAL: &str = r"ROOT\SYSTEM\0001";
+
+		fn pc(nodes: &[&str], works: bool) -> Facts {
+			Facts {
+				driver: &VIGEM,
+				nodes: nodes.iter().map(|n| n.to_string()).collect(),
+				works,
+				attached: Some(0),
+				..clean()
+			}
+		}
+
+		fn with_ours(nodes: &[&str], works: bool) -> Facts {
+			let marker = Marker {
+				version: VIGEM.version.into(),
+				node: Some(OURS.into()),
+				packages: vec![],
+			};
+			Facts { marker: Some(marker), ..pc(nodes, works) }
+		}
+
+		#[test]
+		fn a_clean_pc_gets_it_even_on_a_usb_disk() {
+			assert_eq!(setup(&pc(&[], false), false), Setup::Install);
+			let f = Facts { boot: BootDisk::Usb, ..pc(&[], false) };
+			assert_eq!(setup(&f, false), Setup::Install);
+		}
+
+		#[test]
+		fn which_windows() {
+			let no = |f: Facts, o| assert_eq!(setup(&f, false), Setup::Refuse(o));
+			no(Facts { build: 9600, ..pc(&[], false) }, Outcome::OldWindows);
+			assert_eq!(setup(&Facts { build: 10240, ..pc(&[], false) }, false), Setup::Install);
+			let arm = Facts {
+				files: FileSet::Complete(Arch::Arm64),
+				native: Some(Arch::Arm64),
+				build: 15063,
+				..pc(&[], false)
+			};
+			no(arm.clone(), Outcome::OldWindows);
+			assert_eq!(setup(&Facts { build: 16299, ..arm.clone() }, false), Setup::Install);
+			// The x64 Pulsar on an ARM64 PC.
+			no(Facts { files: FileSet::Complete(Arch::X64), ..arm }, Outcome::WrongArch);
+		}
+
+		#[test]
+		fn the_official_one_is_there() {
+			let f = Facts { official: true, ..pc(&[OFFICIAL], true) };
+			assert_eq!(setup(&f, false), Setup::Nothing);
+			assert_eq!(setup(&f, true), Setup::Nothing);
+			assert_eq!(remove(&f), Remove::Nothing);
+			let dead = Facts { works: false, ..f };
+			assert_eq!(setup(&dead, false), Setup::Nothing);
+			assert_eq!(setup(&dead, true), Setup::Refuse(Outcome::Official));
+		}
+
+		/// HP's changed ViGEmBus, found by the interface it offers.
+		#[test]
+		fn another_programs_bus() {
+			let f = pc(&[r"SWD\DRIVERENUM\HPOMEN"], true);
+			assert_eq!(setup(&f, false), Setup::Nothing);
+			assert_eq!(setup(&f, true), Setup::Nothing);
+			assert_eq!(remove(&f), Remove::Nothing);
+			let next_to_ours = with_ours(&[OURS, r"SWD\DRIVERENUM\HPOMEN"], true);
+			assert_eq!(setup(&next_to_ours, false), Setup::Nothing);
+			assert_eq!(remove(&next_to_ours), Remove::Keep(Outcome::OtherProgram));
+		}
+
+		#[test]
+		fn the_official_one_was_installed_after_ours() {
+			let f = Facts { official: true, ..with_ours(&[OURS, OFFICIAL], true) };
+			// Both stay; one of them works.
+			assert_eq!(setup(&f, false), Setup::Nothing);
+			assert_eq!(setup(&f, true), Setup::Nothing);
+			// Only our device goes with Pulsar, never the package they share.
+			assert_eq!(remove(&f), Remove::OurNode(OURS.into()));
+			let busy = Facts { attached: Some(1), ..f };
+			assert_eq!(remove(&busy), Remove::Keep(Outcome::InUse));
+		}
+
+		/// Its uninstaller removes every ViGEmBus device and the package.
+		#[test]
+		fn the_official_one_was_removed_later_and_took_ours() {
+			let f = with_ours(&[], false);
+			assert_eq!(setup(&f, false), Setup::Install);
+			assert_eq!(setup(&f, true), Setup::Install);
+		}
+
+		#[test]
+		fn an_update_and_an_uninstall() {
+			let f = with_ours(&[OURS], true);
+			assert_eq!(setup(&f, false), Setup::Nothing);
+			assert_eq!(remove(&f), Remove::All);
+			assert_eq!(remove(&Facts { attached: Some(1), ..f.clone() }), Remove::Keep(Outcome::InUse));
+			assert_eq!(remove(&Facts { other_pulsar: true, ..f }), Remove::Keep(Outcome::OtherProgram));
+		}
+
+		#[test]
+		fn names() {
+			for n in [
+				"ViGEm Bus Driver",
+				"Nefarius Virtual Gamepad Emulation Bus Driver",
+				"Nefarius ViGEm Bus Driver 1.17.333",
+			] {
+				assert!(is_official_vigem(n), "{n}");
+			}
+			for n in ["DS4Windows", "HidHide", "Nefarius DsHidMini", "Pulsar", ""] {
+				assert!(!is_official_vigem(n), "{n}");
+			}
+			assert!(VIGEM.is_ours(OURS) && !VIGEM.is_ours(OFFICIAL));
+			assert!(older("1.16.115.0", "1.17") && !older("1.17.333.0", "1.17"));
+			assert!(!older("1.21.442.0", "1.17") && !older("10.1.0.0", "1.17"));
+		}
+	}
+
 	#[test]
 	fn a_package_windows_refused_to_delete_is_not_gone_after_a_restart() {
 		assert_eq!(removed(false, false, false), Outcome::Done);
@@ -513,9 +641,14 @@ mod tests {
 			include_str!("../../../src/lib/i18n/zh.json"),
 		] {
 			let v: serde_json::Value = serde_json::from_str(json).unwrap();
-			for o in Outcome::ALL {
-				let key = format!("usbip.out.{}", o.name());
-				assert!(v[&key].is_string(), "{key}");
+			for d in ALL {
+				for o in Outcome::ALL {
+					let key = o.text_key(d);
+					assert!(v[&key].is_string(), "{key}");
+				}
+				for k in ["title", "missing", "busy"] {
+					assert!(v[format!("{}.{k}", d.id)].is_string(), "{} {k}", d.id);
+				}
 			}
 		}
 	}
@@ -531,6 +664,7 @@ mod tests {
 			(Outcome::NotElevated, "NOT_ELEVATED"),
 			(Outcome::UsbBoot, "USB_BOOT"),
 			(Outcome::OldWindows, "OLD_WINDOWS"),
+			(Outcome::WrongArch, "WRONG_ARCH"),
 			(Outcome::OtherProgram, "OTHER_PROGRAM"),
 			(Outcome::InUse, "IN_USE"),
 		] {
@@ -539,7 +673,7 @@ mod tests {
 				"pulsar-setup {name}"
 			);
 			assert!(
-				nsh.contains(&format!("!define USBIP_{name} {}", o.code())),
+				nsh.contains(&format!("!define DRIVER_{name} {}", o.code())),
 				"installer-hooks.nsh {name}"
 			);
 		}

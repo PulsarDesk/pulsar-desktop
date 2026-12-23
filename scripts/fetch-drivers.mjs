@@ -1,6 +1,8 @@
 // Fetch the Windows driver payloads Pulsar bundles + auto-installs:
 //   • Interception   (keyboard capture under ASTER) — interception.dll + installer
-//   • ViGEmBus       (virtual Xbox gamepad on the host)        — installer
+//   • ViGEmBus       (virtual Xbox 360 / DualShock 4 pads on the host) — the signed
+//     inf/sys/cat, committed in drivers/vigembus (unpack-vigembus.py says where they are
+//     from); copied for the TARGET arch, nothing is downloaded
 //   • usbip-win2     (virtual wired DualSense on the host: a virtual USB host controller
 //     that attaches pulsar-core's loopback USB/IP server) — the signed inf/sys/cat of its
 //     two drivers, taken out of the official installer (unpack-usbip.py, needs Python 3),
@@ -17,12 +19,13 @@
 //
 // Licensing: Interception is LGPL-3.0 for non-commercial use with explicit
 // redistribution rights for the driver + installer (fine for GPLv3 Pulsar).
-// ViGEmBus is BSD-3-Clause. Virtual-Audio-Driver is MIT + MS-PL (signed by the
+// ViGEmBus is BSD-3-Clause with parts of Microsoft's DMF, MIT (both notices ship as
+// resources/vigem/LICENSE-ViGEmBus.txt). Virtual-Audio-Driver is MIT + MS-PL (signed by the
 // SignPath Foundation); nefcon (NefCon) is BSD-3-Clause. usbip-win2 is BSD-2-Clause
 // (its notice ships as resources/usbip/LICENSE-usbip-win2.txt). All redistributable.
 //
 // Usage: bun scripts/fetch-drivers.mjs [--arch x64|arm64]
-//   --arch picks the per-arch payloads (usbip-win2); default = this machine's arch.
+//   --arch picks the per-arch payloads; default = this machine's arch.
 //   CI passes the matrix's `--arch arm64` (fetch_args) for the cross-built ARM64 job.
 // See desktop-app/CLAUDE.md → "Windows drivers".
 
@@ -39,12 +42,11 @@ const interceptionDir = join(resDir, 'interception');
 const vadDir = join(resDir, 'virtual-audio-driver');
 const nefconDir = join(resDir, 'nefcon');
 const usbipDir = join(resDir, 'usbip');
+const vigemDir = join(resDir, 'vigem');
 
 // Pinned release assets (bump deliberately; all are signed / from signed sources).
 const INTERCEPTION_ZIP =
 	'https://github.com/oblitum/Interception/releases/download/v1.0.1/Interception.zip';
-const VIGEMBUS_EXE =
-	'https://github.com/ViGEm/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe';
 // Virtual-Audio-Driver: latest SIGNED release (SignPath Foundation cert).
 // Zip layout: "Virtual Audio Driver/{VirtualAudioDriver.inf,VirtualAudioDriver.sys,virtualaudiodriver.cat}"
 // (filenames bundled verbatim so the signed .cat keeps matching the .sys/.inf).
@@ -56,10 +58,11 @@ const NEFCON_ZIP =
 	'https://github.com/nefarius/nefcon/releases/download/v1.17.40/nefcon_v1.17.40.zip';
 
 // usbip-win2 (github.com/vadimgrn/usbip-win2): installer URL + sha256 per arch and the
-// sha256 of each driver file inside. The app has the same list
-// (src-tauri/src/usbip_driver/files.rs; a test compares the two).
+// sha256 of each driver file inside; vigembus.json is the same for ViGEmBus. The app has the
+// same lists (src-tauri/src/driver_setup/catalog.rs; a test compares them).
 const USBIP = JSON.parse(await readFile(join(here, 'usbip-win2.json'), 'utf8'));
-const USBIP_LICENSE = 'LICENSE-usbip-win2.txt';
+const VIGEM = JSON.parse(await readFile(join(here, 'vigembus.json'), 'utf8'));
+const isLicense = (f) => f.startsWith('LICENSE-');
 
 function targetArch() {
 	const i = process.argv.indexOf('--arch');
@@ -193,20 +196,39 @@ async function python(args) {
 // Put the usbip-win2 driver files for the target arch into resources/usbip/ (listed one by
 // one in tauri.windows.conf.json). Files of the other arch, or an installer an older version
 // of this script left there, are removed. Every file is checked against its pinned hash.
+// `dir` holds exactly `files` (name -> sha256).
+async function complete(dir, files) {
+	for (const [f, hash] of Object.entries(files)) {
+		const p = join(dir, f);
+		if (!(await exists(p)) || (await sha256(p)) !== hash) return false;
+	}
+	return true;
+}
+
+// Delete another arch's or an older version's files; the notice is committed there.
+async function clearOthers(dir, files) {
+	await mkdir(dir, { recursive: true });
+	for (const f of await readdir(dir)) {
+		if (!isLicense(f) && !(f in files)) await rm(join(dir, f), { force: true });
+	}
+}
+
+async function copyVigem(arch) {
+	const { files } = VIGEM[arch];
+	await clearOthers(vigemDir, files);
+	for (const f of Object.keys(files)) {
+		await copyFile(join(here, '..', 'drivers', 'vigembus', arch, f), join(vigemDir, f));
+	}
+	if (!(await complete(vigemDir, files))) {
+		throw new Error(`ViGEmBus ${arch}: a file in drivers/vigembus is not the signed original`);
+	}
+	process.stdout.write(`ViGEmBus ${VIGEM.version} ${arch}: copied, sha256 ok\n`);
+}
+
 async function fetchUsbip(arch) {
 	const { installer, sha256: want, files } = USBIP[arch];
-	await mkdir(usbipDir, { recursive: true });
-	for (const f of await readdir(usbipDir)) {
-		if (f !== USBIP_LICENSE && !(f in files)) await rm(join(usbipDir, f), { force: true });
-	}
-	const complete = async () => {
-		for (const [f, hash] of Object.entries(files)) {
-			const p = join(usbipDir, f);
-			if (!(await exists(p)) || (await sha256(p)) !== hash) return false;
-		}
-		return true;
-	};
-	if (await complete()) {
+	await clearOthers(usbipDir, files);
+	if (await complete(usbipDir, files)) {
 		process.stdout.write(`usbip-win2 ${USBIP.version} ${arch}: present, sha256 ok\n`);
 		return;
 	}
@@ -220,7 +242,7 @@ async function fetchUsbip(arch) {
 	} finally {
 		await rm(work, { recursive: true, force: true });
 	}
-	if (!(await complete())) throw new Error(`usbip-win2 ${arch}: files missing after unpacking`);
+	if (!(await complete(usbipDir, files))) throw new Error(`usbip-win2 ${arch}: files missing after unpacking`);
 }
 
 async function main() {
@@ -228,11 +250,6 @@ async function main() {
 		process.stdout.write('fetch-drivers: non-Windows host — skipping.\n');
 		return;
 	}
-	const vigem = join(resDir, 'ViGEmBus_Setup.exe');
-	if (!(await exists(vigem))) {
-		await download(VIGEMBUS_EXE, vigem);
-	}
-
 	const arch = targetArch();
 	// The ARM64 package has neither (tauri.windows-arm64.conf.json): Interception and the audio
 	// driver exist for x64 only, and nefconw is here to install the audio driver.
@@ -255,6 +272,8 @@ async function main() {
 		await fetchNefcon();
 	}
 
+	// Virtual Xbox 360 and DualShock 4 on the host (pulsar_core::input::vigem).
+	await copyVigem(arch);
 	// Virtual wired DualSense on the host (pulsar_core::input::ds5::attach).
 	await fetchUsbip(arch);
 

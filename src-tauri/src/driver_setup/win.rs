@@ -1,4 +1,4 @@
-//! The Windows side of the usbip-win2 driver setup. Decisions are in [`super::plan`].
+//! The Windows side of the driver setup. Decisions are in [`super::plan`].
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -6,22 +6,21 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use pulsar_core::input::ds5::{attach, vhci_win};
+use pulsar_core::input::vigem;
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Registry::*;
 
+use super::catalog::{Driver, Kind, ALL};
 use super::files::{self, Arch, FileSet};
 use super::plan::{self, BootDisk, Facts, Marker, Outcome, Package, Remove, Setup};
-use super::DriverStatus;
+use super::{DriverStatus, Request};
 
-/// The device's hardware id (from `usbip2_ude.inf`).
-const HWID: &str = r"ROOT\USBIP_WIN2\UDE";
-/// Setup class "USB" (host controllers and hubs), from the same INF.
-const CLASS: GUID = GUID::from_u128(0x36FC9E60_C465_11CF_8056_444553540000);
-/// The official installer's uninstall key (Inno Setup AppId + `_is1`).
-const OFFICIAL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{199505b0-b93d-4521-a8c7-897818e0205a}_is1";
-const MARKER_KEY: &str = r"SOFTWARE\Pulsar\UsbipDriver";
+/// The official usbip-win2 installer's uninstall key (Inno Setup AppId + `_is1`).
+const OFFICIAL_USBIP: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{199505b0-b93d-4521-a8c7-897818e0205a}_is1";
+/// How each driver's last setup ended, for the caller of an elevated run with several.
+const RESULTS_KEY: &str = r"SOFTWARE\Pulsar\DriverSetup";
 const SIGNER: &str = "Microsoft Windows Hardware Compatibility Publisher";
 
 /// Device installs can wait for other hardware; after this the caller stops waiting.
@@ -51,7 +50,7 @@ fn last_error() -> std::io::Error {
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn note(line: String) {
-	tracing::info!("usbip driver: {line}");
+	tracing::info!("driver: {line}");
 	LOG.lock().unwrap_or_else(|e| e.into_inner()).push(line);
 }
 
@@ -59,8 +58,8 @@ macro_rules! note {
 	($($a:tt)*) => { note(format!($($a)*)) };
 }
 
-/// The last lines about our drivers, and the last errors, in Windows' device install log.
-fn note_setupapi_lines() {
+/// The last lines about a driver, and the last errors, in Windows' device install log.
+fn note_setupapi_lines(d: &Driver) {
 	use std::io::{Read, Seek, SeekFrom};
 	let Ok(mut f) = std::fs::File::open(windows_dir().join(r"INF\setupapi.dev.log")) else { return };
 	let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -70,7 +69,7 @@ fn note_setupapi_lines() {
 	let text = String::from_utf8_lossy(&b);
 	let lines: Vec<&str> = text
 		.lines()
-		.filter(|l| l.starts_with('!') || l.contains("usbip2_") || l.contains("USBIP_WIN2"))
+		.filter(|l| l.starts_with('!') || d.log_words.iter().any(|w| l.contains(w)))
 		.collect();
 	for l in lines.iter().skip(lines.len().saturating_sub(25)) {
 		note!("setupapi: {}", l.trim());
@@ -142,6 +141,32 @@ impl Key {
 		w.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
 	}
 
+	fn subkeys(&self) -> Vec<String> {
+		let mut out = Vec::new();
+		for i in 0.. {
+			// A key name has at most 255 characters.
+			let mut name = [0u16; 256];
+			let mut len = name.len() as u32;
+			let r = unsafe {
+				RegEnumKeyExW(
+					self.0,
+					i,
+					name.as_mut_ptr(),
+					&mut len,
+					std::ptr::null(),
+					std::ptr::null_mut(),
+					std::ptr::null_mut(),
+					std::ptr::null_mut(),
+				)
+			};
+			if r != 0 {
+				break;
+			}
+			out.push(String::from_utf16_lossy(&name[..len as usize]));
+		}
+		out
+	}
+
 	/// Every REG_SZ value's data.
 	fn all_strings(&self) -> Vec<String> {
 		let mut out = Vec::new();
@@ -197,8 +222,8 @@ impl Key {
 	}
 }
 
-fn read_marker() -> Option<Marker> {
-	let k = Key::open(MARKER_KEY)?;
+fn read_marker(d: &Driver) -> Option<Marker> {
+	let k = Key::open(d.record)?;
 	Some(Marker {
 		version: k.string("Version")?,
 		node: k.string("Node"),
@@ -213,8 +238,8 @@ fn read_marker() -> Option<Marker> {
 	})
 }
 
-fn write_marker(m: &Marker) -> std::io::Result<()> {
-	let k = Key::create(MARKER_KEY)?;
+fn write_marker(d: &Driver, m: &Marker) -> std::io::Result<()> {
+	let k = Key::create(d.record)?;
 	k.set_string("Version", &m.version)?;
 	match &m.node {
 		Some(n) => k.set_string("Node", n)?,
@@ -224,17 +249,18 @@ fn write_marker(m: &Marker) -> std::io::Result<()> {
 	k.set_strings("Packages", &p)
 }
 
-fn delete_marker() {
-	if let Ok(k) = Key::create(MARKER_KEY) {
+fn delete_marker(d: &Driver) {
+	if let Ok(k) = Key::create(d.record) {
 		for v in ["Version", "Node", "Packages"] {
 			k.delete(v);
 		}
 	}
 }
 
-fn save_log(o: Outcome) {
-	let lines = LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
-	if let Ok(k) = Key::create(MARKER_KEY) {
+/// Write down how it ended, and this run's log lines.
+fn save_log(d: &Driver, o: Outcome) {
+	let lines = std::mem::take(&mut *LOG.lock().unwrap_or_else(|e| e.into_inner()));
+	if let Ok(k) = Key::create(d.record) {
 		let _ = k.set_strings("Log", &lines);
 		let _ = k.set_string("LastOutcome", &format!("{o:?} ({})", o.code()));
 	}
@@ -335,9 +361,82 @@ fn boot_disk() -> BootDisk {
 	}
 }
 
-fn official() -> bool {
-	Key::open(OFFICIAL_KEY).is_some()
-		|| std::env::var_os("ProgramFiles").is_some_and(|p| Path::new(&p).join(r"USBip\usbip.exe").is_file())
+// ── What differs between the drivers ────────────────────────────────────────────────────────
+
+/// The driver's official product is installed.
+fn official(d: &Driver) -> bool {
+	match d.kind {
+		Kind::Usbip => {
+			Key::open(OFFICIAL_USBIP).is_some()
+				|| std::env::var_os("ProgramFiles")
+					.is_some_and(|p| Path::new(&p).join(r"USBip\usbip.exe").is_file())
+		}
+		// Each release has another product code, so by name.
+		Kind::Vigem => installed_programs().iter().any(|n| plan::is_official_vigem(n)),
+	}
+}
+
+/// The engine can make a virtual pad right now, with whichever driver is there.
+fn works(d: &Driver) -> bool {
+	match d.kind {
+		Kind::Usbip => attach::available(),
+		Kind::Vigem => vigem::bus_answers(),
+	}
+}
+
+/// The driver itself answers (after installing it).
+fn answers(d: &Driver) -> bool {
+	match d.kind {
+		Kind::Usbip => matches!(vhci_win::probe(), vhci_win::Probe::Ready(_)),
+		Kind::Vigem => vigem::bus_answers(),
+	}
+}
+
+/// Pads plugged in, `None` when the driver does not answer. `ours`: our device's id.
+fn attached(d: &Driver, ours: Option<&str>) -> Option<usize> {
+	match d.kind {
+		Kind::Usbip => {
+			let path = format!(
+				r"\\?\{}#{{b4030c06-dc5f-4fcc-87eb-e5515a0935c0}}",
+				ours?.replace('\\', "#")
+			);
+			vhci_win::imported(&path).ok().map(|l| l.len())
+		}
+		// Of every bus: Windows does not say which one a program talks to.
+		Kind::Vigem => Some(vigem::pads_connected()),
+	}
+}
+
+/// The display names in Windows' list of installed programs, for all users.
+fn installed_programs() -> Vec<String> {
+	[r"SOFTWARE", r"SOFTWARE\WOW6432Node"]
+		.iter()
+		.flat_map(|root| {
+			let path = format!(r"{root}\Microsoft\Windows\CurrentVersion\Uninstall");
+			let names = Key::open(&path).map(|k| k.subkeys()).unwrap_or_default();
+			names.into_iter().filter_map(move |n| Key::open(&format!(r"{path}\{n}"))?.string("DisplayName"))
+		})
+		.collect()
+}
+
+/// The version of the driver a device runs with.
+fn driver_version(devinst: u32) -> Option<String> {
+	let mut b = [0u16; 128];
+	let mut len = std::mem::size_of_val(&b) as u32;
+	let r = unsafe {
+		CM_Get_DevNode_Registry_PropertyW(
+			devinst,
+			CM_DRP_DRIVER,
+			std::ptr::null_mut(),
+			b.as_mut_ptr().cast(),
+			&mut len,
+			0,
+		)
+	};
+	if r != CR_SUCCESS {
+		return None;
+	}
+	Key::open(&format!(r"SYSTEM\CurrentControlSet\Control\Class\{}", from_wide(&b)))?.string("DriverVersion")
 }
 
 /// The program path in a Windows Firewall rule for a `pulsar.exe`, lower case.
@@ -387,8 +486,8 @@ fn instance_id(list: &DevList, dev: &SP_DEVINFO_DATA) -> Option<String> {
 	(ok != 0).then(|| from_wide(&id))
 }
 
-/// Every usbip-win2 host controller, present or not, `(instance id, devinst)`.
-fn nodes() -> Vec<(String, u32)> {
+/// Every device of this driver, present or not, `(instance id, devinst)`.
+fn nodes(d: &Driver) -> Vec<(String, u32)> {
 	let mut out = Vec::new();
 	unsafe {
 		let l = SetupDiGetClassDevsW(std::ptr::null(), wide("ROOT").as_ptr(), std::ptr::null_mut(), DIGCF_ALLCLASSES);
@@ -397,15 +496,15 @@ fn nodes() -> Vec<(String, u32)> {
 		}
 		let l = DevList(l);
 		for i in 0.. {
-			let mut d = devinfo();
-			if SetupDiEnumDeviceInfo(l.0, i, &mut d) == 0 {
+			let mut dev = devinfo();
+			if SetupDiEnumDeviceInfo(l.0, i, &mut dev) == 0 {
 				break;
 			}
 			let mut b = [0u8; 1024];
 			let mut need = 0u32;
 			if SetupDiGetDeviceRegistryPropertyW(
 				l.0,
-				&d,
+				&dev,
 				SPDRP_HARDWAREID,
 				std::ptr::null_mut(),
 				b.as_mut_ptr(),
@@ -421,12 +520,11 @@ fn nodes() -> Vec<(String, u32)> {
 				.iter()
 				.map(|c| u16::from_le_bytes(*c))
 				.collect();
-			let ours = ids
-				.split(|&c| c == 0)
-				.any(|s| String::from_utf16_lossy(s).eq_ignore_ascii_case(HWID));
-			if ours {
-				if let Some(id) = instance_id(&l, &d) {
-					out.push((id, d.DevInst));
+			let ids = String::from_utf16_lossy(&ids);
+			let same = |id: &str| d.hardware_ids.iter().any(|h| h.eq_ignore_ascii_case(id));
+			if ids.split('\0').any(same) {
+				if let Some(id) = instance_id(&l, &dev) {
+					out.push((id, dev.DevInst));
 				}
 			}
 		}
@@ -443,39 +541,44 @@ fn needs_restart(devinst: u32) -> bool {
 			|| (status & DN_HAS_PROBLEM != 0 && problem == CM_PROB_NEED_RESTART))
 }
 
-/// How many devices are attached to the controller `node`, `None` when it does not answer.
-fn attached_to(node: &str) -> Option<usize> {
-	let path = format!(
-		r"\\?\{}#{{b4030c06-dc5f-4fcc-87eb-e5515a0935c0}}",
-		node.replace('\\', "#")
-	);
-	vhci_win::imported(&path).ok().map(|l| l.len())
-}
-
-fn bundled() -> PathBuf {
+fn bundled(d: &Driver) -> PathBuf {
 	std::env::current_exe()
 		.ok()
 		.and_then(|e| e.parent().map(Path::to_path_buf))
 		.unwrap_or_default()
 		.join("resources")
-		.join("usbip")
+		.join(d.id)
 }
 
-fn facts() -> Facts {
-	let marker = read_marker();
+/// The ids of this driver's devices, and of other programs' devices that do the same job. HP
+/// ships a changed ViGEmBus with a hardware id of its own; the driver refuses a second bus.
+fn devices(d: &Driver) -> Vec<String> {
+	let mut ids: Vec<String> = nodes(d).into_iter().map(|n| n.0).collect();
+	if d.kind == Kind::Vigem {
+		for b in vigem::buses() {
+			if !ids.iter().any(|i| i.eq_ignore_ascii_case(&b)) {
+				ids.push(b);
+			}
+		}
+	}
+	ids
+}
+
+fn facts(d: &'static Driver) -> Facts {
 	let mut f = Facts {
-		files: files::identify(&bundled()),
+		driver: d,
+		files: files::identify(d, &bundled(d)),
 		native: native_arch(),
 		build: build(),
 		boot: boot_disk(),
-		official: official(),
-		nodes: nodes().into_iter().map(|n| n.0).collect(),
-		marker,
+		official: official(d),
+		nodes: devices(d),
+		marker: read_marker(d),
 		attached: None,
-		works: attach::available(),
+		works: works(d),
 		other_pulsar: other_pulsar(),
 	};
-	f.attached = f.our_node().and_then(attached_to);
+	f.attached = attached(d, f.our_node());
 	f
 }
 
@@ -507,7 +610,7 @@ fn package_is_ours(p: &Package) -> bool {
 struct Staged(PathBuf);
 
 impl Staged {
-	fn new(from: &Path) -> std::io::Result<Self> {
+	fn new(d: &Driver, from: &Path) -> std::io::Result<Self> {
 		use windows_sys::Win32::Security::Authorization::{
 			ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 		};
@@ -519,7 +622,7 @@ impl Staged {
 			.unwrap_or(0);
 		let dir = windows_dir()
 			.join("Temp")
-			.join(format!("pulsar-usbip-{}-{t}", std::process::id()));
+			.join(format!("pulsar-{}-{}-{t}", d.id, std::process::id()));
 		unsafe {
 			let mut sd = std::ptr::null_mut();
 			if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -545,7 +648,7 @@ impl Staged {
 			}
 		}
 		let s = Self(dir);
-		for (name, ..) in files::FILES {
+		for (name, ..) in d.files {
 			// Read and write, not `copy`: the copy must not bring its own permissions.
 			std::fs::write(s.0.join(name), std::fs::read(from.join(name))?)?;
 		}
@@ -614,15 +717,15 @@ fn signer(file: &Path) -> Result<String, String> {
 	}
 }
 
-/// All six files are the pinned ones for this PC and Microsoft signed both catalogs. (The
+/// All files are the pinned ones for this PC and Microsoft signed the catalogs. (The
 /// catalogs hold the hashes of the other files; the arm64 `.sys` files carry no signature of
 /// their own. Windows checks catalog and files again when it takes a package.)
-fn check(dir: &Path) -> Result<(), String> {
-	match (files::identify(dir), native_arch()) {
+fn check(d: &Driver, dir: &Path) -> Result<(), String> {
+	match (files::identify(d, dir), native_arch()) {
 		(FileSet::Complete(a), Some(n)) if a == n => {}
 		(s, n) => return Err(format!("driver files: {s:?}, this PC: {n:?}")),
 	}
-	for c in files::CATALOGS {
+	for c in d.catalogs {
 		let s = signer(&dir.join(c))?;
 		if s != SIGNER {
 			return Err(format!("{c} is signed by {s:?}"));
@@ -669,20 +772,21 @@ fn pnputil_result(code: i32) -> Option<bool> {
 	}
 }
 
-/// Register a new host controller device; its instance id.
-fn create_node() -> Result<String, String> {
+/// Register a new device for the driver; its instance id.
+fn create_node(driver: &Driver) -> Result<String, String> {
+	let class = GUID::from_u128(driver.class);
 	unsafe {
-		let l = SetupDiCreateDeviceInfoList(&CLASS, std::ptr::null_mut());
+		let l = SetupDiCreateDeviceInfoList(&class, std::ptr::null_mut());
 		if l == INVALID_HANDLE_VALUE as HDEVINFO {
 			return Err(format!("device list: {}", last_error()));
 		}
 		let l = DevList(l);
 		let mut d = devinfo();
-		// The name part of `ROOT\<name>\nnnn`, see `plan::NODE_NAME`.
+		// The name part of `ROOT\<name>\nnnn`.
 		if SetupDiCreateDeviceInfoW(
 			l.0,
-			wide(plan::NODE_NAME).as_ptr(),
-			&CLASS,
+			wide(driver.node_name).as_ptr(),
+			&class,
 			std::ptr::null(),
 			std::ptr::null_mut(),
 			DICD_GENERATE_ID,
@@ -691,7 +795,7 @@ fn create_node() -> Result<String, String> {
 		{
 			return Err(format!("creating the device: {}", last_error()));
 		}
-		let mut ids = wide(HWID);
+		let mut ids = wide(driver.hardware_ids[0]);
 		ids.push(0); // REG_MULTI_SZ
 		if SetupDiSetDeviceRegistryPropertyW(
 			l.0,
@@ -718,12 +822,12 @@ fn create_node() -> Result<String, String> {
 
 /// Put our package's driver on every device with our hardware id. (`plan::setup` gets here only
 /// when there is no other one than ours.)
-fn update_driver(inf: &Path) -> Result<bool, String> {
+fn update_driver(d: &Driver, inf: &Path) -> Result<bool, String> {
 	let mut reboot: BOOL = 0;
 	let ok = unsafe {
 		UpdateDriverForPlugAndPlayDevicesW(
 			std::ptr::null_mut(),
-			wide(HWID).as_ptr(),
+			wide(d.hardware_ids[0]).as_ptr(),
 			wide_path(inf).as_ptr(),
 			INSTALLFLAG_FORCE,
 			&mut reboot,
@@ -735,9 +839,9 @@ fn update_driver(inf: &Path) -> Result<bool, String> {
 	Ok(reboot != 0)
 }
 
-/// Remove one device; whether a restart is needed. Only a usbip-win2 controller is accepted.
-fn remove_node(id: &str) -> Result<bool, String> {
-	if !nodes().iter().any(|n| n.0.eq_ignore_ascii_case(id)) {
+/// Remove one device; whether a restart is needed. Only a device of this driver is accepted.
+fn remove_node(driver: &Driver, id: &str) -> Result<bool, String> {
+	if !nodes(driver).iter().any(|n| n.0.eq_ignore_ascii_case(id)) {
 		return Ok(false);
 	}
 	unsafe {
@@ -759,14 +863,15 @@ fn remove_node(id: &str) -> Result<bool, String> {
 }
 
 fn install(f: &Facts) -> Outcome {
-	let staged = match Staged::new(&bundled()) {
+	let d = f.driver;
+	let staged = match Staged::new(d, &bundled(d)) {
 		Ok(s) => s,
 		Err(e) => {
 			note!("copying the driver files: {e}");
 			return Outcome::Failed;
 		}
 	};
-	if let Err(e) = check(&staged.0) {
+	if let Err(e) = check(d, &staged.0) {
 		note!("{e}");
 		return Outcome::BadFiles;
 	}
@@ -775,22 +880,22 @@ fn install(f: &Facts) -> Outcome {
 			if restart {
 				return Outcome::RestartNeeded;
 			}
-			// The controller starts within a second or two.
+			// The device starts within a second or two.
 			let deadline = Instant::now() + Duration::from_secs(15);
 			while Instant::now() < deadline {
-				if matches!(vhci_win::probe(), vhci_win::Probe::Ready(_)) {
+				if answers(d) {
 					note!("the driver answers");
 					return Outcome::Done;
 				}
 				std::thread::sleep(Duration::from_millis(250));
 			}
-			note!("installed, but the driver does not answer: {:?}", vhci_win::probe());
-			note_setupapi_lines();
+			note!("installed, but the driver does not answer");
+			note_setupapi_lines(d);
 			Outcome::RestartNeeded
 		}
 		Err(e) => {
 			note!("{e}");
-			note_setupapi_lines();
+			note_setupapi_lines(d);
 			Outcome::Failed
 		}
 	}
@@ -798,14 +903,15 @@ fn install(f: &Facts) -> Outcome {
 
 /// The steps of the official installer, in its order. Whether a restart is needed.
 fn install_checked(f: &Facts, dir: &Path) -> Result<bool, String> {
+	let d = f.driver;
 	let old = f.marker.clone().unwrap_or_default();
-	let infs = [files::FILTER_INF, files::UDE_INF];
+	let infs: Vec<&str> = d.packages().collect();
 	let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
-	let sha = |n: &str| f.native.and_then(|a| files::pinned(n, a)).unwrap_or("").to_string();
+	let sha = |n: &str| f.native.and_then(|a| d.pinned(n, a)).unwrap_or("").to_string();
 
-	// 1. Hand both packages to Windows. It checks the signature here, before any device is
+	// 1. Hand the packages to Windows. It checks the signature here, before any device is
 	//    touched, so a refusal costs nothing.
-	let mut m = Marker { version: files::VERSION.into(), node: f.our_node().map(str::to_string), packages: vec![] };
+	let mut m = Marker { version: d.version.into(), node: f.our_node().map(str::to_string), packages: vec![] };
 	let before: Vec<Option<String>> = infs.iter().map(|n| find_package(&sha(n))).collect();
 	let mut added = Vec::new();
 	for (n, before) in infs.iter().zip(&before) {
@@ -835,35 +941,38 @@ fn install_checked(f: &Facts, dir: &Path) -> Result<bool, String> {
 	let save = |m: &Marker| {
 		let mut all = m.clone();
 		all.packages.extend(stale.iter().cloned());
-		write_marker(&all).map_err(|e| format!("writing the record: {e}"))
+		write_marker(d, &all).map_err(|e| format!("writing the record: {e}"))
 	};
 	save(&m)?;
 
-	// 2. The filter goes on every USB 3 hub; Windows restarts the hubs, so mouse and keyboard
-	//    can pause for a moment.
-	let mut restart = pnputil(&["/add-driver", &path(files::FILTER_INF), "/install"])?;
+	// 2. A filter goes on every USB 3 hub; Windows restarts the hubs, so mouse and keyboard can
+	//    pause for a moment.
+	let mut restart = match d.usb_filter {
+		Some(inf) => pnputil(&["/add-driver", &path(inf), "/install"])?,
+		None => false,
+	};
 
-	// 3. The host controller.
+	// 3. The device.
 	let created = match f.our_node() {
 		Some(_) => None,
 		None => {
-			let id = create_node()?;
+			let id = create_node(d)?;
 			note!("created device {id}");
 			m.node = Some(id.clone());
 			if let Err(e) = save(&m) {
-				let _ = remove_node(&id);
+				let _ = remove_node(d, &id);
 				return Err(e);
 			}
 			Some(id)
 		}
 	};
-	match update_driver(&dir.join(files::UDE_INF)) {
+	match update_driver(d, &dir.join(d.device)) {
 		Ok(r) => restart |= r,
 		Err(e) => {
 			// Take the dead device away again. The packages stay (removing the filter would
 			// restart the hubs once more); the next try or the uninstall finds them.
 			if let Some(id) = created {
-				if remove_node(&id).is_ok() {
+				if remove_node(d, &id).is_ok() {
 					m.node = None;
 					let _ = save(&m);
 				}
@@ -881,8 +990,8 @@ fn install_checked(f: &Facts, dir: &Path) -> Result<bool, String> {
 			}
 		}
 	}
-	write_marker(&m).map_err(|e| format!("writing the record: {e}"))?;
-	restart |= nodes()
+	write_marker(d, &m).map_err(|e| format!("writing the record: {e}"))?;
+	restart |= nodes(d)
 		.iter()
 		.any(|n| m.node.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&n.0)) && needs_restart(n.1));
 	Ok(restart)
@@ -897,16 +1006,68 @@ fn delete_package(p: &Package) -> Result<bool, String> {
 	pnputil(&["/delete-driver", &p.oem, "/uninstall"])
 }
 
-fn remove_our_node(id: &str) -> Outcome {
-	match remove_node(id) {
+/// Two ViGEmBus devices: only one works at a time. With ours gone, start the other one, so that
+/// nobody is left without a bus. Whether it answers.
+fn wake_the_other(d: &Driver) -> bool {
+	for (id, _) in nodes(d) {
+		if answers(d) {
+			break;
+		}
+		let r = restart_node(&id);
+		note!("restarting {id}: {r:?}");
+	}
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while !answers(d) {
+		if Instant::now() > deadline {
+			note!("the other device does not answer");
+			return false;
+		}
+		std::thread::sleep(Duration::from_millis(250));
+	}
+	true
+}
+
+fn restart_node(id: &str) -> Result<(), String> {
+	unsafe {
+		let l = SetupDiCreateDeviceInfoList(std::ptr::null(), std::ptr::null_mut());
+		if l == INVALID_HANDLE_VALUE as HDEVINFO {
+			return Err(format!("device list: {}", last_error()));
+		}
+		let l = DevList(l);
+		let mut dev = devinfo();
+		let p = SP_PROPCHANGE_PARAMS {
+			ClassInstallHeader: SP_CLASSINSTALL_HEADER {
+				cbSize: size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+				InstallFunction: DIF_PROPERTYCHANGE,
+			},
+			StateChange: DICS_PROPCHANGE,
+			Scope: DICS_FLAG_CONFIGSPECIFIC,
+			HwProfile: 0,
+		};
+		if SetupDiOpenDeviceInfoW(l.0, wide(id).as_ptr(), std::ptr::null_mut(), 0, &mut dev) == 0
+			|| SetupDiSetClassInstallParamsW(
+				l.0,
+				&dev,
+				&p.ClassInstallHeader,
+				size_of::<SP_PROPCHANGE_PARAMS>() as u32,
+			) == 0 || SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, l.0, &dev) == 0
+		{
+			return Err(last_error().to_string());
+		}
+		Ok(())
+	}
+}
+
+fn remove_our_node(d: &Driver, id: &str) -> Outcome {
+	match remove_node(d, id) {
 		Ok(restart) => {
-			if let Some(mut m) = read_marker() {
+			if let Some(mut m) = read_marker(d) {
 				m.node = None;
-				if let Err(e) = write_marker(&m) {
+				if let Err(e) = write_marker(d, &m) {
 					note!("writing the record: {e}");
 				}
 			}
-			if restart {
+			if restart || (!d.alone && !wake_the_other(d)) {
 				Outcome::RestartNeeded
 			} else {
 				Outcome::Done
@@ -920,14 +1081,15 @@ fn remove_our_node(id: &str) -> Outcome {
 }
 
 fn remove_all(f: &Facts) -> Outcome {
+	let d = f.driver;
 	let m = f.marker.clone().unwrap_or_default();
 	let (mut restart, mut refused) = (false, false);
 	if let Some(id) = f.our_node() {
-		match remove_node(id) {
+		match remove_node(d, id) {
 			Ok(r) => restart |= r,
 			Err(e) => {
 				note!("{e}");
-				note_setupapi_lines();
+				note_setupapi_lines(d);
 				return Outcome::Failed;
 			}
 		}
@@ -944,18 +1106,19 @@ fn remove_all(f: &Facts) -> Outcome {
 	let left: Vec<Package> = m.packages.iter().filter(|p| package_is_ours(p)).cloned().collect();
 	let o = plan::removed(!left.is_empty(), refused, restart);
 	if left.is_empty() {
-		delete_marker();
+		delete_marker(d);
 	} else {
 		note!("still in Windows: {left:?}");
-		let _ = write_marker(&Marker { node: None, packages: left, ..m });
+		let _ = write_marker(d, &Marker { node: None, packages: left, ..m });
 		if o == Outcome::Failed {
-			note_setupapi_lines();
+			note_setupapi_lines(d);
 		}
 	}
 	o
 }
 
-/// Only one setup at a time on this PC (two installers, or "Repair" during an update).
+/// Only one setup at a time on this PC (two installers, or "Repair" during an update),
+/// whichever driver it is for.
 struct Lock(HANDLE);
 
 impl Lock {
@@ -983,17 +1146,8 @@ impl Drop for Lock {
 	}
 }
 
-/// The command line of a setup or removal.
-#[derive(Clone, Copy)]
-pub(super) struct Request {
-	pub remove: bool,
-	pub check_only: bool,
-	pub repair: bool,
-	pub ignore_installs: bool,
-}
-
 /// Decide, and act unless `check_only`.
-fn run(Request { remove, check_only, repair, ignore_installs }: Request) -> Outcome {
+fn run(d: &'static Driver, Request { remove, check_only, repair, ignore_installs }: Request) -> Outcome {
 	let _lock = if check_only {
 		None
 	} else {
@@ -1002,32 +1156,32 @@ fn run(Request { remove, check_only, repair, ignore_installs }: Request) -> Outc
 			None => return Outcome::Busy,
 		}
 	};
-	let mut f = facts();
+	let mut f = facts(d);
 	f.other_pulsar &= !ignore_installs;
 	// Pulsar was closed a moment ago: give the driver time to notice its pad is gone.
 	let t = Instant::now();
 	while remove && f.attached.unwrap_or(0) > 0 && t.elapsed() < Duration::from_secs(5) {
 		std::thread::sleep(Duration::from_millis(250));
-		f.attached = f.our_node().and_then(attached_to);
+		f.attached = attached(d, f.our_node());
 	}
 	if remove && !check_only && f.attached.unwrap_or(0) > 0 {
 		// Pads a killed Pulsar left plugged in (never those of a running one).
 		pulsar_core::input::pad_cleanup::startup();
-		f.attached = f.our_node().and_then(attached_to);
+		f.attached = attached(d, f.our_node());
 	}
 	type Act = Box<dyn FnOnce(&Facts) -> Outcome>;
 	let act: Act = if remove {
 		match plan::remove(&f) {
 			Remove::Nothing => return Outcome::Nothing,
 			Remove::Keep(o) => return o,
-			Remove::OurNode(id) => Box::new(move |_| remove_our_node(&id)),
+			Remove::OurNode(id) => Box::new(move |_| remove_our_node(d, &id)),
 			Remove::All => Box::new(remove_all),
 		}
 	} else {
 		match plan::setup(&f, repair) {
 			Setup::Nothing => return Outcome::Nothing,
 			Setup::Refuse(o) => return o,
-			Setup::RemoveOurNode(id) => Box::new(move |_| remove_our_node(&id)),
+			Setup::RemoveOurNode(id) => Box::new(move |_| remove_our_node(d, &id)),
 			Setup::Install | Setup::Again => Box::new(install),
 		}
 	};
@@ -1037,79 +1191,102 @@ fn run(Request { remove, check_only, repair, ignore_installs }: Request) -> Outc
 	if !crate::shared_mode::is_elevated() {
 		return Outcome::NotElevated;
 	}
-	note!("{} {f:?}", if remove { "remove:" } else { "setup:" });
+	note!("{} {f:?}", if remove { "remove" } else { "setup" });
 	let o = act(&f);
 	note!("result: {o:?}");
-	save_log(o);
+	save_log(d, o);
 	o
 }
 
-pub(super) fn cli(request: Request) -> i32 {
+/// Set up or remove one driver; the exit code. `run_id`: write the code down for the caller.
+pub(super) fn cli(d: &'static Driver, request: Request, run_id: Option<u32>) -> i32 {
 	let (tx, rx) = std::sync::mpsc::channel();
 	std::thread::spawn(move || {
-		let _ = tx.send(run(request));
+		let _ = tx.send(run(d, request));
 	});
 	let o = match rx.recv_timeout(TOTAL_LIMIT) {
 		Ok(o) => o,
 		Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
 			note!("gave up after {} s", TOTAL_LIMIT.as_secs());
-			save_log(Outcome::Timeout);
+			save_log(d, Outcome::Timeout);
 			Outcome::Timeout
 		}
 		Err(_) => Outcome::Failed,
 	};
+	if let Some(id) = run_id.filter(|_| crate::shared_mode::is_elevated()) {
+		if let Ok(k) = Key::create(RESULTS_KEY) {
+			let _ = k.set_string(d.id, &format!("{id}:{}", o.code()));
+		}
+	}
 	o.code()
 }
 
 pub(super) fn startup() {
-	let Some(k) = Key::open(MARKER_KEY) else { return };
-	if let Some(o) = k.string("LastOutcome") {
-		tracing::info!("usbip driver: last setup: {o}");
-	}
-	drop(k);
-	if read_marker().is_some() && official() {
-		// Locked before looking: a setup that runs now changes what there is to see.
-		let Some(_lock) = Lock::take() else { return };
-		if let Setup::RemoveOurNode(id) = plan::setup(&facts(), false) {
-			note!("the official usbip-win2 is installed next to ours; removing our device {id}");
-			save_log(remove_our_node(&id));
+	for d in ALL {
+		let Some(k) = Key::open(d.record) else { continue };
+		if let Some(o) = k.string("LastOutcome") {
+			tracing::info!("driver {}: last setup: {o}", d.id);
+		}
+		drop(k);
+		if d.alone && read_marker(d).is_some() && official(d) {
+			// Locked before looking: a setup that runs now changes what there is to see.
+			let Some(_lock) = Lock::take() else { return };
+			if let Setup::RemoveOurNode(id) = plan::setup(&facts(d), false) {
+				note!("the official {d:?} is installed next to ours; removing our device {id}");
+				save_log(d, remove_our_node(d, &id));
+			}
 		}
 	}
 }
 
-pub(super) fn status() -> DriverStatus {
-	if attach::available() {
-		return DriverStatus { state: "ok", reason: None };
+pub(super) fn status(d: &'static Driver) -> DriverStatus {
+	let blocked = |reason: String| DriverStatus { state: "blocked", reason: Some(reason) };
+	if works(d) {
+		// Somebody's old ViGEmBus. Not ours to update, but its DualShock 4 lacks a button.
+		let old = |v: String| plan::older(&v, vigem::FULL_DS4_VERSION);
+		if d.kind == Kind::Vigem && nodes(d).iter().filter_map(|n| driver_version(n.1)).any(old) {
+			return blocked("vigem.out.oldDriver".into());
+		}
+		return DriverStatus::OK;
 	}
-	let f = facts();
-	let pending = nodes()
+	let f = facts(d);
+	let pending = nodes(d)
 		.iter()
 		.any(|n| f.our_node().is_some_and(|o| o.eq_ignore_ascii_case(&n.0)) && needs_restart(n.1));
 	if pending {
-		return DriverStatus { state: "blocked", reason: Some(Outcome::RestartNeeded.name()) };
+		return blocked(Outcome::RestartNeeded.text_key(d));
 	}
 	match plan::setup(&f, true) {
-		Setup::Refuse(o) => DriverStatus { state: "blocked", reason: Some(o.name()) },
-		Setup::Nothing => DriverStatus { state: "ok", reason: None },
+		Setup::Refuse(o) => blocked(o.text_key(d)),
+		Setup::Nothing => DriverStatus::OK,
 		_ => DriverStatus { state: "repair", reason: None },
 	}
 }
 
-pub(super) fn print_status() {
-	let f = facts();
+pub(super) fn print_status(d: &'static Driver) {
+	let f = facts(d);
 	println!("{f:#?}");
-	println!("engine: {:?}", attach::method(None));
+	if d.kind == Kind::Usbip {
+		println!("engine: {:?}", attach::method(None));
+	}
+	for (id, devinst) in nodes(d) {
+		println!("{id}: driver {}", driver_version(devinst).unwrap_or_default());
+	}
 	println!("setup would: {:?}", plan::setup(&f, false));
 	println!("repair would: {:?}", plan::setup(&f, true));
 	println!("remove would: {:?}", plan::remove(&f));
-	for a in [Arch::X64, Arch::Arm64] {
-		for n in [files::FILTER_INF, files::UDE_INF] {
-			if let Some(oem) = files::pinned(n, a).and_then(find_package) {
-				println!("in Windows: {n} {a:?} as {oem}");
-			}
+	for n in d.packages() {
+		// The same INF can belong to both architectures.
+		let mut found: Vec<String> = [Arch::X64, Arch::Arm64]
+			.into_iter()
+			.filter_map(|a| d.pinned(n, a).and_then(find_package))
+			.collect();
+		found.dedup();
+		for oem in found {
+			println!("in Windows: {n} as {oem}");
 		}
 	}
-	if let Some(k) = Key::open(MARKER_KEY) {
+	if let Some(k) = Key::open(d.record) {
 		println!("last outcome: {:?}", k.string("LastOutcome"));
 		for l in k.strings("Log") {
 			println!("  {l}");
@@ -1117,24 +1294,24 @@ pub(super) fn print_status() {
 	}
 }
 
-/// Run `pulsar.exe --usbip-setup --repair` with admin rights and wait for it.
-pub(super) fn repair_elevated() -> Outcome {
+/// Run `pulsar.exe --<driver>-setup --repair` with admin rights and wait for it.
+pub(super) fn repair_elevated(d: &Driver) -> Outcome {
 	use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 	use windows_sys::Win32::UI::Shell::{
 		ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 	};
 	let Ok(exe) = std::env::current_exe() else { return Outcome::Failed };
-	const ARGS: [&str; 2] = ["--usbip-setup", "--repair"];
+	let args = [format!("--{}-setup", d.id), "--repair".into()];
 	if crate::shared_mode::is_elevated() {
-		return match std::process::Command::new(exe).args(ARGS).status() {
+		return match std::process::Command::new(exe).args(&args).status() {
 			Ok(s) => Outcome::from_code(s.code().unwrap_or(-1)),
 			Err(e) => {
-				tracing::warn!("usbip driver: repair: {e}");
+				tracing::warn!("driver: repair: {e}");
 				Outcome::Failed
 			}
 		};
 	}
-	let (verb, file, params) = (wide("runas"), wide_path(&exe), wide(&ARGS.join(" ")));
+	let (verb, file, params) = (wide("runas"), wide_path(&exe), wide(&args.join(" ")));
 	unsafe {
 		let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
 		i.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -1144,7 +1321,7 @@ pub(super) fn repair_elevated() -> Outcome {
 		i.lpParameters = params.as_ptr();
 		if ShellExecuteExW(&mut i) == 0 {
 			let e = GetLastError();
-			tracing::warn!("usbip driver: repair not started: {e}");
+			tracing::warn!("driver: repair not started: {e}");
 			return if e == ERROR_CANCELLED {
 				Outcome::NotElevated
 			} else {
@@ -1169,6 +1346,7 @@ pub(super) fn repair_elevated() -> Outcome {
 
 #[cfg(test)]
 mod tests {
+	use super::super::catalog::{USBIP, VIGEM};
 	use super::*;
 
 	#[test]
@@ -1184,14 +1362,16 @@ mod tests {
 	/// Reads only, on whatever PC this runs.
 	#[test]
 	fn the_facts_of_this_pc() {
-		let f = facts();
-		eprintln!("{f:#?}");
-		assert!(f.native.is_some());
-		assert!(f.build >= 10240);
-		if f.official {
-			// Whatever else is true, an official install is never installed over or removed.
-			assert!(!matches!(plan::setup(&f, false), Setup::Install | Setup::Again));
-			assert_ne!(plan::remove(&f), Remove::All);
+		for d in ALL {
+			let f = facts(d);
+			eprintln!("{f:#?}");
+			assert!(f.native.is_some());
+			assert!(f.build >= 10240);
+			if f.official {
+				// Whatever else is true, an official install is never installed over or removed.
+				assert!(!matches!(plan::setup(&f, false), Setup::Install | Setup::Again));
+				assert_ne!(plan::remove(&f), Remove::All);
+			}
 		}
 	}
 
@@ -1222,27 +1402,32 @@ mod tests {
 		std::fs::remove_file(&p).unwrap();
 	}
 
-	/// With `PULSAR_USBIP_FILES=<folder with x64 and arm64>`: Microsoft's signature on the
-	/// real catalogs, and a changed one is refused.
+	/// Microsoft's signature on the real catalogs, and a changed one is refused. usbip-win2's:
+	/// with `PULSAR_USBIP_FILES=<folder with x64 and arm64>`.
 	#[test]
 	fn the_real_catalogs_are_signed_by_microsoft() {
-		let Some(root) = std::env::var_os("PULSAR_USBIP_FILES") else { return };
-		for a in ["x64", "arm64"] {
-			let dir = Path::new(&root).join(a);
-			for c in files::CATALOGS {
-				assert_eq!(signer(&dir.join(c)).as_deref(), Ok(SIGNER), "{a} {c}");
+		let usbip = std::env::var_os("PULSAR_USBIP_FILES");
+		let vigem = concat!(env!("CARGO_MANIFEST_DIR"), "/../drivers/vigembus");
+		for (d, root) in [(&USBIP, usbip), (&VIGEM, Some(vigem.into()))] {
+			let Some(root) = root else { continue };
+			for a in ["x64", "arm64"] {
+				let dir = Path::new(&root).join(a);
+				for c in d.catalogs {
+					assert_eq!(signer(&dir.join(c)).as_deref(), Ok(SIGNER), "{a} {c}");
+				}
+				let mut b = std::fs::read(dir.join(d.catalogs[0])).unwrap();
+				let mid = b.len() / 3;
+				b[mid] ^= 1;
+				let p = std::env::temp_dir()
+					.join(format!("pulsar-changed-{}-{a}-{}.cat", d.id, std::process::id()));
+				std::fs::write(&p, &b).unwrap();
+				assert!(signer(&p).is_err());
+				std::fs::remove_file(&p).unwrap();
 			}
-			let mut b = std::fs::read(dir.join(files::CATALOGS[0])).unwrap();
-			let mid = b.len() / 3;
-			b[mid] ^= 1;
-			let p = std::env::temp_dir().join(format!("pulsar-changed-{a}-{}.cat", std::process::id()));
-			std::fs::write(&p, &b).unwrap();
-			assert!(signer(&p).is_err());
-			std::fs::remove_file(&p).unwrap();
+			let native = if native_arch() == Some(Arch::Arm64) { "arm64" } else { "x64" };
+			let other = if native == "x64" { "arm64" } else { "x64" };
+			assert_eq!(check(d, &Path::new(&root).join(native)), Ok(()));
+			assert!(check(d, &Path::new(&root).join(other)).is_err());
 		}
-		let native = if native_arch() == Some(Arch::Arm64) { "arm64" } else { "x64" };
-		let other = if native == "x64" { "arm64" } else { "x64" };
-		assert_eq!(check(&Path::new(&root).join(native)), Ok(()));
-		assert!(check(&Path::new(&root).join(other)).is_err());
 	}
 }

@@ -10,23 +10,74 @@
 ; Every step is guarded with IfFileExists, so a missing payload can never fail the
 ; install — it just skips that driver.
 
-; LogicLib (${If}) + x64.nsh (${IsNativeARM64}) for arch-selecting the right
-; nefconw. Tauri's main.nsi already includes these, but guard so this hook also
+; LogicLib (${If}) + x64.nsh (${IsNativeARM64}). Tauri's main.nsi already includes these, but guard so this hook also
 ; compiles standalone.
 !include "LogicLib.nsh"
 !include "x64.nsh"
 
-; usbip-win2 (virtual wired DualSense on the host): pulsar.exe decides and does the work
-; (src-tauri/src/usbip_driver). Its exit codes; a test there compares the numbers. 0 = fine.
-!define USBIP_WOULD_ACT 100
-!define USBIP_RESTART 3010
-!define USBIP_NOT_ELEVATED 5
-!define USBIP_USB_BOOT 20
-!define USBIP_OLD_WINDOWS 21
-!define USBIP_OTHER_PROGRAM 26
-!define USBIP_IN_USE 27
-; A sentence for the closing message when the driver could not be installed.
-Var UsbipNote
+; The signed drivers for the host's virtual controllers (ViGEmBus, usbip-win2): pulsar.exe
+; decides and does the work (src-tauri/src/driver_setup). Its exit codes; a test there compares
+; the numbers. 0 = fine.
+!define DRIVER_WOULD_ACT 100
+!define DRIVER_RESTART 3010
+!define DRIVER_NOT_ELEVATED 5
+!define DRIVER_USB_BOOT 20
+!define DRIVER_OLD_WINDOWS 21
+!define DRIVER_WRONG_ARCH 22
+!define DRIVER_OTHER_PROGRAM 26
+!define DRIVER_IN_USE 27
+; Sentences for the closing message about drivers that could not be installed.
+Var DriverNote
+
+; Install one driver: only when there is none. An official one, or another program's, is never
+; touched; an update does nothing unless Pulsar's own driver is older. This installer is already
+; elevated. The command ends by itself (time limits inside) and never restarts the PC.
+; Changes $0 and $1. ID: the flag, NAME: for the user, WINDOWS: the oldest one that takes it.
+!macro PULSAR_DRIVER_SETUP ID NAME WINDOWS
+  ${If} ${FileExists} "$INSTDIR\pulsar.exe"
+    DetailPrint "Pulsar: ${NAME}..."
+    ClearErrors
+    ExecWait '"$INSTDIR\pulsar.exe" --${ID}-setup' $0
+    ${If} ${Errors}
+      StrCpy $0 "not started"
+    ${EndIf}
+    DetailPrint "Pulsar: ${NAME} finished (code $0)."
+    StrCpy $1 ""
+    ${If} $0 == ${DRIVER_USB_BOOT}
+      StrCpy $1 "The ${NAME} was not installed: Windows runs from a USB disk, or its disk type could not be read. Pulsar works without it."
+    ${ElseIf} $0 == ${DRIVER_OLD_WINDOWS}
+      StrCpy $1 "The ${NAME} was not installed: it needs ${WINDOWS} or newer. Pulsar works without it."
+    ${ElseIf} $0 == ${DRIVER_WRONG_ARCH}
+      StrCpy $1 "The ${NAME} was not installed: this Pulsar is for another processor type. Install the Pulsar for this PC to use it."
+    ${ElseIf} $0 != 0
+    ${AndIf} $0 != ${DRIVER_RESTART}
+      StrCpy $1 "The ${NAME} could not be installed (code $0). Pulsar works without it; you can try again in Settings, Controllers."
+    ${EndIf}
+    ${If} $1 != ""
+      StrCpy $DriverNote "$DriverNote$\r$\n$\r$\n$1"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Offer to remove a driver, when Pulsar itself installed it and nothing else is known to use
+; it. "No" is the default. Changes $0. QUESTION: what the user must know before a "Yes".
+!macro PULSAR_DRIVER_REMOVE ID NAME QUESTION
+  ExecWait '"$INSTDIR\pulsar.exe" --${ID}-remove --check' $0
+  ${If} $0 == ${DRIVER_WOULD_ACT}
+  ${AndIf} ${Cmd} `MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "${QUESTION}" /SD IDNO IDYES`
+    DetailPrint "Pulsar: removing the ${NAME}..."
+    ExecWait '"$INSTDIR\pulsar.exe" --${ID}-remove' $0
+    DetailPrint "Pulsar: removal finished (code $0)."
+    ${If} $0 == ${DRIVER_RESTART}
+      MessageBox MB_OK|MB_ICONINFORMATION "The ${NAME} is removed after the next restart of the computer." /SD IDOK
+    ${ElseIf} $0 == ${DRIVER_OTHER_PROGRAM}
+    ${OrIf} $0 == ${DRIVER_IN_USE}
+      MessageBox MB_OK|MB_ICONINFORMATION "The ${NAME} was kept: another program, or another user's Pulsar, uses it." /SD IDOK
+    ${ElseIf} $0 != 0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "The ${NAME} could not be removed (code $0). It does no harm; Pulsar itself is being uninstalled." /SD IDOK
+    ${EndIf}
+  ${EndIf}
+!macroend
 
 ; Substring matching uses StrFunc's ${StrLoc}, which Tauri's generated installer.nsi
 ; already declares (`${StrLoc}` near the top of that file) before it !includes this
@@ -63,6 +114,26 @@ Var UsbipNote
   Delete "$INSTDIR\resources\ffplay.exe"
   Delete "$INSTDIR\resources\ffmpeg.exe"
   Delete "$INSTDIR\pulsar.old-*.exe"
+  ; The official driver installers, replaced by the driver files alone, and nefconw.exe for
+  ; another processor type.
+  Delete "$INSTDIR\resources\ViGEmBus_Setup.exe"
+  Delete "$INSTDIR\resources\usbip\USBip-x64.exe"
+  Delete "$INSTDIR\resources\usbip\USBip-arm64.exe"
+  Delete "$INSTDIR\resources\nefcon\arm64\nefconw.exe"
+  RMDir "$INSTDIR\resources\nefcon\arm64"
+  !if "${ARCH}" == "arm64"
+    ; x64 only: they never worked on ARM64.
+    Delete "$INSTDIR\interception.dll"
+    Delete "$INSTDIR\resources\interception\interception.dll"
+    RMDir "$INSTDIR\resources\interception"
+    Delete "$INSTDIR\resources\virtual-audio-driver\VirtualAudioDriver.inf"
+    Delete "$INSTDIR\resources\virtual-audio-driver\VirtualAudioDriver.sys"
+    Delete "$INSTDIR\resources\virtual-audio-driver\virtualaudiodriver.cat"
+    RMDir "$INSTDIR\resources\virtual-audio-driver"
+    Delete "$INSTDIR\resources\nefcon\x64\nefconw.exe"
+    RMDir "$INSTDIR\resources\nefcon\x64"
+    RMDir "$INSTDIR\resources\nefcon"
+  !endif
 
   ; SYSTEM input agent: create the service, or point an existing one (an older version or a
   ; dev install elsewhere) at this exe, then start it. On every install and update, so the
@@ -78,38 +149,12 @@ Var UsbipNote
     DetailPrint "Pulsar: installing the Interception keyboard driver..."
     ExecWait '"$INSTDIR\resources\interception\install-interception.exe" /install'
 
-  ; ViGEmBus — virtual Xbox gamepad on the host.
-  IfFileExists "$INSTDIR\resources\ViGEmBus_Setup.exe" 0 +3
-    DetailPrint "Pulsar: installing the ViGEmBus gamepad driver..."
-    ExecWait '"$INSTDIR\resources\ViGEmBus_Setup.exe" /quiet /norestart'
-
-  ; usbip-win2 — the host's virtual wired DualSense. Two signed driver packages
-  ; (resources/usbip), installed by `pulsar.exe --usbip-setup`: only when no usbip-win2 is
-  ; there. An official one, or another program's, is never touched; an update does nothing
-  ; unless Pulsar's own driver is older. This installer is already elevated. The command ends
-  ; by itself (time limits inside) and never restarts the PC. Installing makes Windows restart
-  ; the USB hubs once, so mouse and keyboard can pause for a second or two.
-  ; Older releases bundled usbip-win2's own 26 MB installer; an update leaves it behind.
-  Delete "$INSTDIR\resources\usbip\USBip-x64.exe"
-  Delete "$INSTDIR\resources\usbip\USBip-arm64.exe"
-  StrCpy $UsbipNote ""
-  IfFileExists "$INSTDIR\pulsar.exe" 0 usbip_done
-    DetailPrint "Pulsar: virtual DualSense driver (USB devices can pause for a moment)..."
-    ClearErrors
-    ExecWait '"$INSTDIR\pulsar.exe" --usbip-setup' $0
-    ${If} ${Errors}
-      StrCpy $0 "not started"
-    ${EndIf}
-    DetailPrint "Pulsar: virtual DualSense driver finished (code $0)."
-    ${If} $0 == ${USBIP_USB_BOOT}
-      StrCpy $UsbipNote "The virtual DualSense driver was not installed: Windows runs from a USB disk, or its disk type could not be read. Pulsar works without it."
-    ${ElseIf} $0 == ${USBIP_OLD_WINDOWS}
-      StrCpy $UsbipNote "The virtual DualSense driver was not installed: it needs Windows 10 version 1903 or newer. Pulsar works without it."
-    ${ElseIf} $0 != 0
-    ${AndIf} $0 != ${USBIP_RESTART}
-      StrCpy $UsbipNote "The virtual DualSense driver could not be installed (code $0). Pulsar works without it; you can try again in Settings, Controllers."
-    ${EndIf}
-  usbip_done:
+  ; ViGEmBus — virtual Xbox 360 and DualShock 4 pads. usbip-win2 — the host's virtual wired
+  ; DualSense; installing that one makes Windows restart the USB hubs once, so mouse and
+  ; keyboard can pause for a second or two.
+  StrCpy $DriverNote ""
+  !insertmacro PULSAR_DRIVER_SETUP vigem "virtual gamepad driver" "Windows 10 (on ARM: version 1709)"
+  !insertmacro PULSAR_DRIVER_SETUP usbip "virtual DualSense driver" "Windows 10 version 1903"
 
   ; Virtual Audio Driver — a sinkless render endpoint we redirect the default
   ; output to so the host can STREAM its audio while staying silent (Sunshine
@@ -162,11 +207,11 @@ Var UsbipNote
   vad_scan_done:
   StrCmp $2 "" 0 vad_skip
     ; No usable virtual sink present — install ours (dormant until MS-signed).
-    ; Pick the nefconw matching the install arch (ARM64 vs x64).
-    StrCpy $0 "$INSTDIR\resources\nefcon\x64\nefconw.exe"
+    ; It is an x64 driver, so an ARM64 PC can not use it.
     ${If} ${IsNativeARM64}
-      StrCpy $0 "$INSTDIR\resources\nefcon\arm64\nefconw.exe"
+      Goto vad_done
     ${EndIf}
+    StrCpy $0 "$INSTDIR\resources\nefcon\x64\nefconw.exe"
     IfFileExists "$INSTDIR\resources\virtual-audio-driver\VirtualAudioDriver.inf" 0 vad_done
     IfFileExists "$0" 0 vad_done
       DetailPrint "Pulsar: installing the virtual audio driver (silent host streaming)..."
@@ -203,18 +248,14 @@ Var UsbipNote
   ; /SD IDOK: a scripted `/S` install (no /UPDATE) must not wait on this box either — it is
   ; invisible there (e.g. over SSH) and the installer would hang forever (2026-11-10).
   ${If} $UpdateMode <> 1
-    ${If} $UsbipNote == ""
-      MessageBox MB_OK|MB_ICONINFORMATION "Pulsar is installed. Restart the computer once so the keyboard/gamepad and virtual audio drivers take effect." /SD IDOK
-    ${Else}
-      MessageBox MB_OK|MB_ICONINFORMATION "Pulsar is installed. Restart the computer once so the keyboard/gamepad and virtual audio drivers take effect.$\r$\n$\r$\n$UsbipNote" /SD IDOK
-    ${EndIf}
+    MessageBox MB_OK|MB_ICONINFORMATION "Pulsar is installed. Restart the computer once so the keyboard/gamepad and virtual audio drivers take effect.$DriverNote" /SD IDOK
   ${EndIf}
 !macroend
 
 ; Uninstall: remove our firewall rules (only this install's paths) while pulsar.exe still
 ; exists. The drivers stay (shared system components, see windows-drivers.md), except the
-; usbip-win2 driver when Pulsar itself installed it and nothing else uses it: then the user is
-; asked, and "No" is the default. Never asked, never removed: in an update (`$UpdateMode`, the
+; ViGEmBus and usbip-win2 drivers when Pulsar itself installed them and nothing else is known to
+; use them: then the user is asked. Never asked, never removed: in an update (`$UpdateMode`, the
 ; old version's uninstaller runs first) and in a silent or passive uninstall.
 !macro NSIS_HOOK_PREUNINSTALL
   ; Remove the SYSTEM input agent service (its exe is deleted with $INSTDIR).
@@ -230,23 +271,9 @@ Var UsbipNote
   Push $0
   ${If} $UpdateMode <> 1
   ${AndIf} $PassiveMode <> 1
-    IfFileExists "$INSTDIR\pulsar.exe" 0 usbip_un_done
-    ExecWait '"$INSTDIR\pulsar.exe" --usbip-remove --check' $0
-    ${If} $0 == ${USBIP_WOULD_ACT}
-      MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Pulsar installed the virtual DualSense driver (usbip-win2) and no other program uses it. Remove it too?$\r$\n$\r$\nUSB devices such as the mouse and keyboard can stop for a few seconds." /SD IDNO IDNO usbip_un_done
-      DetailPrint "Pulsar: removing the virtual DualSense driver..."
-      ExecWait '"$INSTDIR\pulsar.exe" --usbip-remove' $0
-      DetailPrint "Pulsar: virtual DualSense driver removal finished (code $0)."
-      ${If} $0 == ${USBIP_RESTART}
-        MessageBox MB_OK|MB_ICONINFORMATION "The driver is removed after the next restart of the computer." /SD IDOK
-      ${ElseIf} $0 == ${USBIP_OTHER_PROGRAM}
-      ${OrIf} $0 == ${USBIP_IN_USE}
-        MessageBox MB_OK|MB_ICONINFORMATION "The virtual DualSense driver was kept: another program, or another user's Pulsar, uses it." /SD IDOK
-      ${ElseIf} $0 != 0
-        MessageBox MB_OK|MB_ICONEXCLAMATION "The virtual DualSense driver could not be removed (code $0). It does no harm; Pulsar itself is being uninstalled." /SD IDOK
-      ${EndIf}
-    ${EndIf}
-    usbip_un_done:
+  ${AndIf} ${FileExists} "$INSTDIR\pulsar.exe"
+    !insertmacro PULSAR_DRIVER_REMOVE vigem "virtual gamepad driver" "Pulsar installed the virtual gamepad driver (ViGEmBus). DS4Windows, Sunshine and similar programs may use it too; Windows can not tell. Remove it?"
+    !insertmacro PULSAR_DRIVER_REMOVE usbip "virtual DualSense driver" "Pulsar installed the virtual DualSense driver (usbip-win2) and no other program uses it. Remove it too?$\r$\n$\r$\nUSB devices such as the mouse and keyboard can stop for a few seconds."
   ${EndIf}
   Pop $0
 !macroend

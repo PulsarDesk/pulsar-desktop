@@ -63,8 +63,8 @@ fn shell_run(verb: &str, exe: &Path, args: &str) -> i32 {
 		ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 	};
 	use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-	/// The driver setup in pulsar.exe gives up after 6 minutes by itself.
-	const LIMIT_MS: u32 = 10 * 60 * 1000;
+	/// The setup of each of the two drivers in pulsar.exe gives up after 6 minutes by itself.
+	const LIMIT_MS: u32 = 13 * 60 * 1000;
 
 	let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
 	let (verb, file, args) = (wide(verb.as_ref()), wide(exe.as_os_str()), wide(args.as_ref()));

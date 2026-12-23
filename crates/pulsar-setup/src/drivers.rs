@@ -1,29 +1,68 @@
-//! The one kernel driver the per-user install sets up: usbip-win2, for the virtual wired
-//! DualSense a Pulsar host presents.
+//! The drivers the per-user install sets up for a Pulsar host's virtual controllers: ViGEmBus
+//! (Xbox 360, DualShock 4) and usbip-win2 (a wired DualSense).
 //!
-//! `pulsar.exe` decides and does the work (`src-tauri/src/usbip_driver`): `--usbip-setup` and
-//! `--usbip-remove`, and with `--check` it only answers whether there is something to do. That
-//! needs no admin rights, so this installer raises a UAC prompt only when it must. An official
-//! usbip-win2 on the PC is never changed. A declined prompt or a failure never fails the
-//! Pulsar install: the host then just does not offer the virtual DualSense. The headless `/S`
-//! install never prompts, so it skips the driver.
+//! `pulsar.exe` decides and does the work (`src-tauri/src/driver_setup`): `--<driver>-setup` and
+//! `--<driver>-remove`, and with `--check` it only answers whether there is something to do.
+//! That needs no admin rights, so this installer raises a UAC prompt only when it must, and one
+//! for everything. A driver that is there already is never changed. A declined prompt or a
+//! failure never fails the Pulsar install: the host then just does not offer that controller,
+//! and Settings, Controllers can repair it. The headless `/S` install never prompts, so it
+//! skips the drivers.
 
 use std::path::Path;
 
-// Exit codes of `pulsar.exe --usbip-*` (a test in the app compares the numbers).
+use crate::i18n;
+
+// Exit codes of `pulsar.exe --<driver>-*` (a test in the app compares the numbers).
 const WOULD_ACT: i32 = 100;
 const RESTART: i32 = 3010;
 const NOT_ELEVATED: i32 = 5;
 const USB_BOOT: i32 = 20;
 const OLD_WINDOWS: i32 = 21;
+const WRONG_ARCH: i32 = 22;
 const OTHER_PROGRAM: i32 = 26;
 const IN_USE: i32 = 27;
 /// ShellExecute's code for a declined UAC prompt (`firewall::run_elevated`).
 const DECLINED: i32 = 1223;
 const FAILED: i32 = 30;
 
-pub const SETUP: &str = "--usbip-setup";
-pub const REMOVE: &str = "--usbip-remove";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+	Vigem,
+	Usbip,
+}
+
+/// The drivers this installer sets up. Without one of them here, the app's settings still
+/// offer to install it.
+pub const INSTALLED: &[Driver] = &[Driver::Vigem, Driver::Usbip];
+/// The drivers an uninstall offers to remove.
+pub const ALL: &[Driver] = &[Driver::Vigem, Driver::Usbip];
+
+impl Driver {
+	/// As in pulsar.exe's flags.
+	pub fn id(self) -> &'static str {
+		match self {
+			Self::Vigem => "vigem",
+			Self::Usbip => "usbip",
+		}
+	}
+
+	fn setup(self) -> String {
+		format!("--{}-setup", self.id())
+	}
+
+	fn remove(self) -> String {
+		format!("--{}-remove", self.id())
+	}
+
+	/// The label of the uninstall's checkbox.
+	pub fn remove_label(self) -> &'static str {
+		i18n::t(match self {
+			Self::Vigem => "uninstall.vigem",
+			Self::Usbip => "uninstall.usbip",
+		})
+	}
+}
 
 /// What `pulsar.exe <flag> --check` says. No prompt.
 fn check(dir: &Path, flag: &str) -> i32 {
@@ -46,42 +85,107 @@ fn check(dir: &Path, flag: &str) -> i32 {
 	}
 }
 
-/// `Ok(true)`: the driver must be installed (needs admin rights). `Ok(false)`: nothing to do.
-/// `Err`: this PC does not get it; the i18n key and the code to say so.
-pub fn setup_needed(dir: &Path) -> Result<bool, Note> {
-	needed(check(dir, SETUP))
+/// A sentence for the user about a driver: an i18n key, and the code for `{code}` in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Note {
+	pub driver: Driver,
+	key: &'static str,
+	code: i32,
 }
 
-fn needed(code: i32) -> Result<bool, Note> {
-	match code {
-		WOULD_ACT => Ok(true),
-		_ => note(code).map_or(Ok(false), Err),
+/// Which drivers must be installed (needs admin rights), and what to say about those this PC
+/// does not get.
+pub fn setup_needed(dir: &Path) -> (Vec<Driver>, Vec<Note>) {
+	needed(INSTALLED.iter().map(|&d| (d, check(dir, &d.setup()))))
+}
+
+fn needed(checks: impl Iterator<Item = (Driver, i32)>) -> (Vec<Driver>, Vec<Note>) {
+	let (mut install, mut notes) = (Vec::new(), Vec::new());
+	for (d, code) in checks {
+		match code {
+			WOULD_ACT => install.push(d),
+			_ => notes.extend(setup_note(d, code)),
+		}
+	}
+	(install, notes)
+}
+
+/// The drivers Pulsar installed and nothing else is known to use, so an uninstall can offer to
+/// remove them.
+pub fn removable(dir: &Path) -> Vec<Driver> {
+	ALL.iter().copied().filter(|d| check(dir, &d.remove()) == WOULD_ACT).collect()
+}
+
+/// Run pulsar.exe elevated once: with `flags`, and to set up (or remove) `drivers`. What to tell
+/// about them.
+pub fn run(dir: &Path, mut flags: Vec<String>, drivers: &[Driver], remove: bool) -> Vec<Note> {
+	flags.extend(drivers.iter().map(|d| if remove { d.remove() } else { d.setup() }));
+	if flags.is_empty() {
+		return Vec::new();
+	}
+	// One exit code can not tell about several drivers, so each one's is written down with this
+	// number, which says that it is from this run.
+	let run = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |t| t.subsec_nanos() ^ t.as_secs() as u32 ^ std::process::id());
+	if !drivers.is_empty() {
+		flags.push(format!("--run-id={run}"));
+	}
+	let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+	let code = crate::firewall::run_elevated(dir, &flags);
+	drivers
+		.iter()
+		.filter_map(|&d| {
+			let own = written(d).and_then(|v| of_run(&v, run));
+			if remove {
+				return remove_note(d, own.unwrap_or(code));
+			}
+			// Without a written result: the exit code, but do not believe a 0.
+			let code = match own {
+				Some(c) => c,
+				None if code == 0 && check(dir, &d.setup()) == WOULD_ACT => FAILED,
+				None => code,
+			};
+			setup_note(d, code)
+		})
+		.collect()
+}
+
+/// `<run>:<code>`, when it is from this run.
+fn of_run(value: &str, run: u32) -> Option<i32> {
+	let (id, code) = value.split_once(':')?;
+	(id.parse() == Ok(run)).then(|| code.parse().ok())?
+}
+
+/// What the elevated pulsar.exe wrote down for this driver last.
+fn written(d: Driver) -> Option<String> {
+	#[cfg(windows)]
+	{
+		crate::install::machine_value(r"SOFTWARE\Pulsar\DriverSetup", d.id())
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = d;
+		None
 	}
 }
 
-/// Pulsar installed the driver and nothing else uses it, so an uninstall can offer to remove it.
-pub fn removable(dir: &Path) -> bool {
-	check(dir, REMOVE) == WOULD_ACT
-}
-
-/// A sentence for the user about the driver: an i18n key, and the code for `{code}` in it.
-pub type Note = (&'static str, i32);
-
-/// What to tell after the elevated run ended with `code`; `None` when all is well.
-pub fn note(code: i32) -> Option<Note> {
+/// What to tell after a setup ended with `code`; `None` when all is well.
+pub fn setup_note(driver: Driver, code: i32) -> Option<Note> {
 	let key = match code {
 		0 => return None,
 		RESTART => "driver.restart",
 		NOT_ELEVATED | DECLINED => "driver.declined",
 		USB_BOOT => "driver.usbBoot",
 		OLD_WINDOWS => "driver.oldWindows",
+		WRONG_ARCH => "driver.wrongArch",
 		_ => "driver.failed",
 	};
-	Some((key, code))
+	Some(Note { driver, key, code })
 }
 
 /// The same for a removal.
-pub fn remove_note(code: i32) -> Option<Note> {
+pub fn remove_note(driver: Driver, code: i32) -> Option<Note> {
 	let key = match code {
 		0 => return None,
 		RESTART => "driver.removeRestart",
@@ -89,60 +193,169 @@ pub fn remove_note(code: i32) -> Option<Note> {
 		NOT_ELEVATED | DECLINED => "driver.removeDeclined",
 		_ => "driver.removeFailed",
 	};
-	Some((key, code))
+	Some(Note { driver, key, code })
 }
 
-/// The outcome of an elevated setup, checked once more: the exit code of an elevated child can
-/// get lost on the way (it then reads as 0).
-pub fn setup_outcome(dir: &Path, code: i32) -> Option<Note> {
-	if code == 0 && check(dir, SETUP) == WOULD_ACT {
-		return note(FAILED);
+/// All notes as one text, a line each; `None` when there is nothing to tell. Drivers that ended
+/// the same way share a line.
+pub fn text(notes: &[Note]) -> Option<String> {
+	let line = |name: &str, n: &Note| {
+		i18n::t(n.key)
+			.replace("{driver}", i18n::t(name))
+			.replace("{code}", &n.code.to_string())
+			.replace(
+				"{windows}",
+				i18n::t(match n.driver {
+					Driver::Vigem => "driver.windows.vigem",
+					Driver::Usbip => "driver.windows.usbip",
+				}),
+			)
+	};
+	match notes {
+		[] => None,
+		[a, b] if a.key != "driver.oldWindows" && (a.key, a.code) == (b.key, b.code) => {
+			Some(line("driver.name.both", a))
+		}
+		_ => Some(
+			notes
+				.iter()
+				.map(|n| {
+					line(
+						match n.driver {
+							Driver::Vigem => "driver.name.vigem",
+							Driver::Usbip => "driver.name.usbip",
+						},
+						n,
+					)
+				})
+				.collect::<Vec<_>>()
+				.join("\n"),
+		),
 	}
-	note(code)
 }
 
-/// Older releases bundled usbip-win2's own 26 MB installer; the extract does not delete it.
-pub fn delete_old_installer(dir: &Path) {
-	for arch in ["x64", "arm64"] {
-		let _ = std::fs::remove_file(dir.join("resources").join("usbip").join(format!("USBip-{arch}.exe")));
+/// Files older releases shipped and this one does not; the extract does not delete them.
+pub fn delete_old_files(dir: &Path) {
+	let res = dir.join("resources");
+	for f in [
+		"usbip/USBip-x64.exe",
+		"usbip/USBip-arm64.exe",
+		// nefconw.exe only installs the audio driver, which is x64 only.
+		"nefcon/arm64/nefconw.exe",
+	] {
+		let _ = std::fs::remove_file(res.join(f));
+	}
+	let _ = std::fs::remove_dir(res.join("nefcon").join("arm64"));
+	if cfg!(target_arch = "aarch64") {
+		// x64 only: they never worked on ARM64.
+		for d in ["interception", "virtual-audio-driver", "nefcon"] {
+			let _ = std::fs::remove_dir_all(res.join(d));
+		}
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use super::Driver::*;
 	use super::*;
+
+	const CODES: [i32; 10] =
+		[RESTART, NOT_ELEVATED, DECLINED, USB_BOOT, OLD_WINDOWS, WRONG_ARCH, OTHER_PROGRAM, IN_USE, FAILED, -1];
 
 	#[test]
 	fn a_prompt_is_raised_only_when_there_is_something_to_do() {
-		assert_eq!(needed(WOULD_ACT), Ok(true));
-		assert_eq!(needed(0), Ok(false));
-		assert_eq!(needed(USB_BOOT), Err(("driver.usbBoot", USB_BOOT)));
-		assert_eq!(needed(-1), Err(("driver.failed", -1)));
+		let n = |a, b| needed([(Vigem, a), (Usbip, b)].into_iter());
+		assert_eq!(n(WOULD_ACT, WOULD_ACT), (vec![Vigem, Usbip], vec![]));
+		assert_eq!(n(0, 0), (vec![], vec![]));
+		assert_eq!(n(WOULD_ACT, USB_BOOT), (vec![Vigem], vec![setup_note(Usbip, USB_BOOT).unwrap()]));
+		assert_eq!(n(-1, WOULD_ACT), (vec![Usbip], vec![setup_note(Vigem, -1).unwrap()]));
+	}
+
+	#[test]
+	fn a_result_counts_only_for_its_own_run() {
+		assert_eq!(of_run("7:3010", 7), Some(3010));
+		assert_eq!(of_run("7:0", 7), Some(0));
+		assert_eq!(of_run("7:3010", 8), None);
+		assert_eq!(of_run("7:", 7), None);
+		assert_eq!(of_run("junk", 7), None);
 	}
 
 	#[test]
 	fn every_outcome_has_a_text() {
-		assert_eq!(note(0), None);
-		assert_eq!(remove_note(0), None);
-		for c in [RESTART, NOT_ELEVATED, DECLINED, USB_BOOT, OLD_WINDOWS, OTHER_PROGRAM, IN_USE, FAILED, -1] {
-			for (key, _) in [note(c).unwrap(), remove_note(c).unwrap()] {
-				assert_ne!(crate::i18n::t(key), key, "no text for {key}");
+		assert_eq!(setup_note(Vigem, 0), None);
+		assert_eq!(remove_note(Usbip, 0), None);
+		assert_eq!(text(&[]), None);
+		for &d in ALL {
+			assert!(!d.remove_label().contains('.'));
+			for c in CODES {
+				for n in [setup_note(d, c).unwrap(), remove_note(d, c).unwrap()] {
+					let s = text(&[n]).unwrap();
+					assert!(!s.contains('{') && !s.starts_with("driver."), "{s}");
+				}
 			}
 		}
-		assert_eq!(note(DECLINED).unwrap().0, note(NOT_ELEVATED).unwrap().0);
+		assert_eq!(setup_note(Vigem, DECLINED).unwrap().key, setup_note(Vigem, NOT_ELEVATED).unwrap().key);
+	}
+
+	/// The longest texts fit where the window draws them (laid out without a window), in the
+	/// language this run speaks and in the others.
+	#[test]
+	fn the_texts_fit_the_window() {
+		let ctx = eframe::egui::Context::default();
+		ctx.set_fonts(crate::ui::fonts());
+		let mut heights = Vec::new();
+		let mut out = ctx.run_ui(Default::default(), |ui| {
+			let p = ui.painter();
+			for l in 0..2 {
+				for d in ["uninstall.vigem", "uninstall.usbip"] {
+					let w = crate::ui::text_width(p, i18n::all(d)[l], crate::ui::regular(13.0));
+					assert!(26.0 + w <= 464.0, "{d} {l}: {w}");
+				}
+				// As `ui::banner` lays a text out, for two drivers that ended differently.
+				let longest = CODES
+					.iter()
+					.flat_map(|&c| [setup_note(Usbip, c).unwrap(), remove_note(Usbip, c).unwrap()])
+					.map(|n| {
+						let s = i18n::all(n.key)[l]
+							.replace("{driver}", i18n::all("driver.name.usbip")[l])
+							.replace("{windows}", i18n::all("driver.windows.vigem")[l])
+							.replace("{code}", "-1");
+						let job = crate::ui::text_job(&s, crate::ui::regular(12.5), Default::default(), 18.0, 414.0, 0, false);
+						p.layout_job(job).size().y
+					})
+					.fold(0.0, f32::max);
+				heights.push(longest);
+			}
+		});
+		out.textures_delta.clear(); // nothing draws them
+		// Below the three rows of the "done" screen (from y 205) to the footer at y 316.
+		assert!(heights.iter().all(|h| 2.0 * h + 20.0 <= 111.0), "{heights:?}");
 	}
 
 	#[test]
-	fn the_old_installer_is_deleted_and_nothing_else() {
+	fn drivers_that_ended_the_same_way_share_a_line() {
+		let lines = |a, b| text(&[setup_note(Vigem, a).unwrap(), setup_note(Usbip, b).unwrap()]).unwrap().lines().count();
+		assert_eq!(lines(DECLINED, DECLINED), 1);
+		assert_eq!(lines(RESTART, FAILED), 2);
+		// Each driver needs another Windows.
+		assert_eq!(lines(OLD_WINDOWS, OLD_WINDOWS), 2);
+	}
+
+	#[test]
+	fn files_of_older_releases_are_deleted_and_nothing_else() {
 		let dir = std::env::temp_dir().join(format!("pulsar-setup-drivers-{}", std::process::id()));
-		let usbip = dir.join("resources").join("usbip");
-		std::fs::create_dir_all(&usbip).unwrap();
-		for f in ["USBip-x64.exe", "USBip-arm64.exe", "usbip2_ude.sys"] {
-			std::fs::write(usbip.join(f), b"x").unwrap();
+		let old = ["usbip/USBip-x64.exe", "usbip/USBip-arm64.exe", "nefcon/arm64/nefconw.exe"];
+		let x64_only = ["nefcon/x64/nefconw.exe", "interception/interception.dll"];
+		let kept = ["usbip/usbip2_ude.sys", "vigem/ViGEmBus.sys", "pulsar-render.exe"];
+		let path = |f: &str| dir.join("resources").join(f);
+		for f in old.iter().chain(&x64_only).chain(&kept) {
+			std::fs::create_dir_all(path(f).parent().unwrap()).unwrap();
+			std::fs::write(path(f), b"x").unwrap();
 		}
-		delete_old_installer(&dir);
-		let left: Vec<_> = std::fs::read_dir(&usbip).unwrap().flatten().map(|e| e.file_name()).collect();
-		assert_eq!(left, ["usbip2_ude.sys"]);
+		delete_old_files(&dir);
+		assert!(old.iter().all(|f| !path(f).exists()));
+		assert!(kept.iter().all(|f| path(f).exists()));
+		assert!(x64_only.iter().all(|f| path(f).exists() != cfg!(target_arch = "aarch64")));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

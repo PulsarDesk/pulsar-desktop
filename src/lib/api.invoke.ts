@@ -383,10 +383,10 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 		case 'play_alpha_set':
 		case 'set_window_shortcuts':
 			return Promise.resolve(undefined as unknown as T);
-		case 'usbip_driver_status':
+		case 'driver_status':
 			return Promise.resolve({ state: 'ok', reason: null } as unknown as T);
-		case 'usbip_driver_repair':
-			return Promise.resolve('done' as unknown as T);
+		case 'driver_repair':
+			return Promise.resolve('driver.out.done' as unknown as T);
 		case 'pip_open':
 			return Promise.resolve('pip-1' as unknown as T);
 		case 'pip_snap':

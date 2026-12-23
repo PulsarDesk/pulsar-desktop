@@ -23,12 +23,19 @@ pub struct Mock {
 	pub running: bool,
 	/// `--mock-no-payload`: the dev build without an embedded payload.
 	pub no_payload: bool,
-	/// `--mock-driver=<exit code>`: how the virtual DualSense driver setup ended.
-	pub driver_note: Option<crate::drivers::Note>,
-	/// `--mock-driver-removable`: the uninstall offers to remove the driver.
+	/// `--mock-driver=<exit code>`: how the setup of both drivers ended.
+	pub driver_code: Option<i32>,
+	/// `--mock-driver-removable`: the uninstall offers to remove the drivers.
 	pub driver_removable: bool,
 	/// `--mock-at=<screen>`: open straight on a screen (design review / screenshots).
 	pub at: Option<At>,
+}
+
+impl Mock {
+	pub fn notes(self) -> Vec<crate::drivers::Note> {
+		use crate::drivers::{setup_note, INSTALLED};
+		INSTALLED.iter().filter_map(|&d| setup_note(d, self.driver_code?)).collect()
+	}
 }
 
 /// A screen `--mock-at` opens on.
@@ -82,7 +89,7 @@ const ENTRIES: &[&str] = &[
 	"resources/icons/icon.ico",
 	"resources/interception/install-interception.exe",
 	"resources/interception/x64/interception.dll",
-	"resources/vigembus/ViGEmBus_Setup_x64.msi",
+	"resources/vigem/ViGEmBus.sys",
 	"resources/sdl/SDL3.dll",
 	"resources/opus/opus.dll",
 	"resources/lang/tr.json",
