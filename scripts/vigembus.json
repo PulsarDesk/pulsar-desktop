@@ -1,0 +1,20 @@
+{
+	"version": "1.22.0",
+	"installer": "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe",
+	"sha256": "89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a",
+	"archive": { "offset": 3771392, "size": 1786770 },
+	"x64": {
+		"files": {
+			"ViGEmBus.inf": "4231781a6db9ccf89987839a7b1ea5eed590b70190ad43cb1c7e03a1fb280bf8",
+			"ViGEmBus.sys": "b6d6fa5ca8334368fc366a3e78552efb74eef657061371b2de407aa158b0a11c",
+			"vigembus.cat": "44f7eacb1fc7f61276d508890d9115fca12fe3424afef56d6f975849d7158ff6"
+		}
+	},
+	"arm64": {
+		"files": {
+			"ViGEmBus.inf": "4231781a6db9ccf89987839a7b1ea5eed590b70190ad43cb1c7e03a1fb280bf8",
+			"ViGEmBus.sys": "25050043af90a0a8d2a20b47352e17df357a125b24092d49a0333c4ad9d28582",
+			"vigembus.cat": "d0554e1f4758e82b41719dcf3d7adbcb7ef3c2b8798e1af2a9504727a6239731"
+		}
+	}
+}

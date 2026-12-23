@@ -22,6 +22,8 @@ node_modules
 /src-tauri/resources/interception/Interception.zip
 /src-tauri/resources/interception/install-interception.exe
 /src-tauri/resources/ViGEmBus_Setup.exe
+/src-tauri/resources/vigem/*
+!/src-tauri/resources/vigem/LICENSE-ViGEmBus.txt
 /src-tauri/resources/virtual-audio-driver/
 /src-tauri/resources/nefcon/
 /src-tauri/resources/usbip/*

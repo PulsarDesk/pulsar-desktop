@@ -1,0 +1,2 @@
+# Signed driver files: byte for byte, the signature covers them.
+/drivers/** -text
