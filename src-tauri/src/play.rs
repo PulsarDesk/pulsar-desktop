@@ -1580,6 +1580,7 @@ pub(crate) async fn start_remote_play(
 		audio_quality,
 		// Audio parity rides the session too; a host without it ignores the field.
 		audio_fec: mos,
+		follows_codec: true,
 	};
 	if let Err(e) = request_stream(&mut sess, &req).await {
 		// Park ANY live pulsar-render child instead of killing it â€” regardless of whether

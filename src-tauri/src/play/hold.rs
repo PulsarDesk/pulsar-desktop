@@ -503,6 +503,7 @@ pub(super) async fn hold_session(
 				fec_rs: mos,
 				rfi: host_rfi && cur_codec != "av1",
 				audio_fec: mos,
+				follows_codec: true,
 			}
 		};
 	}

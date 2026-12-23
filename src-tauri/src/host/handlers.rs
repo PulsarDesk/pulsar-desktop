@@ -3237,7 +3237,7 @@ pub(super) fn make_on_stream(
 				req.encoder.clone()
 			};
 			let validated = super::linux_encoders(crate::process::validated_gst_encoders());
-			let ask = codec_to_stream(&req.codec, &req.decode_codecs, |c| validated.iter().any(|(_, have)| have.contains(&c)));
+			let ask = codec_to_stream(&req.codec, &req.decode_codecs, req.follows_codec, |c| validated.iter().any(|(_, have)| have.contains(&c)));
 			let (genc, gcodec) = crate::process::pick_gst(&validated, &enc_pref, &ask)
 				.unwrap_or((pipeline::gst::GstEncoder::X264, pipeline::VCodec::H264));
 			if codec_from_str(&ask) == pipeline::VCodec::Av1 && gcodec != pipeline::VCodec::Av1 {
@@ -3952,7 +3952,7 @@ pub(super) fn make_on_stream(
 			}
 			skip
 		};
-		let ask = codec_to_stream(&req.codec, &req.decode_codecs, |c| {
+		let ask = codec_to_stream(&req.codec, &req.decode_codecs, req.follows_codec, |c| {
 			#[cfg(any(windows, target_os = "macos"))]
 			let e = crate::process::encoder_for_codec(&ffmpeg, encoder, c, &cfg.vaapi_device, &skip);
 			#[cfg(target_os = "linux")]
@@ -5739,10 +5739,11 @@ mod no_encoder_message_tests {
 /// The codec to stream for a request that names `asked`: itself while an encoder here has it
 /// (`can`), else HEVC, then H.264, whichever the client decodes and an encoder has. A client that
 /// does not list its decoders gets H.264. `asked` again when nothing fits: the stream then ends in
-/// one clear error. The stats line names the change ([`codec_part`]) and the client follows it.
-fn codec_to_stream(asked: &str, client_decodes: &[String], can: impl Fn(pipeline::VCodec) -> bool) -> String {
+/// one clear error. The stats line names the change ([`codec_part`]) and the client follows it;
+/// one that does not (`follows`, every version before this) would stay black and gets the error.
+fn codec_to_stream(asked: &str, client_decodes: &[String], follows: bool, can: impl Fn(pipeline::VCodec) -> bool) -> String {
 	use pipeline::VCodec::{H264, H265};
-	let Some(want) = pipeline::VCodec::from_wire(asked).filter(|w| !can(*w)) else {
+	let Some(want) = pipeline::VCodec::from_wire(asked).filter(|w| follows && !can(*w)) else {
 		return asked.to_string();
 	};
 	let decodes = |c| match client_decodes {
@@ -5774,16 +5775,28 @@ mod codec_to_stream_tests {
 	fn a_codec_no_encoder_has_gives_way_to_one_both_sides_have() {
 		let all = set(&["h264", "h265", "av1"]);
 		let nvenc = |c| c != VCodec::Av1; // RTX 30: no AV1 encoder
-		assert_eq!(codec_to_stream("av1", &all, nvenc), "h265");
-		assert_eq!(codec_to_stream("av1", &set(&["h264", "av1"]), nvenc), "h264");
-		assert_eq!(codec_to_stream("av1", &[], nvenc), "h264", "decoders unknown: the safe one");
-		assert_eq!(codec_to_stream("h265", &all, |c| c == VCodec::H264), "h264");
+		assert_eq!(codec_to_stream("av1", &all, true, nvenc), "h265");
+		assert_eq!(codec_to_stream("av1", &set(&["h264", "av1"]), true, nvenc), "h264");
+		assert_eq!(codec_to_stream("av1", &[], true, nvenc), "h264", "decoders unknown: the safe one");
+		assert_eq!(codec_to_stream("h265", &all, true, |c| c == VCodec::H264), "h264");
 		// Never a codec the client does not decode or nothing here encodes.
-		assert_eq!(codec_to_stream("av1", &set(&["av1"]), nvenc), "av1");
-		assert_eq!(codec_to_stream("av1", &all, |_| false), "av1");
+		assert_eq!(codec_to_stream("av1", &set(&["av1"]), true, nvenc), "av1");
+		assert_eq!(codec_to_stream("av1", &all, true, |_| false), "av1");
 		// What works stays, and so does a name this version does not know.
-		assert_eq!(codec_to_stream("av1", &all, |_| true), "av1");
-		assert_eq!(codec_to_stream("auto", &all, nvenc), "auto");
+		assert_eq!(codec_to_stream("av1", &all, true, |_| true), "av1");
+		assert_eq!(codec_to_stream("auto", &all, true, nvenc), "auto");
+	}
+
+	#[test]
+	fn a_client_that_cannot_follow_keeps_its_codec_and_gets_the_error() {
+		// Desktop up to 0.48.1, the phone apps and the PS5 client: the field is not in their request.
+		let old = r#"{"port":5000,"audio_port":5002,"width":1920,"height":1080,"fps":60,"bitrate_kbps":15000,"codec":"av1","encoder":"auto"}"#;
+		let old: pulsar_core::service::StreamReq = serde_json::from_str(old).unwrap();
+		assert!(!old.follows_codec);
+		let nvenc = |c| c != VCodec::Av1;
+		assert_eq!(codec_to_stream(&old.codec, &set(&["h264", "h265", "av1"]), old.follows_codec, nvenc), "av1");
+		let m = super::no_encoder_message(&["NVIDIA NVENC"], VCodec::Av1, true);
+		assert!(m.contains(crate::host::CHOOSE_H264), "{m}");
 	}
 
 	#[test]
@@ -5792,7 +5805,7 @@ mod codec_to_stream_tests {
 		let nvenc = |c| c != VCodec::Av1;
 		// One session: H.264, then AV1 picked, then the client follows to what really streams.
 		let line = |asked: &str| {
-			let codec = VCodec::from_wire(&codec_to_stream(asked, &all, nvenc)).unwrap();
+			let codec = VCodec::from_wire(&codec_to_stream(asked, &all, true, nvenc)).unwrap();
 			format!("{} · NVIDIA NVENC · 1080p · 60fps · 15 Mbit target", codec_part(codec, asked))
 		};
 		assert_eq!(crate::play::decoder::host_moved(&line("h264"), "h264"), None);
