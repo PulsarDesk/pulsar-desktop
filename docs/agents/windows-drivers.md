@@ -164,8 +164,11 @@ test compares the two. The app checks the hashes at run time.
 - Not installed when Windows runs from a USB disk (or the disk type can't be read: VHD boot,
   some RAID drivers): with the filter on its hubs, such a Windows may not start any more
   (upstream #201). Needs Windows 10 1903.
-- Two packages; installing the filter makes Windows restart the USB hubs: mouse and keyboard can
-  stop for a second or two.
+- Two packages. Putting the filter on (or off) the hubs restarts them: keyboard, mouse, USB
+  network and USB disks are gone for 4 to 10 s. A program that holds a USB device open vetoes
+  that (ASUS Armoury Crate does) and pnputil answers 3010. A new controller works anyway (checked
+  on hardware 2026-12-23, sound included), so the setup answers 0 then
+  (`plan::install_needs_restart`). A removal with such a veto is not tested.
 - The official installer run next to ours leaves two controllers, which its `usbip.exe`
   refuses (`Driver::alone`). An elevated Pulsar removes its own one at the next start.
 

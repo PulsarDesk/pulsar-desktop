@@ -275,6 +275,15 @@ pub fn remove(f: &Facts) -> Remove {
 	Remove::All
 }
 
+/// Whether an install works only after a restart. `filter`: Windows could not restart every USB
+/// hub to put the filter on it, because a program holds a USB device open (seen with ASUS
+/// Armoury Crate, 2026-11-11). `controller`: it could not start our host controller. `new`:
+/// this setup created that controller; its own hub then starts with the filter, and the filter
+/// does nothing on the PC's real hubs, so those can wait for the next start.
+pub fn install_needs_restart(filter: bool, controller: bool, new: bool) -> bool {
+	controller || (filter && !new)
+}
+
 /// How a removal ended. `left`: packages of ours are still in Windows; `refused`: Windows
 /// rejected deleting one. It finishes a removal it accepted at the next start, but nothing
 /// tries a refused one again, so that is never "after a restart".
@@ -608,6 +617,16 @@ mod tests {
 			assert!(older("1.16.115.0", "1.17") && !older("1.17.333.0", "1.17"));
 			assert!(!older("1.21.442.0", "1.17") && !older("10.1.0.0", "1.17"));
 		}
+	}
+
+	#[test]
+	fn a_real_hub_in_use_asks_for_no_restart() {
+		// (filter, controller, new)
+		assert!(!install_needs_restart(false, false, true));
+		assert!(!install_needs_restart(true, false, true), "only the PC's own hubs wait");
+		// A repair keeps the controller: its hub may be the one that still lacks the filter.
+		assert!(install_needs_restart(true, false, false));
+		assert!(install_needs_restart(false, true, true));
 	}
 
 	#[test]

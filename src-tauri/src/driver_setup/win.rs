@@ -947,10 +947,11 @@ fn install_checked(f: &Facts, dir: &Path) -> Result<bool, String> {
 
 	// 2. A filter goes on every USB 3 hub; Windows restarts the hubs, so mouse and keyboard can
 	//    pause for a moment.
-	let mut restart = match d.usb_filter {
+	let filter = match d.usb_filter {
 		Some(inf) => pnputil(&["/add-driver", &path(inf), "/install"])?,
 		None => false,
 	};
+	let mut restart = false;
 
 	// 3. The device.
 	let created = match f.our_node() {
@@ -966,6 +967,7 @@ fn install_checked(f: &Facts, dir: &Path) -> Result<bool, String> {
 			Some(id)
 		}
 	};
+	let new = created.is_some();
 	match update_driver(d, &dir.join(d.device)) {
 		Ok(r) => restart |= r,
 		Err(e) => {
@@ -994,7 +996,10 @@ fn install_checked(f: &Facts, dir: &Path) -> Result<bool, String> {
 	restart |= nodes(d)
 		.iter()
 		.any(|n| m.node.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&n.0)) && needs_restart(n.1));
-	Ok(restart)
+	if filter && !restart {
+		note!("a USB hub was in use and gets the filter at the next start");
+	}
+	Ok(plan::install_needs_restart(filter, restart, new))
 }
 
 /// Delete a package Pulsar added, from Windows and from the devices that use it; whether a
