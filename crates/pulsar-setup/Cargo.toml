@@ -45,6 +45,7 @@ windows-sys = { version = "0.61", features = [
 	"Win32_Foundation",
 	"Win32_Globalization", # i18n: GetUserDefaultUILanguage (no saved app language yet)
 	"Win32_Graphics_Dwm",
+	"Win32_System_Com", # CoTaskMemFree
 	"Win32_System_Registry",
 	"Win32_System_SystemInformation", # GetSystemDirectoryW
 	"Win32_System_Threading",

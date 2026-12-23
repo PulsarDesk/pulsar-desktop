@@ -74,7 +74,7 @@
 	"uninstalled.title": "Pulsar uninstalled",
 	"uninstalled.sub": "You can close this window.",
 	"uninstalled.body": "App files, shortcuts and registration removed.",
-	"driver.restart": "{driver}: installed, works after the next restart of the computer.",
+	"driver.restart": "{driver}: installed, ready after the next restart of the computer.",
 	"driver.declined": "{driver}: not installed because admin rights were not given. Pulsar can add this later in Settings, Controllers.",
 	"driver.usbBoot": "{driver}: not installed. Windows runs from a USB disk, or its disk type could not be read.",
 	"driver.oldWindows": "{driver}: not installed, needs {windows} or newer.",

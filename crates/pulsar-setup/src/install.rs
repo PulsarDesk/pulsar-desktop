@@ -147,10 +147,9 @@ pub fn silent_install() -> Result<(), String> {
 	}
 }
 
-/// Remove the app: kill it, delete shortcuts + the registry entry, then delete the
-/// install dir via a detached `cmd` (this exe LIVES in that dir, so it can't remove
-/// itself while running — the shell does it after we exit). `drivers`: those the
-/// user ticked, installed by Pulsar. Blocking; what to tell about them.
+/// Remove the app: kill it, delete shortcuts + the registry entry, then the files it
+/// installed (remove.rs; this exe itself goes after its window closed). `drivers`: those
+/// the user ticked, installed by Pulsar. Blocking; what to tell about them.
 pub fn uninstall(drivers: &[crate::drivers::Driver]) -> Vec<crate::drivers::Note> {
 	let dir = installed_dir();
 	kill_running();
@@ -160,28 +159,11 @@ pub fn uninstall(drivers: &[crate::drivers::Driver]) -> Vec<crate::drivers::Note
 		flags.push("--firewall-remove".to_string());
 	}
 	let notes = crate::drivers::run(&dir, flags, drivers, true);
-	remove_shortcuts();
+	remove_shortcuts(&dir);
 	remove_uninstall_registry();
-	#[cfg(windows)]
-	{
-		use std::os::windows::process::CommandExt;
-		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-		const DETACHED_PROCESS: u32 = 0x0000_0008;
-		let _ = std::process::Command::new(system_program("cmd.exe"))
-			.args([
-				"/C",
-				&format!(
-					"ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"",
-					dir.display()
-				),
-			])
-			.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-			.spawn();
-	}
-	#[cfg(not(windows))]
-	{
-		let _ = std::fs::remove_dir_all(&dir);
-	}
+	// The list of what was installed: this uninstaller is the installer, package included.
+	let package = Payload::open(payload::embedded()).map(|p| p.files).unwrap_or_default();
+	crate::remove::delete_files(&dir, package.iter().map(|f| f.path.as_str()));
 	notes
 }
 
@@ -428,22 +410,32 @@ fn kill_running() {
 
 // ── Shortcuts (Start Menu + optional Desktop) ─────────────────────────────────
 
+/// Where Windows keeps this user's `id` folder. OneDrive and others move the desktop, so
+/// `%USERPROFILE%\Desktop` may not even exist.
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+	use std::os::windows::ffi::OsStringExt;
+	let mut p: *mut u16 = std::ptr::null_mut();
+	// SAFETY: on success `p` is a NUL-terminated text; it is freed in both cases, as documented.
+	unsafe {
+		let ok = windows_sys::Win32::UI::Shell::SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0;
+		let dir = ok.then(|| {
+			let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+			PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len)))
+		});
+		windows_sys::Win32::System::Com::CoTaskMemFree(p.cast());
+		dir
+	}
+}
+
 #[cfg(windows)]
 fn shortcut_paths() -> Vec<(PathBuf, bool)> {
+	use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs};
 	// (lnk path, is_desktop)
-	let mut v = Vec::new();
-	if let Some(appdata) = std::env::var_os("APPDATA") {
-		v.push((
-			PathBuf::from(appdata)
-				.join(r"Microsoft\Windows\Start Menu\Programs")
-				.join(format!("{APP_NAME}.lnk")),
-			false,
-		));
-	}
-	if let Some(profile) = std::env::var_os("USERPROFILE") {
-		v.push((PathBuf::from(profile).join("Desktop").join(format!("{APP_NAME}.lnk")), true));
-	}
-	v
+	[(FOLDERID_Programs, false), (FOLDERID_Desktop, true)]
+		.iter()
+		.filter_map(|(id, desktop)| Some((known_folder(id)?.join(format!("{APP_NAME}.lnk")), *desktop)))
+		.collect()
 }
 
 /// WScript.Shell COM via powershell: no extra COM plumbing in Rust for a two-line shortcut write.
@@ -479,11 +471,30 @@ fn write_shortcuts(dir: &Path, desktop: bool) {
 	}
 }
 
-fn remove_shortcuts() {
+fn remove_shortcuts(dir: &Path) {
 	#[cfg(windows)]
 	for (lnk, _) in shortcut_paths() {
-		let _ = std::fs::remove_file(lnk);
+		remove_shortcut(&lnk, &dir.join("pulsar.exe"));
 	}
+	#[cfg(not(windows))]
+	let _ = dir;
+}
+
+/// Only one that starts `target`: another Pulsar on this PC can have one of the same name.
+#[cfg(windows)]
+fn remove_shortcut(lnk: &Path, target: &Path) {
+	use std::os::windows::process::CommandExt;
+	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+	if !lnk.exists() {
+		return;
+	}
+	let script = "if ((New-Object -ComObject WScript.Shell).CreateShortcut($env:PULSAR_LNK).TargetPath -eq $env:PULSAR_TARGET) { Remove-Item -LiteralPath $env:PULSAR_LNK -Force }";
+	let _ = std::process::Command::new(system_program("powershell.exe"))
+		.args(["-NoProfile", "-NonInteractive", "-Command", script])
+		.env("PULSAR_LNK", lnk)
+		.env("PULSAR_TARGET", target)
+		.creation_flags(CREATE_NO_WINDOW)
+		.status();
 }
 
 // ── Registry: HKCU uninstall entry ────────────────────────────────────────────
@@ -642,7 +653,19 @@ mod tests {
 		let lnk = dir.join("Pulsar.lnk");
 		make_shortcut(&lnk, &target, &dir);
 		assert!(std::fs::metadata(&lnk).is_ok_and(|m| m.len() > 0));
+		remove_shortcut(&lnk, &dir.join("another.exe"));
+		assert!(lnk.exists(), "it starts another program");
+		remove_shortcut(&lnk, &target);
+		assert!(!lnk.exists());
 		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn shortcuts_go_where_windows_keeps_the_desktop() {
+		let paths = shortcut_paths();
+		assert_eq!(paths.len(), 2);
+		assert!(paths.iter().all(|(p, _)| p.parent().is_some_and(Path::is_dir)), "{paths:?}");
+		assert!(paths[0].0.ends_with(r"Start Menu\Programs\Pulsar.lnk"), "{paths:?}");
 	}
 
 	#[test]
@@ -656,6 +679,7 @@ mod tests {
 			("firewall.rs", include_str!("firewall.rs")),
 			("drivers.rs", include_str!("drivers.rs")),
 			("main.rs", include_str!("main.rs")),
+			("remove.rs", include_str!("remove.rs")),
 		] {
 			// In two parts, so that this line is not found.
 			assert!(!src.contains(concat!("Command::", "new(\"")), "{file}: a bare program name");

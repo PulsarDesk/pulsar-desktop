@@ -25,6 +25,7 @@ mod i18n;
 mod install;
 mod mock;
 mod payload;
+mod remove;
 mod ui;
 
 use std::path::PathBuf;
@@ -140,6 +141,7 @@ fn main() {
 			Ok(Box::new(app))
 		}),
 	);
+	remove::finish();
 }
 
 /// Holds the "a setup window is open" mutex for the process lifetime. `None` = another setup
