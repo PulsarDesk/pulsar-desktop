@@ -150,10 +150,24 @@ jobs:
         run: |
           set +e
           Xvfb :98 -screen 0 1920x1080x24 & export DISPLAY=:98; sleep 2
-          printf 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Pulsar\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\nm=video 59876 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\n' > t.sdp
+          printf 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Pulsar\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\nm=video 59876 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\na=x-pulsar-unix:pulsar-smoke\r\n' > t.sdp
+          # As the app does: every RTP packet goes on to the renderer's own (abstract) Unix socket.
+          cat > forward.py <<'PY'
+          import socket
+          rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          rtp.bind(("127.0.0.1", 59876))
+          out = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+          while True:
+              packet = rtp.recv(65536)
+              try:
+                  out.sendto(packet, "\0pulsar-smoke")
+              except OSError:
+                  pass  # the renderer does not listen yet
+          PY
+          python3 forward.py & fwpid=$!
           ffmpeg -hide_banner -loglevel error -re -f lavfi -i testsrc2=size=1280x720:rate=30 -c:v libx264 -preset ultrafast -tune zerolatency -g 15 -pix_fmt yuv420p -f rtp -payload_type 96 rtp://127.0.0.1:59876 & ffpid=$!
           timeout 25 ./target/debug/pulsar-render t.sdp --mode remote > render.out 2> render.err
-          kill $ffpid 2>/dev/null
+          kill $ffpid $fwpid 2>/dev/null
           echo "--- stdout"; grep -E "vidsink-(fps|dims|dec)" render.out | tail -8
           echo "--- stderr"; tail -40 render.err
           grep -qE "^vidsink-fps [1-9]" render.out
