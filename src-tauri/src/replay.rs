@@ -1567,6 +1567,11 @@ mod tests {
 		ffmpeg("ffmpeg", &["-hide_banner", "-version"]).is_ok_and(|o| o.status.success()).then(|| "ffmpeg".to_string())
 	}
 
+	fn has_encoder(bin: &str, name: &str) -> bool {
+		let o = ffmpeg(bin, &["-hide_banner", "-encoders"]).unwrap();
+		String::from_utf8_lossy(&o.stdout).lines().any(|l| l.split_whitespace().nth(1) == Some(name))
+	}
+
 	/// Encode `frames` of testsrc at 30 fps with AUDs, split into access units.
 	fn encode(bin: &str, codec: VCodec, frames: u32, dir: &Path, hdr: bool, size: &str) -> Vec<Vec<u8>> {
 		let (enc, params, fmt, ext): (&str, &[&str], &str, &str) = match codec {
@@ -1578,7 +1583,11 @@ mod tests {
 				"hevc",
 			),
 			VCodec::Hevc => ("libx265", &["-x265-params", "aud=1:keyint=60:bframes=0:log-level=error"], "hevc", "hevc"),
-			VCodec::Av1 => ("libaom-av1", &["-cpu-used", "8", "-g", "60", "-lag-in-frames", "0"], "obu", "obu"),
+			VCodec::Av1 if has_encoder(bin, "libaom-av1") => {
+				("libaom-av1", &["-cpu-used", "8", "-g", "60", "-lag-in-frames", "0"], "obu", "obu")
+			}
+			// Homebrew's ffmpeg has no libaom.
+			VCodec::Av1 => ("libsvtav1", &["-preset", "10", "-g", "60", "-svtav1-params", "pred-struct=1"], "obu", "obu"),
 		};
 		let out = dir.join(format!("src.{ext}"));
 		let o = out.to_string_lossy().into_owned();

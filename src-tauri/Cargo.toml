@@ -205,6 +205,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # objc2-app-kit 0.3 tao already pulls in — no new crates, only the features they need.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSApplication", "NSRunningApplication", "NSWindow", "NSResponder"] }
 
+# The app itself only writes PNG there; desk_thumb.rs's test reads the JPEG macOS made.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
 # Linux client-side input capture: grab the local keyboard+mouse (evdev) and forward to
 # the host while the embedded native renderer covers the webview (the Linux analog of the
 # Windows kbdhook/Interception path). evdev 0.13; pulsar-core still uses evdev 0.12 (a
