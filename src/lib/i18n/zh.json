@@ -1001,7 +1001,7 @@
 	"vigem.title": "虚拟手柄驱动",
 	"vigem.missing": "未安装或无法工作。没有它，在这台电脑上游玩的人的手柄无法传到游戏。",
 	"vigem.busy": "正在处理… 如需管理员权限，请批准。",
-	"vigem.out.oldWindows": "未安装：驱动需要 Windows 10（ARM 为版本 1709）或更高版本。",
+	"vigem.out.oldWindows": "未安装：驱动需要 Windows 10 版本 1607（ARM 为 1709）或更高版本。",
 	"vigem.out.official": "已安装的 ViGEm Bus Driver 没有响应。Pulsar 不会更改它：请重启电脑，或重新安装 ViGEm Bus Driver。",
 	"vigem.out.oldDriver": "已安装的 ViGEm Bus Driver 版本过旧：虚拟 DualShock 4 没有 PS 键。请安装 ViGEm Bus Driver 1.22.0。",
 	"devices.password": "密码",

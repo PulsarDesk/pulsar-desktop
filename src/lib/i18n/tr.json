@@ -1001,7 +1001,7 @@
 	"vigem.title": "Sanal oyun kolu sürücüsü",
 	"vigem.missing": "Kurulu değil ya da çalışmıyor. O olmadan, bu bilgisayarda oynayanların kolları oyunlara ulaşmaz.",
 	"vigem.busy": "Çalışıyor… Yönetici izni istenirse onayla.",
-	"vigem.out.oldWindows": "Kurulmadı: sürücü Windows 10 (ARM'de sürüm 1709) veya daha yenisini ister.",
+	"vigem.out.oldWindows": "Kurulmadı: sürücü Windows 10 sürüm 1607 (ARM'de 1709) veya daha yenisini ister.",
 	"vigem.out.official": "Kurulu ViGEm Bus Driver yanıt vermiyor. Pulsar onu değiştirmez: bilgisayarı yeniden başlat ya da ViGEm Bus Driver'ı yeniden kur.",
 	"vigem.out.oldDriver": "Kurulu ViGEm Bus Driver eski: onunla sanal DualShock 4 kolunun PS tuşu olmaz. ViGEm Bus Driver 1.22.0 sürümünü kur.",
 	"devices.password": "Şifre",

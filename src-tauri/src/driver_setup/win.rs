@@ -532,6 +532,17 @@ fn nodes(d: &Driver) -> Vec<(String, u32)> {
 	out
 }
 
+/// The problem code Windows shows for a device, 0 = none.
+fn device_problem(devinst: u32) -> u32 {
+	let (mut status, mut problem) = (0, 0);
+	let known = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0) == CR_SUCCESS };
+	if known && status & DN_HAS_PROBLEM != 0 {
+		problem
+	} else {
+		0
+	}
+}
+
 /// Windows says this device works only after a restart.
 fn needs_restart(devinst: u32) -> bool {
 	let (mut status, mut problem) = (0, 0);
@@ -889,9 +900,10 @@ fn install(f: &Facts) -> Outcome {
 				}
 				std::thread::sleep(Duration::from_millis(250));
 			}
-			note!("installed, but the driver does not answer");
+			let problem = nodes(d).iter().find(|n| d.is_ours(&n.0)).map_or(0, |n| device_problem(n.1));
+			note!("installed, but the driver does not answer (device problem {problem})");
 			note_setupapi_lines(d);
-			Outcome::RestartNeeded
+			plan::silent_driver(problem)
 		}
 		Err(e) => {
 			note!("{e}");

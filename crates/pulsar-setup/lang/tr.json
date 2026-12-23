@@ -89,7 +89,7 @@
 	"driver.name.vigem": "Sanal oyun kolu sürücüsü",
 	"driver.name.usbip": "Sanal DualSense sürücüsü",
 	"driver.name.both": "Sanal oyun kolu ve DualSense sürücüleri",
-	"driver.windows.vigem": "Windows 10 (ARM'de sürüm 1709)",
+	"driver.windows.vigem": "Windows 10 sürüm 1607 (ARM'de 1709)",
 	"driver.windows.usbip": "Windows 10 sürüm 1903",
 	"driver.wrongArch": "{driver}: kurulmadı. Bu Pulsar başka bir işlemci türü için; bu bilgisayara uygun Pulsar'ı kur.",
 	"uninstall.vigem": "Oyun kolu sürücüsünü de kaldır (DS4Windows, Sunshine kullanabilir)",

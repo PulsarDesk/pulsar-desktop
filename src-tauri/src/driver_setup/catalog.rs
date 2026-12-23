@@ -174,8 +174,8 @@ pub static VIGEM: Driver = Driver {
 	class: 0x4D36E97D_E325_11CE_BFC1_08002BE10318,
 	node_name: "PULSAR_VIGEM",
 	record: r"SOFTWARE\Pulsar\VigemDriver",
-	// From the signed catalogs: Windows 10, and 1709 on ARM64.
-	min_build: (10240, 16299),
+	// Version 1607, the first whose pnputil knows /add-driver; 1709 on ARM64, from the catalog.
+	min_build: (14393, 16299),
 	alone: false,
 	log_words: &["vigembus", "ViGEmBus"],
 };

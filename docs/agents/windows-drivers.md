@@ -80,7 +80,9 @@ Rules for both:
   folder is writable for the user); check the hashes and Microsoft's signature on the catalogs
   (the arm64 `.sys` files have no signature of their own, the catalog covers them); `pnputil
   /add-driver`; create the device; put the driver on it; wait until it answers. A failure takes
-  the new device away again.
+  the new device away again. A driver that is in place but does not answer: "works after the next
+  restart", unless Windows reports a problem with the device (it blocks the driver, say); that is a
+  failure (30), with the problem code in the log.
 - Our device is `ROOT\PULSAR_VIGEM\nnnn` / `ROOT\PULSAR_USBIP\nnnn`. The official ones are named after
   their class (`ROOT\SYSTEM\nnnn`, `ROOT\USB\nnnn`), a number Windows gives again, so only the name
   tells ours from another program's. With another program's device next to ours nothing is
@@ -135,7 +137,8 @@ the result with the committed files. `.gitattributes` keeps git from changing a 
   update it; the row says to install 1.22.0.
 - Windows does not say which programs use the bus. A pad that is plugged in blocks the removal;
   for the rest, the uninstall question names DS4Windows and Sunshine.
-- No filter, so no USB hub restart and no rule about USB disks. Windows 10, on ARM64 1709.
+- No filter, so no USB hub restart and no rule about USB disks. Windows 10 1607 (older
+  ones have no `pnputil /add-driver`), on ARM64 1709.
 
 **Checking the driver on a PC:** pulsar-core's `vigem_check` example (`status`, `check`, `cycles`,
 `crash`) plugs in both pads, reads buttons and sticks back through Windows and sends rumble; the

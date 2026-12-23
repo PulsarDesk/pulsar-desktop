@@ -169,7 +169,7 @@ Var DriverNote
   ; ViGEmBus — virtual Xbox 360 and DualShock 4 pads. usbip-win2 — the host's virtual wired
   ; DualSense.
   StrCpy $DriverNote ""
-  !insertmacro PULSAR_DRIVER_SETUP vigem "virtual gamepad driver" "Windows 10 (on ARM: version 1709)" ""
+  !insertmacro PULSAR_DRIVER_SETUP vigem "virtual gamepad driver" "Windows 10 version 1607 (on ARM: 1709)" ""
   !insertmacro PULSAR_DRIVER_SETUP usbip "virtual DualSense driver" "Windows 10 version 1903" usb
 
   ; The app loads interception.dll from next to its exe at runtime.

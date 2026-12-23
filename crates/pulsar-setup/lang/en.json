@@ -89,7 +89,7 @@
 	"driver.name.vigem": "Virtual gamepad driver",
 	"driver.name.usbip": "Virtual DualSense driver",
 	"driver.name.both": "Virtual gamepad and DualSense drivers",
-	"driver.windows.vigem": "Windows 10 (on ARM: version 1709)",
+	"driver.windows.vigem": "Windows 10 version 1607 (on ARM: 1709)",
 	"driver.windows.usbip": "Windows 10 version 1903",
 	"driver.wrongArch": "{driver}: not installed. This Pulsar is for another processor type; install the Pulsar for this PC.",
 	"uninstall.vigem": "Also remove the gamepad driver (DS4Windows, Sunshine may use it too)",

@@ -1001,7 +1001,7 @@
 	"vigem.title": "Virtual gamepad driver",
 	"vigem.missing": "Not installed or not working. Without it, the controllers of people who play on this PC do not reach the games.",
 	"vigem.busy": "Working… Approve if asked for admin rights.",
-	"vigem.out.oldWindows": "Not installed: the driver needs Windows 10 (on ARM: version 1709) or newer.",
+	"vigem.out.oldWindows": "Not installed: the driver needs Windows 10 version 1607 (on ARM: 1709) or newer.",
 	"vigem.out.official": "The installed ViGEm Bus Driver does not answer. Pulsar does not change it: restart the computer, or install ViGEm Bus Driver again.",
 	"vigem.out.oldDriver": "The installed ViGEm Bus Driver is old: a virtual DualShock 4 has no PS button with it. Install ViGEm Bus Driver 1.22.0.",
 	"devices.password": "Password",

@@ -284,6 +284,17 @@ pub fn install_needs_restart(filter: bool, controller: bool, new: bool) -> bool 
 	controller || (filter && !new)
 }
 
+/// The driver is in place but does not answer. `problem`: what Windows says about our device, 0 =
+/// nothing. Only a restart that Windows asks for, or a device without a problem, can still turn
+/// out well by itself. A driver Windows blocks (39, 48, 52) never will, so do not promise it.
+pub fn silent_driver(problem: u32) -> Outcome {
+	const CM_PROB_NEED_RESTART: u32 = 14;
+	match problem {
+		0 | CM_PROB_NEED_RESTART => Outcome::RestartNeeded,
+		_ => Outcome::Failed,
+	}
+}
+
 /// How a removal ended. `left`: packages of ours are still in Windows; `refused`: Windows
 /// rejected deleting one. It finishes a removal it accepted at the next start, but nothing
 /// tries a refused one again, so that is never "after a restart".
@@ -535,8 +546,8 @@ mod tests {
 		#[test]
 		fn which_windows() {
 			let no = |f: Facts, o| assert_eq!(setup(&f, false), Setup::Refuse(o));
-			no(Facts { build: 9600, ..pc(&[], false) }, Outcome::OldWindows);
-			assert_eq!(setup(&Facts { build: 10240, ..pc(&[], false) }, false), Setup::Install);
+			no(Facts { build: 10586, ..pc(&[], false) }, Outcome::OldWindows);
+			assert_eq!(setup(&Facts { build: 14393, ..pc(&[], false) }, false), Setup::Install);
 			let arm = Facts {
 				files: FileSet::Complete(Arch::Arm64),
 				native: Some(Arch::Arm64),
@@ -630,6 +641,15 @@ mod tests {
 	}
 
 	#[test]
+	fn a_driver_windows_blocks_is_not_promised_after_a_restart() {
+		assert_eq!(silent_driver(0), Outcome::RestartNeeded);
+		assert_eq!(silent_driver(14), Outcome::RestartNeeded);
+		for blocked in [10, 28, 39, 48, 52] {
+			assert_eq!(silent_driver(blocked), Outcome::Failed);
+		}
+	}
+
+	#[test]
 	fn a_package_windows_refused_to_delete_is_not_gone_after_a_restart() {
 		assert_eq!(removed(false, false, false), Outcome::Done);
 		assert_eq!(removed(false, false, true), Outcome::RestartNeeded);
@@ -695,6 +715,21 @@ mod tests {
 				nsh.contains(&format!("!define DRIVER_{name} {}", o.code())),
 				"installer-hooks.nsh {name}"
 			);
+		}
+	}
+
+	/// The NSIS installer is elevated and starts from a folder the user can write to.
+	#[test]
+	fn the_nsis_hooks_start_programs_by_full_path() {
+		let nsh = include_str!("../../installer-hooks.nsh");
+		let runs: Vec<&str> = nsh
+			.lines()
+			.map(str::trim)
+			.filter_map(|l| l.strip_prefix("ExecWait ").or_else(|| l.strip_prefix("nsExec::ExecToLog ")))
+			.collect();
+		assert!(runs.len() > 5);
+		for r in runs {
+			assert!(r.starts_with("'\"$INSTDIR\\") || r.starts_with("'\"$SYSDIR\\"), "{r}");
 		}
 	}
 
