@@ -104,7 +104,9 @@ Var DriverNote
 
 ; SYSTEM input agent (PulsarSysAgent service, docs/agents/system-agent.md). Before the files
 ; are copied, stop the installed service so the update can replace its exe: `stop` ends the
-; service, and the service ends its helpers. taskkill catches a helper that outlived it.
+; service, and the service ends its helpers. taskkill catches a helper that outlived it; by its
+; full path, because Windows looks for a bare name next to this (elevated) installer first, and
+; that is the Downloads or a temp folder.
 ; A first install has no exe here yet; a service registered elsewhere does not lock $INSTDIR.
 !macro NSIS_HOOK_PREINSTALL
   Push $0
@@ -112,7 +114,7 @@ Var DriverNote
     DetailPrint "Pulsar: stopping the system agent service..."
     nsExec::ExecToLog '"$INSTDIR\resources\pulsar-sysagent.exe" stop'
     Pop $0
-    nsExec::ExecToLog 'taskkill /F /IM pulsar-sysagent.exe'
+    nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM pulsar-sysagent.exe'
     Pop $0
   sysagent_pre_done:
   Pop $0
@@ -202,11 +204,12 @@ Var DriverNote
 !macro NSIS_HOOK_PREUNINSTALL
   ; Remove the SYSTEM input agent service (its exe is deleted with $INSTDIR).
   Push $0
-  IfFileExists "$INSTDIR\resources\pulsar-sysagent.exe" 0 +5
+  IfFileExists "$INSTDIR\resources\pulsar-sysagent.exe" 0 sysagent_un_done
     nsExec::ExecToLog '"$INSTDIR\resources\pulsar-sysagent.exe" uninstall'
     Pop $0
-    nsExec::ExecToLog 'taskkill /F /IM pulsar-sysagent.exe'
+    nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM pulsar-sysagent.exe'
     Pop $0
+  sysagent_un_done:
   Pop $0
   IfFileExists "$INSTDIR\pulsar.exe" 0 +2
     ExecWait '"$INSTDIR\pulsar.exe" --firewall-remove'
