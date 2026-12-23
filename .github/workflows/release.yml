@@ -2,11 +2,11 @@ name: Main pipeline
 
 # The one pipeline of a push to `main`. In parallel: CI (ci.yml: tests on every OS, frontend,
 # RustSec audit), Platform smoke (platform-smoke.yml: the app built, tested and started on
-# real macOS + Linux) and the release builds below. Any job that fails stops the whole run
+# a real Linux) and the release builds below. Any job that fails stops the whole run
 # (its last step cancels it), and `publish` runs only when CI, smoke and the builds all
 # passed — a red check can never ship to the auto-updater. Exceptions, as before: the
-# experimental Windows ARM64 build and the best-effort Orange Pi build never stop or hold
-# back a release.
+# experimental Windows ARM64 build, the best-effort Orange Pi build and the tests on a real
+# Mac (macos-check.yml) never stop or hold back a release.
 #
 # Release: semantic-release computes the next version from Conventional Commits and creates
 # a git TAG + GitHub Release ONLY — it never commits back to the repo (no
@@ -88,8 +88,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest,     name: macos-arm64, args: '--target aarch64-apple-darwin', rust_targets: 'aarch64-apple-darwin', fetch_args: '' }
-          - { os: macos-latest,     name: macos-x64,   args: '--target x86_64-apple-darwin',  rust_targets: 'x86_64-apple-darwin',  fetch_args: '' }
           - { os: windows-latest,   name: windows-x64, args: '', rust_targets: '', fetch_args: '' }
           # Windows on ARM (Snapdragon X): cross-built on the x64 runner. Best-effort until
           # there is ARM64 hardware to test on — a failure here never blocks the release.
@@ -248,19 +246,7 @@ jobs:
 
       # Point the updater at this branch's channel (build-only edit, not committed).
       - name: Point updater at this branch's channel
-        shell: bash
-        run: |
-          node -e '
-            const fs=require("fs"); const p="src-tauri/tauri.conf.json";
-            const c=JSON.parse(fs.readFileSync(p));
-            const ch=(process.env.GITHUB_REF_NAME==="dev")
-              ? "updater-dev/latest-dev.json" : "updater-latest/latest.json";
-            c.plugins.updater.endpoints=[
-              `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/${ch}`
-            ];
-            fs.writeFileSync(p, JSON.stringify(c,null,2));
-            console.log("endpoint ->", c.plugins.updater.endpoints[0]);
-          '
+        run: node scripts/updater-channel.mjs
 
       # Software H.264 + HEVC decoding in one 2.5 MB file, libgstpulsarlibav.so, for every Linux
       # bundle: FFmpeg's two decoders behind GStreamer's own plugin (the script says why).
@@ -301,49 +287,6 @@ jobs:
           jq -s '.[0] * .[1]' "$RUNNER_TEMP/appimage.conf.json" "$RUNNER_TEMP/deps.json" > "$RUNNER_TEMP/linux-bundle.conf.json"
           mv "$RUNNER_TEMP/linux-bundle.conf.json" "$RUNNER_TEMP/appimage.conf.json"
 
-      # macOS host virtual gamepad (pulsar-core input/mac_hid.rs) needs the RESTRICTED
-      # entitlement com.apple.developer.hid.virtual.device: a Developer ID signature plus an
-      # embedded provisioning profile that grants it. Only when those secrets exist is the
-      # build signed with src-tauri/entitlements/virtual-hid.plist; otherwise it stays
-      # ad-hoc WITHOUT the entitlement (claiming it without the profile makes macOS refuse
-      # to launch the app) and the host falls back to a no-op pad + a notice on both ends.
-      # Secrets: APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD,
-      # APPLE_SIGNING_IDENTITY, APPLE_TEAM_ID, APPLE_PROVISIONING_PROFILE (base64).
-      # Untested: no Apple Developer account is set up for this repo yet.
-      - name: macOS signing overlay (virtual HID entitlement)
-        id: macsign
-        if: startsWith(matrix.os, 'macos')
-        shell: bash
-        env:
-          PROFILE_B64: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
-          CERT_B64: ${{ secrets.APPLE_CERTIFICATE }}
-          CERT_PW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -z "$PROFILE_B64" ] || [ -z "$CERT_B64" ] || [ -z "$SIGN_ID" ] || [ -z "$TEAM_ID" ]; then
-            echo "No Apple signing secrets: ad-hoc build, macOS virtual gamepad unavailable."
-            echo "args=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "$PROFILE_B64" | base64 --decode > "$RUNNER_TEMP/embedded.provisionprofile"
-          APP_ID="$(python3 -c 'import json;print(json.load(open("src-tauri/tauri.conf.json"))["identifier"])')"
-          ENT="$RUNNER_TEMP/entitlements.plist"
-          cp src-tauri/entitlements/virtual-hid.plist "$ENT"
-          /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $TEAM_ID.$APP_ID" "$ENT"
-          /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $TEAM_ID" "$ENT"
-          cat > "$RUNNER_TEMP/macsign.conf.json" <<EOF
-          {"bundle":{"macOS":{"signingIdentity":"$SIGN_ID","entitlements":"$ENT",
-            "files":{"embedded.provisionprofile":"$RUNNER_TEMP/embedded.provisionprofile"}}}}
-          EOF
-          # tauri-bundler imports the certificate into a temporary keychain from these.
-          {
-            echo "APPLE_CERTIFICATE=$CERT_B64"
-            echo "APPLE_CERTIFICATE_PASSWORD=$CERT_PW"
-            echo "APPLE_SIGNING_IDENTITY=$SIGN_ID"
-          } >> "$GITHUB_ENV"
-          echo "args=--config $RUNNER_TEMP/macsign.conf.json" >> "$GITHUB_OUTPUT"
-
       - name: Build app bundles
         id: tauri
         uses: tauri-apps/tauri-action@v0
@@ -356,7 +299,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: .
-          args: ${{ matrix.args }} ${{ startsWith(matrix.os, 'ubuntu') && format('--config {0}/appimage.conf.json', runner.temp) || '' }} ${{ steps.macsign.outputs.args }} ${{ steps.rkmpp.outputs.args }}
+          args: ${{ matrix.args }} ${{ startsWith(matrix.os, 'ubuntu') && format('--config {0}/appimage.conf.json', runner.temp) || '' }} ${{ steps.rkmpp.outputs.args }}
 
       # Fallback for the step above: it failed with the Rockchip variant's resources in the
       # bundle, so build the bundles exactly as a release without the variant would. A failure
@@ -409,19 +352,6 @@ jobs:
               echo "  - skip (not a file): $p"
             fi
           done
-          # macOS updater artifact is named Pulsar.app.tar.gz for BOTH arches, so it
-          # (and its .sig) collide as release assets. Stamp the arch so names are
-          # unique AND match the manifest's darwin-<arch> regexes.
-          case "${{ matrix.name }}" in
-            macos-arm64) MARCH=aarch64 ;;
-            macos-x64)   MARCH=x64 ;;
-            *)           MARCH='' ;;
-          esac
-          if [ -n "$MARCH" ]; then
-            for f in release-artifacts/Pulsar.app.tar.gz release-artifacts/Pulsar.app.tar.gz.sig; do
-              [ -f "$f" ] && mv "$f" "${f/Pulsar.app/Pulsar_${MARCH}.app}"
-            done
-          fi
           ls -la release-artifacts
           echo "signatures:"; ls release-artifacts/*.sig 2>/dev/null || echo "  (none — check signing env)"
 
@@ -482,6 +412,95 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel ${{ github.run_id }} -R ${{ github.repository }}
 
+  # 2a. The macOS apps, built on Linux: GitHub's Macs were out of capacity for hours. The SDK is
+  #     Apple's own, repackaged; its hash pins the content. Tauri bundles nothing for macOS on
+  #     Linux, so scripts/macos/bundle.py does. Checked on a real Mac afterwards (macos-check).
+  #     Ad hoc signed, as before. The host's virtual gamepad (pulsar-core input/mac_hid.rs)
+  #     would need a Developer ID and a profile with com.apple.developer.hid.virtual.device
+  #     (src-tauri/entitlements/virtual-hid.plist); without them it is a no-op pad with a notice.
+  macos:
+    name: Build app · ${{ matrix.name }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.published == 'true' && vars.ENABLE_DESKTOP_RELEASE == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, target: aarch64-apple-darwin, arch: aarch64 }
+          - { name: macos-x64,   target: x86_64-apple-darwin,  arch: x64 }
+    runs-on: ubuntu-26.04
+    env:
+      SDK: MacOSX26.1.sdk
+      SDK_SHA256: beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c
+      DMG_REV: fa1f1561cad074f5bd75811d3914a4d6191679e1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the packaging tools (HFS+ and .dmg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm cmake nasm hfsprogs zlib1g-dev libbz2-dev liblzma-dev
+          git init -q "$RUNNER_TEMP/dmg" && cd "$RUNNER_TEMP/dmg"
+          git fetch -q --depth 1 https://github.com/mozilla/libdmg-hfsplus "$DMG_REV" && git checkout -q FETCH_HEAD
+          cmake -B build -DCMAKE_BUILD_TYPE=Release . && make -C build -j4
+          echo "$PWD/build/hfs" >> "$GITHUB_PATH"; echo "$PWD/build/dmg" >> "$GITHUB_PATH"
+      - name: Get the macOS SDK
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 -o sdk.tar.xz "https://github.com/joseluisq/macosx-sdks/releases/download/26.1/$SDK.tar.xz"
+          echo "$SDK_SHA256  sdk.tar.xz" | sha256sum -c
+          mkdir sdk && tar xJf sdk.tar.xz -C sdk
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}-on-linux
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Stamp version
+        run: bun scripts/bump-version.mjs ${{ needs.prepare.outputs.version }}
+      - name: Point updater at this branch's channel
+        run: node scripts/updater-channel.mjs
+      - name: Build
+        run: |
+          . scripts/macos/cross-env.sh "$RUNNER_TEMP/sdk/$SDK"
+          cargo build --release -p pulsar-render --target ${{ matrix.target }}
+          mkdir -p src-tauri/resources
+          cp target/${{ matrix.target }}/release/pulsar-render src-tauri/resources/
+          bun run tauri build --no-bundle --target ${{ matrix.target }}
+      - name: Bundle, and sign for the updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          python3 scripts/macos/bundle.py target/${{ matrix.target }}/release/pulsar \
+            "${{ needs.prepare.outputs.version }}" ${{ matrix.arch }} release-artifacts
+          # The version goes into the signature, as `tauri build` does it.
+          bun run tauri signer sign --app-version "${{ needs.prepare.outputs.version }}" release-artifacts/*.app.tar.gz
+          ls -la release-artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.name }}
+          path: release-artifacts/*
+          if-no-files-found: error
+      - name: Stop the whole run (a job failed)
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel ${{ github.run_id }} -R ${{ github.repository }}
+
+  # On a real Mac. `publish` does not wait for it.
+  macos-check:
+    name: macOS check
+    needs: [prepare, macos]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    uses: ./.github/workflows/macos-check.yml
+    with:
+      app: ${{ needs.macos.result == 'success' }}
+    permissions:
+      contents: read
+
   # 2b. The Orange Pi 5 build: a .deb on Ubuntu 22.04 arm64 linked against the Rockchip
   #     multimedia PPA's ffmpeg (rkmpp hardware decoding) — the generic linux-arm64 bundles
   #     decode through GStreamer, in software on the board unless their rkmpp variant runs. Its updater points at
@@ -527,11 +546,11 @@ jobs:
   #    commit) and attach all installers + publish the rolling auto-update manifest.
   publish:
     name: Publish release
-    needs: [ci, smoke, prepare, build, opi5]
+    needs: [ci, smoke, prepare, build, macos, opi5]
     # `always()`: the opi5 build is best effort — publish when the main matrix, CI and the
     # platform smoke succeeded, whatever opi5 did (its assets and channel are simply missing
     # if it failed).
-    if: ${{ always() && needs.ci.result == 'success' && needs.smoke.result == 'success' && needs.prepare.outputs.published == 'true' && vars.ENABLE_DESKTOP_RELEASE == 'true' && needs.build.result == 'success' }}
+    if: ${{ always() && needs.ci.result == 'success' && needs.smoke.result == 'success' && needs.prepare.outputs.published == 'true' && vars.ENABLE_DESKTOP_RELEASE == 'true' && needs.build.result == 'success' && needs.macos.result == 'success' }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write

@@ -102,8 +102,8 @@ host-encode.md "Colour space". Still to check on hardware (colour bars on a real
 over Bluetooth 045E:0B13, DS4 target = DualShock 4 USB 054C:09CC) with rumble back to the
 client, like ViGEm/uinput. It needs the restricted entitlement
 `com.apple.developer.hid.virtual.device` (Developer ID + provisioning profile;
-`src-tauri/entitlements/virtual-hid.plist`, used by release.yml only when the `APPLE_*`
-secrets exist — none are set today, so released Mac builds fall back). Any host that cannot
+`src-tauri/entitlements/virtual-hid.plist`, not used by release.yml today: released Mac builds
+are built on Linux (`scripts/macos/`) and signed ad hoc, so they fall back). Any host that cannot
 create a pad (Mac without the entitlement, Windows without ViGEmBus, Linux without
 `/dev/uinput`) now sends `DataMsg::PadUnavailable`: the client shows "Oyuncu N kolu karşı
 tarafta çalışmıyor: …" in-session (`pad_notice.rs` → `play_notice`), the host a `pad-off`
