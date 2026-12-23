@@ -410,7 +410,11 @@ impl SetupApp {
 		let mut app = Self {
 			phase: if uninstall { Phase::ConfirmUninstall } else { Phase::Welcome },
 			desktop_shortcut: true,
-			dir: install::registered_install_dir().unwrap_or_else(install::default_install_dir),
+			dir: if uninstall {
+				install::installed_dir()
+			} else {
+				install::registered_install_dir().unwrap_or_else(install::default_install_dir)
+			},
 			total: 0,
 			done_entries: 0,
 			current: String::new(),
@@ -1108,7 +1112,8 @@ impl SetupApp {
 				let rm = |p: &egui::Painter, y: f32, text: &str, suffix: Option<(&str, egui::FontId)>| {
 					ui::list_row(p, at(PAD, y), bw, Icon::Minus, t.danger_text, text, t.text, suffix, t.muted)
 				};
-				y += rm(&p, y, i18n::t("done.appFiles"), Some(("  %LOCALAPPDATA%\\Programs\\Pulsar", ui::mono(11.0)))) + 7.0;
+				let folder = format!("  {}", install::short_dir(&self.dir, 44));
+				y += rm(&p, y, i18n::t("done.appFiles"), Some((&folder, ui::mono(11.0)))) + 7.0;
 				y += rm(&p, y, i18n::t("uninstall.shortcuts"), None) + 7.0;
 				y += rm(&p, y, i18n::t("done.registration"), None) + 12.0;
 				for (d, chosen) in &mut self.removable {

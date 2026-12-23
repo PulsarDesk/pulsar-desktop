@@ -174,6 +174,20 @@ pub fn installed_dir() -> PathBuf {
 		.unwrap_or_else(default_install_dir)
 }
 
+/// `dir` in at most `max` characters: `%LOCALAPPDATA%` for that folder, else the end of the path.
+pub fn short_dir(dir: &Path, max: usize) -> String {
+	let local = std::env::var_os("LOCALAPPDATA").filter(|l| !l.is_empty()).map(PathBuf::from);
+	let text = match local.and_then(|l| dir.strip_prefix(l).ok().map(Path::to_path_buf)) {
+		Some(rest) => format!(r"%LOCALAPPDATA%\{}", rest.display()),
+		None => dir.display().to_string(),
+	};
+	let len = text.chars().count();
+	if len <= max {
+		return text;
+	}
+	std::iter::once('\u{2026}').chain(text.chars().skip(len + 1 - max)).collect()
+}
+
 /// Launch an app exe (detached), from its own directory.
 pub fn launch_exe(exe: &Path, args: &[&str]) {
 	let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -666,6 +680,14 @@ mod tests {
 		assert_eq!(paths.len(), 2);
 		assert!(paths.iter().all(|(p, _)| p.parent().is_some_and(Path::is_dir)), "{paths:?}");
 		assert!(paths[0].0.ends_with(r"Start Menu\Programs\Pulsar.lnk"), "{paths:?}");
+	}
+
+	#[test]
+	fn the_folder_is_named_in_one_line() {
+		assert_eq!(short_dir(&default_install_dir(), 44), r"%LOCALAPPDATA%\Programs\Pulsar");
+		assert_eq!(short_dir(Path::new(r"D:\Apps\Pulsar"), 44), r"D:\Apps\Pulsar");
+		let long = short_dir(Path::new(r"D:\a\very\long\path\that\does\not\fit\the\window\Pulsar"), 20);
+		assert_eq!((long.chars().count(), long.starts_with('\u{2026}'), long.ends_with(r"\Pulsar")), (20, true, true));
 	}
 
 	#[test]
