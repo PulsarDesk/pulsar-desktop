@@ -1054,7 +1054,7 @@ impl<W: std::io::Write> std::io::Write for AbandonableSink<W> {
 // ---- Host-silent via Sunshine-style default-render-endpoint REDIRECTION ----
 //
 // The host-silent intent (`req.mute_host`) is satisfied by REDIRECTING the default
-// render endpoint to our bundled sinkless virtual sink (Virtual-Audio-Driver) and
+// render endpoint to a sinkless virtual sink that is on this PC and
 // capturing THAT device's loopback — NOT by muting. Muting the captured endpoint
 // latches silence into the loopback on post-mute codecs (the bug fixed 2026-06-13),
 // so we never mute at capture-open. Restoring the original default on the last
@@ -1063,15 +1063,13 @@ impl<W: std::io::Write> std::io::Write for AbandonableSink<W> {
 /// Ordered candidates matched (case-insensitive substring) against the names of
 /// **active** render endpoints to locate a sinkless virtual sink to redirect to.
 ///
-/// We use whatever loadable virtual sink is PRESENT (Sunshine's model) instead of
-/// hard-requiring one bundled driver. A kernel audio driver must be
-/// **Microsoft-attestation-signed** to load on modern Windows; our bundled MIT/MS-PL
-/// `Virtual-Audio-Driver` is only SignPath-code-signed, so it *installs* but won't
-/// *load* (`CM_PROB_UNSIGNED_DRIVER`, code 52) until we get it MS-signed. So we prefer
-/// **Steam Streaming Speakers** (MS-signed, present whenever Steam is installed —
-/// exactly what Sunshine uses by default), then other common virtual cables, then our
-/// own driver once it loads. [`find_render_device_by_name`] returns only ACTIVE
-/// endpoints, so a non-loadable / Error-state device is skipped automatically.
+/// We use whatever virtual sink is PRESENT (Sunshine's model); Pulsar installs none. A kernel
+/// audio driver must be signed by Microsoft to load on modern Windows, and there is no free one
+/// (`Virtual Audio Driver by MTT` is not; Pulsar shipped it until 0.48 and Windows never loaded
+/// it; it is still taken where it works, on a PC in test mode). First **Steam Streaming
+/// Speakers** (there whenever Steam is installed, what Sunshine uses by default), then common
+/// virtual cables. [`find_render_device_by_name`] returns only ACTIVE endpoints, so a device
+/// that does not work is skipped. With none of them the host's output is muted instead.
 ///
 /// [`find_render_device_by_name`]: pulsar_core::audio::find_render_device_by_name
 const VIRTUAL_SINK_CANDIDATES: &[&str] = &[

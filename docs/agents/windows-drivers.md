@@ -31,8 +31,7 @@ are enough (for the driver files too; a build with stubs says "driver files chan
 installs nothing).
 
 **Two resource lists:** `tauri.windows.conf.json` is x64. ARM64 has its own complete list,
-`tauri.windows-arm64.conf.json`, without the files that can only work on x64: `interception.dll`,
-the Virtual-Audio-Driver, and `nefconw.exe` (here only to install that driver). A test in
+`tauri.windows-arm64.conf.json`, without `interception.dll`, which can only work on x64. A test in
 `driver_setup/files.rs` keeps the two in step. CI passes it for the ARM64 job; locally on ARM64:
 `bun run tauri build --config src-tauri/tauri.windows-arm64.conf.json` (the same for `dev`; for a
 plain `cargo` run put the file's content into the `TAURI_CONFIG` environment variable).
@@ -43,6 +42,18 @@ installed them, so both uninstallers offer to remove them (default: no), and onl
 installed them and nothing else is known to use them (below). A driver that was kept can be
 removed later by hand: `pulsar.exe --vigem-remove` of a new install, or Device Manager › System
 devices › "Nefarius Virtual Gamepad Emulation Bus" › Uninstall device.
+
+**No virtual audio driver:** until 0.48 the x64 and ARM64 NSIS packages also installed the
+Virtual-Audio-Driver ("Virtual Audio Driver by MTT") with `nefconw.exe`, for host-silent
+streaming. It has no Microsoft signature, so Windows never loaded it. Silent streaming uses Steam
+Streaming Speakers or a VB-Audio cable when there is one, else it mutes the output
+(`VIRTUAL_SINK_CANDIDATES` in `host/handlers.rs`). Updates delete the old files. The dead device the old installer
+left (`ROOT\MEDIA\nnnn`, hardware id `ROOT\VirtualAudioDriver`, code 28 or 52) stays: nothing
+proves that Pulsar made it. Checked on a PC that has one (2026-12-23): Windows' install log names
+Pulsar's `nefconw.exe --install-driver`, but not who created the device; the device has no driver
+package that could point back at us; and its first install date is that of a later boot, not of
+our setup. It uses nothing; Device Manager › the device without a name › Uninstall device
+removes it.
 
 ## The driver engine (`src-tauri/src/driver_setup/`)
 
@@ -89,7 +100,11 @@ Rules for both:
 updates and deletes older releases' bundled installers; its uninstaller asks (never in an update
 or a silent / passive uninstall). pulsar-setup (`src/drivers.rs`) runs `--check` first and then the
 drivers and the firewall rules behind ONE UAC prompt; `/S` never prompts, so it skips the drivers.
-Which drivers pulsar-setup installs is the list `drivers::INSTALLED`. A declined prompt or a
+pulsar-setup installs both drivers (`drivers::INSTALLED`). Before the usbip step both say that USB
+devices pause for 4 to 10 seconds: pulsar-setup in its window, 3 s before the prompt dims it
+(`drivers::hint`); NSIS in its status line and, in an interactive install, in a box that waits.
+A quiet in-app update has no window for it; it only gets there when the PC has no usbip
+driver yet. A declined prompt or a
 failure never fails the Pulsar install. Settings › Controllers shows a row with "Repair driver"
 for each driver that does not work (`DriverRow.svelte`). pulsar-setup has English and Turkish texts
 only; the NSIS sentences are English like the rest of that hook.

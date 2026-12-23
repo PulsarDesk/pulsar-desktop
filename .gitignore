@@ -24,10 +24,11 @@ node_modules
 /src-tauri/resources/ViGEmBus_Setup.exe
 /src-tauri/resources/vigem/*
 !/src-tauri/resources/vigem/LICENSE-ViGEmBus.txt
-/src-tauri/resources/virtual-audio-driver/
-/src-tauri/resources/nefcon/
 /src-tauri/resources/usbip/*
 !/src-tauri/resources/usbip/LICENSE-usbip-win2.txt
+# Not fetched any more; left in older checkouts.
+/src-tauri/resources/virtual-audio-driver/
+/src-tauri/resources/nefcon/
 
 # Local machine-specific env workaround (not for committing).
 /envfix.cjs

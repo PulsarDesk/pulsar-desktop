@@ -1,5 +1,5 @@
 // Fetch the Windows driver payloads Pulsar bundles + auto-installs:
-//   • Interception   (keyboard capture under ASTER) — interception.dll + installer
+//   • Interception   (keyboard capture under ASTER, x64 only) — interception.dll + installer
 //   • ViGEmBus       (virtual Xbox 360 / DualShock 4 pads on the host) — the signed
 //     inf/sys/cat, committed in drivers/vigembus (unpack-vigembus.py says where they are
 //     from); copied for the TARGET arch, nothing is downloaded
@@ -7,10 +7,6 @@
 //     that attaches pulsar-core's loopback USB/IP server) — the signed inf/sys/cat of its
 //     two drivers, taken out of the official installer (unpack-usbip.py, needs Python 3),
 //     for the TARGET arch only (x64 or arm64; kernel drivers must match the native arch)
-//   • Virtual-Audio-Driver (sinkless render endpoint we redirect to so the host
-//     can stream its audio while staying SILENT, Sunshine-style) — signed
-//     inf/sys/cat, plus nefconw to create the device node + install the driver; x64 only,
-//     like Interception
 //
 // Run once before `tauri build` (CI runs it
 // automatically) so a dev clone needs no manual driver download. Files land in
@@ -20,8 +16,7 @@
 // Licensing: Interception is LGPL-3.0 for non-commercial use with explicit
 // redistribution rights for the driver + installer (fine for GPLv3 Pulsar).
 // ViGEmBus is BSD-3-Clause with parts of Microsoft's DMF, MIT (both notices ship as
-// resources/vigem/LICENSE-ViGEmBus.txt). Virtual-Audio-Driver is MIT + MS-PL (signed by the
-// SignPath Foundation); nefcon (NefCon) is BSD-3-Clause. usbip-win2 is BSD-2-Clause
+// resources/vigem/LICENSE-ViGEmBus.txt). usbip-win2 is BSD-2-Clause
 // (its notice ships as resources/usbip/LICENSE-usbip-win2.txt). All redistributable.
 //
 // Usage: bun scripts/fetch-drivers.mjs [--arch x64|arm64]
@@ -39,23 +34,12 @@ import { tmpdir } from 'node:os';
 const here = dirname(fileURLToPath(import.meta.url));
 const resDir = join(here, '..', 'src-tauri', 'resources');
 const interceptionDir = join(resDir, 'interception');
-const vadDir = join(resDir, 'virtual-audio-driver');
-const nefconDir = join(resDir, 'nefcon');
 const usbipDir = join(resDir, 'usbip');
 const vigemDir = join(resDir, 'vigem');
 
 // Pinned release assets (bump deliberately; all are signed / from signed sources).
 const INTERCEPTION_ZIP =
 	'https://github.com/oblitum/Interception/releases/download/v1.0.1/Interception.zip';
-// Virtual-Audio-Driver: latest SIGNED release (SignPath Foundation cert).
-// Zip layout: "Virtual Audio Driver/{VirtualAudioDriver.inf,VirtualAudioDriver.sys,virtualaudiodriver.cat}"
-// (filenames bundled verbatim so the signed .cat keeps matching the .sys/.inf).
-const VAD_ZIP =
-	'https://github.com/VirtualDrivers/Virtual-Audio-Driver/releases/download/25.7.14/Virtual.Audio.Driver.Signed.-.25.7.14.zip';
-// nefcon (NefCon) — creates the ROOT\VirtualAudioDriver device node + installs the
-// INF silently. Zip layout: "{x64,ARM64,x86}/nefconw.exe".
-const NEFCON_ZIP =
-	'https://github.com/nefarius/nefcon/releases/download/v1.17.40/nefcon_v1.17.40.zip';
 
 // usbip-win2 (github.com/vadimgrn/usbip-win2): installer URL + sha256 per arch and the
 // sha256 of each driver file inside; vigembus.json is the same for ViGEmBus. The app has the
@@ -113,69 +97,6 @@ function run(cmd, args) {
 			code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}`))
 		);
 	});
-}
-
-// Extract a .zip into destDir (Windows-only script).
-// Windows: the system bsdtar (System32\tar.exe, Windows 10 1803+) reads zips. Not
-// Expand-Archive: on the windows-11-arm runner Windows PowerShell 5.1 loads PowerShell 7's
-// Archive module, which calls an ExtractToDirectory overload .NET Framework lacks, and the
-// failure is non-terminating: exit 0 with an empty folder. Not a bare `tar` either: Git's
-// GNU tar can come first in PATH and does not read zips.
-const WIN_TAR = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
-async function unzip(zip, destDir) {
-	await mkdir(destDir, { recursive: true });
-	await run(WIN_TAR, ['-xf', zip, '-C', destDir]);
-}
-
-// Pull the Virtual-Audio-Driver signed inf/sys/cat into resources/virtual-audio-driver/.
-// The NSIS hook + the redirect code expect a FLAT folder of those three files.
-async function fetchVirtualAudioDriver() {
-	const inf = join(vadDir, 'VirtualAudioDriver.inf');
-	if (await exists(inf)) return; // idempotent: already extracted.
-
-	const work = join(tmpdir(), `pulsar-vad-${Date.now()}`);
-	await mkdir(work, { recursive: true });
-	try {
-		const zip = join(work, 'vad.zip');
-		await download(VAD_ZIP, zip);
-		await unzip(zip, work);
-
-		// Zip nests the payload under "Virtual Audio Driver/"; flatten it.
-		const inner = join(work, 'Virtual Audio Driver');
-		const srcDir = (await exists(inner)) ? inner : work;
-		await mkdir(vadDir, { recursive: true });
-		for (const f of await readdir(srcDir)) {
-			if (/\.(inf|sys|cat)$/i.test(f)) {
-				await copyFile(join(srcDir, f), join(vadDir, f));
-				process.stdout.write(`  -> ${join(vadDir, f)}\n`);
-			}
-		}
-		if (!(await exists(inf)))
-			throw new Error('VirtualAudioDriver.inf not found in extracted zip');
-	} finally {
-		await rm(work, { recursive: true, force: true });
-	}
-}
-
-// Pull nefconw.exe into resources/nefcon/x64/: it only installs the x64 audio driver.
-async function fetchNefcon() {
-	const dest = join(nefconDir, 'x64', 'nefconw.exe');
-	if (await exists(dest)) return; // idempotent.
-
-	const work = join(tmpdir(), `pulsar-nefcon-${Date.now()}`);
-	await mkdir(work, { recursive: true });
-	try {
-		const zip = join(work, 'nefcon.zip');
-		await download(NEFCON_ZIP, zip);
-		await unzip(zip, work);
-		const src = join(work, 'x64', 'nefconw.exe');
-		if (!(await exists(src))) throw new Error('x64/nefconw.exe not found in extracted zip');
-		await mkdir(dirname(dest), { recursive: true });
-		await copyFile(src, dest);
-		process.stdout.write(`  -> ${dest}\n`);
-	} finally {
-		await rm(work, { recursive: true, force: true });
-	}
 }
 
 // Python 3 for unpack-usbip.py (LZMA is in its standard library). `python` first: it is what
@@ -251,8 +172,8 @@ async function main() {
 		return;
 	}
 	const arch = targetArch();
-	// The ARM64 package has neither (tauri.windows-arm64.conf.json): Interception and the audio
-	// driver exist for x64 only, and nefconw is here to install the audio driver.
+	// Interception exists for x64 only; the ARM64 package is without it
+	// (tauri.windows-arm64.conf.json).
 	if (arch === 'x64') {
 		await mkdir(interceptionDir, { recursive: true });
 
@@ -265,11 +186,6 @@ async function main() {
 				'  note: extract command-line-installer\\install-interception.exe + library\\x64\\interception.dll\n'
 			);
 		}
-
-		// Virtual sink for Sunshine-style host-silent audio (redirect default endpoint
-		// here, capture ITS loopback, restore on teardown — never mute the real one).
-		await fetchVirtualAudioDriver();
-		await fetchNefcon();
 	}
 
 	// Virtual Xbox 360 and DualShock 4 on the host (pulsar_core::input::vigem).

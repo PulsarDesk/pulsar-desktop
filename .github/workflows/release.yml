@@ -141,14 +141,13 @@ jobs:
       - name: Stamp version
         run: bun scripts/bump-version.mjs ${{ needs.prepare.outputs.version }}
 
-      # Windows driver payloads (Interception / ViGEmBus / Virtual-Audio-Driver /
-      # nefcon / usbip-win2) land in src-tauri/resources/ and are listed under
+      # Windows driver payloads (Interception / ViGEmBus / usbip-win2) land in src-tauri/resources/ and are listed under
       # bundle.resources in tauri.windows.conf.json — without them the tauri bundler
       # FAILS. usbip-win2 (two signed drivers, unpacked with the runner's Python and
       # checked by hash) and ViGEmBus (committed in drivers/) are per arch: matrix.fetch_args carries
       # `--arch arm64` for the cross-built ARM64 job; empty = the runner's x64. ARM64 has a
       # shorter list of its own, tauri.windows-arm64.conf.json (in matrix.args).
-      - name: Fetch bundled Windows drivers (ViGEm/Interception/Virtual-Audio-Driver/nefcon/usbip-win2)
+      - name: Fetch bundled Windows drivers (ViGEm/Interception/usbip-win2)
         if: startsWith(matrix.os, 'windows')
         shell: bash
         run: |
@@ -450,7 +449,6 @@ jobs:
           if [ "$SARCH" = x64 ]; then
             mkdir -p setup-payload/resources/interception
             cp src-tauri/resources/interception/interception.dll setup-payload/resources/interception/
-            cp -r src-tauri/resources/virtual-audio-driver src-tauri/resources/nefcon setup-payload/resources/
           fi
           python -I scripts/pack-setup.test.py
           python -I scripts/pack-setup.py "$SARCH" setup-payload setup-payload.bin

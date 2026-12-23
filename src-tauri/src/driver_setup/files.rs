@@ -110,9 +110,7 @@ mod tests {
 			serde_json::from_value(v["bundle"]["resources"].clone()).unwrap()
 		};
 		let mut x64 = list(include_str!("../../tauri.windows.conf.json"));
-		x64.retain(|f| {
-			!["interception/", "virtual-audio-driver/", "nefcon/"].iter().any(|d| f.contains(d))
-		});
+		x64.retain(|f| !f.contains("interception/"));
 		assert_eq!(list(include_str!("../../tauri.windows-arm64.conf.json")), x64);
 	}
 
