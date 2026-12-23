@@ -1,0 +1,17 @@
+{
+	"$schema": "https://schema.tauri.app/config/2",
+	"bundle": {
+		"resources": [
+			"resources/pulsar-render.exe",
+			"resources/pulsar-update.exe",
+			"resources/pulsar-sysagent.exe",
+			"resources/usbip/usbip2_filter.cat",
+			"resources/usbip/usbip2_filter.inf",
+			"resources/usbip/usbip2_filter.sys",
+			"resources/usbip/usbip2_ude.cat",
+			"resources/usbip/usbip2_ude.inf",
+			"resources/usbip/usbip2_ude.sys",
+			"resources/usbip/LICENSE-usbip-win2.txt"
+		]
+	}
+}

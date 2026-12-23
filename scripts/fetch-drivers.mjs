@@ -7,7 +7,8 @@
 //     for the TARGET arch only (x64 or arm64; kernel drivers must match the native arch)
 //   • Virtual-Audio-Driver (sinkless render endpoint we redirect to so the host
 //     can stream its audio while staying SILENT, Sunshine-style) — signed
-//     inf/sys/cat, plus nefconw to create the device node + install the driver
+//     inf/sys/cat, plus nefconw to create the device node + install the driver; x64 only,
+//     like Interception
 //
 // Run once before `tauri build` (CI runs it
 // automatically) so a dev clone needs no manual driver download. Files land in
@@ -153,11 +154,10 @@ async function fetchVirtualAudioDriver() {
 	}
 }
 
-// Pull nefconw.exe for x64 + ARM64 into resources/nefcon/{x64,arm64}/nefconw.exe.
+// Pull nefconw.exe into resources/nefcon/x64/: it only installs the x64 audio driver.
 async function fetchNefcon() {
-	const x64 = join(nefconDir, 'x64', 'nefconw.exe');
-	const arm64 = join(nefconDir, 'arm64', 'nefconw.exe');
-	if ((await exists(x64)) && (await exists(arm64))) return; // idempotent.
+	const dest = join(nefconDir, 'x64', 'nefconw.exe');
+	if (await exists(dest)) return; // idempotent.
 
 	const work = join(tmpdir(), `pulsar-nefcon-${Date.now()}`);
 	await mkdir(work, { recursive: true });
@@ -165,17 +165,11 @@ async function fetchNefcon() {
 		const zip = join(work, 'nefcon.zip');
 		await download(NEFCON_ZIP, zip);
 		await unzip(zip, work);
-		for (const [arch, dest] of [
-			['x64', x64],
-			['ARM64', arm64]
-		]) {
-			const src = join(work, arch, 'nefconw.exe');
-			if (!(await exists(src)))
-				throw new Error(`nefconw.exe not found for ${arch} in extracted zip`);
-			await mkdir(dirname(dest), { recursive: true });
-			await copyFile(src, dest);
-			process.stdout.write(`  -> ${dest}\n`);
-		}
+		const src = join(work, 'x64', 'nefconw.exe');
+		if (!(await exists(src))) throw new Error('x64/nefconw.exe not found in extracted zip');
+		await mkdir(dirname(dest), { recursive: true });
+		await copyFile(src, dest);
+		process.stdout.write(`  -> ${dest}\n`);
 	} finally {
 		await rm(work, { recursive: true, force: true });
 	}
@@ -234,30 +228,35 @@ async function main() {
 		process.stdout.write('fetch-drivers: non-Windows host — skipping.\n');
 		return;
 	}
-	await mkdir(interceptionDir, { recursive: true });
-
-	// interception.dll ships committed as a fallback; only fetch the full release
-	// (which carries the command-line installer the NSIS hook runs) if missing.
-	const interceptionZip = join(interceptionDir, 'Interception.zip');
-	if (!(await exists(interceptionZip))) {
-		await download(INTERCEPTION_ZIP, interceptionZip);
-		process.stdout.write(
-			'  note: extract command-line-installer\\install-interception.exe + library\\x64\\interception.dll\n'
-		);
-	}
-
 	const vigem = join(resDir, 'ViGEmBus_Setup.exe');
 	if (!(await exists(vigem))) {
 		await download(VIGEMBUS_EXE, vigem);
 	}
 
-	// Virtual sink for Sunshine-style host-silent audio (redirect default endpoint
-	// here, capture ITS loopback, restore on teardown — never mute the real one).
-	await fetchVirtualAudioDriver();
-	await fetchNefcon();
+	const arch = targetArch();
+	// The ARM64 package has neither (tauri.windows-arm64.conf.json): Interception and the audio
+	// driver exist for x64 only, and nefconw is here to install the audio driver.
+	if (arch === 'x64') {
+		await mkdir(interceptionDir, { recursive: true });
+
+		// interception.dll ships committed as a fallback; only fetch the full release
+		// (which carries the command-line installer the NSIS hook runs) if missing.
+		const interceptionZip = join(interceptionDir, 'Interception.zip');
+		if (!(await exists(interceptionZip))) {
+			await download(INTERCEPTION_ZIP, interceptionZip);
+			process.stdout.write(
+				'  note: extract command-line-installer\\install-interception.exe + library\\x64\\interception.dll\n'
+			);
+		}
+
+		// Virtual sink for Sunshine-style host-silent audio (redirect default endpoint
+		// here, capture ITS loopback, restore on teardown — never mute the real one).
+		await fetchVirtualAudioDriver();
+		await fetchNefcon();
+	}
 
 	// Virtual wired DualSense on the host (pulsar_core::input::ds5::attach).
-	await fetchUsbip(targetArch());
+	await fetchUsbip(arch);
 
 	process.stdout.write('fetch-drivers: done.\n');
 }

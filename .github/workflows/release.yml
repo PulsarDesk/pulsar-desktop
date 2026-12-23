@@ -93,7 +93,7 @@ jobs:
           - { os: windows-latest,   name: windows-x64, args: '', rust_targets: '', fetch_args: '' }
           # Windows on ARM (Snapdragon X): cross-built on the x64 runner. Best-effort until
           # there is ARM64 hardware to test on — a failure here never blocks the release.
-          - { os: windows-latest,   name: windows-arm64, args: '--target aarch64-pc-windows-msvc', rust_targets: 'aarch64-pc-windows-msvc', fetch_args: '--arch arm64', experimental: true }
+          - { os: windows-latest,   name: windows-arm64, args: '--target aarch64-pc-windows-msvc --config src-tauri/tauri.windows-arm64.conf.json', rust_targets: 'aarch64-pc-windows-msvc', fetch_args: '--arch arm64', experimental: true }
           - { os: ubuntu-22.04,     name: linux-x64,   args: '', rust_targets: '', fetch_args: '' }
           - { os: ubuntu-22.04-arm, name: linux-arm64, args: '', rust_targets: '', fetch_args: '' }   # OrangePi / Raspberry Pi
     runs-on: ${{ matrix.os }}
@@ -146,7 +146,8 @@ jobs:
       # bundle.resources in tauri.windows.conf.json — without them the tauri bundler
       # FAILS. usbip-win2 (two signed drivers, unpacked with the runner's Python and
       # checked by hash) is per arch: matrix.fetch_args carries
-      # `--arch arm64` for the cross-built ARM64 job; empty = the runner's x64.
+      # `--arch arm64` for the cross-built ARM64 job; empty = the runner's x64. ARM64 has a
+      # shorter list of its own, tauri.windows-arm64.conf.json (in matrix.args).
       - name: Fetch bundled Windows drivers (ViGEm/Interception/Virtual-Audio-Driver/nefcon/usbip-win2)
         if: startsWith(matrix.os, 'windows')
         run: bun scripts/fetch-drivers.mjs ${{ matrix.fetch_args }}
@@ -429,21 +430,23 @@ jobs:
         shell: bash
         run: |
           set -e
-          mkdir -p setup-payload/resources/interception setup-payload/resources/virtual-audio-driver setup-payload/resources/nefcon/x64 setup-payload/resources/nefcon/arm64 setup-payload/resources/usbip
+          mkdir -p setup-payload/resources
           # Cross-built targets land under target/<triple>/release.
           TDIR=target/release
           if [ -n "${{ matrix.rust_targets }}" ]; then TDIR="target/${{ matrix.rust_targets }}/release"; fi
           # Tauri renames the main binary to the productName.
           cp "$TDIR/Pulsar.exe" setup-payload/pulsar.exe 2>/dev/null || cp "$TDIR/pulsar.exe" setup-payload/pulsar.exe
           cp src-tauri/resources/pulsar-render.exe setup-payload/resources/
-          cp src-tauri/resources/interception/interception.dll setup-payload/resources/interception/
-          cp src-tauri/resources/virtual-audio-driver/* setup-payload/resources/virtual-audio-driver/
-          cp src-tauri/resources/nefcon/x64/nefconw.exe setup-payload/resources/nefcon/x64/
-          cp src-tauri/resources/nefcon/arm64/nefconw.exe setup-payload/resources/nefcon/arm64/
-          # usbip-win2 drivers for this arch + their licence (`pulsar.exe --usbip-setup` installs them).
-          cp src-tauri/resources/usbip/* setup-payload/resources/usbip/
+          # The usbip-win2 drivers of this arch + their licence (`pulsar.exe --usbip-setup` installs them).
+          cp -r src-tauri/resources/usbip setup-payload/resources/
           SARCH=x64
           case '${{ matrix.name }}' in windows-arm64) SARCH=arm64 ;; esac
+          # x64 only (see scripts/fetch-drivers.mjs).
+          if [ "$SARCH" = x64 ]; then
+            mkdir -p setup-payload/resources/interception
+            cp src-tauri/resources/interception/interception.dll setup-payload/resources/interception/
+            cp -r src-tauri/resources/virtual-audio-driver src-tauri/resources/nefcon setup-payload/resources/
+          fi
           python -I scripts/pack-setup.test.py
           python -I scripts/pack-setup.py "$SARCH" setup-payload setup-payload.bin
           # cargo is a Windows program: give it a path it understands.
