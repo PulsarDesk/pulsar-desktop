@@ -984,7 +984,7 @@
 	"usbip.title": "虚拟 DualSense 驱动",
 	"usbip.missing": "未安装或无法工作。没有它，在这台电脑上游玩的人的 DualSense 在此只是普通手柄。",
 	"driver.repair": "修复驱动",
-	"usbip.busy": "正在处理… 如需管理员权限，请批准。鼠标和键盘可能会短暂停顿。",
+	"usbip.busy": "正在处理… 如需管理员权限，请批准。随后 USB 键盘、鼠标、网络和磁盘会停顿 4 到 10 秒。",
 	"driver.out.done": "驱动工作正常。",
 	"driver.out.restart": "驱动已安装，重启电脑后生效。",
 	"driver.out.declined": "未做任何更改：没有获得管理员权限。",

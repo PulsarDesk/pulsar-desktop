@@ -21,8 +21,9 @@ pub enum Msg {
 	Entry(usize, String),
 	/// Post-extract bookkeeping stage (shortcuts / registry / uninstaller copy).
 	Finishing,
-	/// The virtual controllers' drivers are being installed (behind the UAC prompt).
-	Driver,
+	/// The virtual controllers' drivers are being installed (behind the UAC prompt), with what
+	/// to tell the user meanwhile (`drivers::hint`).
+	Driver(&'static str),
 	/// What to tell the user about those that are not (fully) there.
 	DriverNotes(Vec<crate::drivers::Note>),
 	Done,
@@ -109,7 +110,7 @@ pub fn install(dir: &Path, desktop_shortcut: bool, drivers: bool, tx: &Sender<Ms
 			}
 			let (needed, mut notes) = crate::drivers::setup_needed(dir);
 			if !needed.is_empty() {
-				let _ = tx.send(Msg::Driver);
+				let _ = tx.send(Msg::Driver(crate::drivers::hint(&needed)));
 			}
 			notes.extend(crate::drivers::run(dir, flags, &needed, false));
 			let _ = tx.send(Msg::DriverNotes(notes));

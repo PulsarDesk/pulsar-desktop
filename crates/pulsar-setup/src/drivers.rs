@@ -55,12 +55,26 @@ impl Driver {
 		format!("--{}-remove", self.id())
 	}
 
+	/// Windows restarts the USB hubs when this one is installed or removed.
+	fn pauses_usb(self) -> bool {
+		self == Self::Usbip
+	}
+
 	/// The label of the uninstall's checkbox.
 	pub fn remove_label(self) -> &'static str {
 		i18n::t(match self {
 			Self::Vigem => "uninstall.vigem",
 			Self::Usbip => "uninstall.usbip",
 		})
+	}
+}
+
+/// What to tell the user before the prompt, an i18n key.
+pub fn hint(drivers: &[Driver]) -> &'static str {
+	if drivers.iter().any(|d| d.pauses_usb()) {
+		"driver.usbPause"
+	} else {
+		"installing.approveAdmin"
 	}
 }
 
@@ -132,6 +146,10 @@ pub fn run(dir: &Path, mut flags: Vec<String>, drivers: &[Driver], remove: bool)
 		flags.push(format!("--run-id={run}"));
 	}
 	let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+	if drivers.iter().any(|d| d.pauses_usb()) {
+		// Time to read the hint: the prompt dims the window.
+		std::thread::sleep(std::time::Duration::from_secs(3));
+	}
 	let code = crate::firewall::run_elevated(dir, &flags);
 	drivers
 		.iter()
@@ -237,20 +255,16 @@ pub fn text(notes: &[Note]) -> Option<String> {
 /// Files older releases shipped and this one does not; the extract does not delete them.
 pub fn delete_old_files(dir: &Path) {
 	let res = dir.join("resources");
-	for f in [
-		"usbip/USBip-x64.exe",
-		"usbip/USBip-arm64.exe",
-		// nefconw.exe only installs the audio driver, which is x64 only.
-		"nefcon/arm64/nefconw.exe",
-	] {
+	for f in ["usbip/USBip-x64.exe", "usbip/USBip-arm64.exe"] {
 		let _ = std::fs::remove_file(res.join(f));
 	}
-	let _ = std::fs::remove_dir(res.join("nefcon").join("arm64"));
+	// The audio driver (Windows never loaded it) and nefconw.exe, which only installed it.
+	for d in ["virtual-audio-driver", "nefcon"] {
+		let _ = std::fs::remove_dir_all(res.join(d));
+	}
 	if cfg!(target_arch = "aarch64") {
-		// x64 only: they never worked on ARM64.
-		for d in ["interception", "virtual-audio-driver", "nefcon"] {
-			let _ = std::fs::remove_dir_all(res.join(d));
-		}
+		// x64 only: it never worked on ARM64.
+		let _ = std::fs::remove_dir_all(res.join("interception"));
 	}
 }
 
@@ -269,6 +283,16 @@ mod tests {
 		assert_eq!(n(0, 0), (vec![], vec![]));
 		assert_eq!(n(WOULD_ACT, USB_BOOT), (vec![Vigem], vec![setup_note(Usbip, USB_BOOT).unwrap()]));
 		assert_eq!(n(-1, WOULD_ACT), (vec![Usbip], vec![setup_note(Vigem, -1).unwrap()]));
+	}
+
+	#[test]
+	fn the_usb_pause_is_told_only_when_there_is_one() {
+		assert_eq!(hint(&[Vigem, Usbip]), "driver.usbPause");
+		assert_eq!(hint(&[Vigem]), "installing.approveAdmin");
+		assert_eq!(hint(&[]), "installing.approveAdmin");
+		for s in i18n::all("driver.usbPause") {
+			assert!(s.contains("USB") && s.contains("10"), "{s}");
+		}
 	}
 
 	#[test]
@@ -344,8 +368,14 @@ mod tests {
 	#[test]
 	fn files_of_older_releases_are_deleted_and_nothing_else() {
 		let dir = std::env::temp_dir().join(format!("pulsar-setup-drivers-{}", std::process::id()));
-		let old = ["usbip/USBip-x64.exe", "usbip/USBip-arm64.exe", "nefcon/arm64/nefconw.exe"];
-		let x64_only = ["nefcon/x64/nefconw.exe", "interception/interception.dll"];
+		let old = [
+			"usbip/USBip-x64.exe",
+			"usbip/USBip-arm64.exe",
+			"nefcon/arm64/nefconw.exe",
+			"nefcon/x64/nefconw.exe",
+			"virtual-audio-driver/VirtualAudioDriver.inf",
+		];
+		let x64_only = ["interception/interception.dll"];
 		let kept = ["usbip/usbip2_ude.sys", "vigem/ViGEmBus.sys", "pulsar-render.exe"];
 		let path = |f: &str| dir.join("resources").join(f);
 		for f in old.iter().chain(&x64_only).chain(&kept) {

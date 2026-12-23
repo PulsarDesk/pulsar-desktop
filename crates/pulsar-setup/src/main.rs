@@ -321,8 +321,9 @@ struct SetupApp {
 	done_entries: usize,
 	current: String,
 	finishing: bool,
-	/// The virtual controllers' drivers are being installed (after the shortcuts/registry stage).
-	driver: bool,
+	/// The virtual controllers' drivers are being installed (after the shortcuts/registry stage),
+	/// and this tells about it (an i18n key).
+	driver: Option<&'static str>,
 	/// What to tell about them on the last screen.
 	driver_notes: Vec<drivers::Note>,
 	/// Uninstall: the drivers that can go too (Pulsar installed them, nothing else is known to
@@ -412,7 +413,7 @@ impl SetupApp {
 			done_entries: 0,
 			current: String::new(),
 			finishing: false,
-			driver: false,
+			driver: None,
 			driver_notes: mock.map(mock::Mock::notes).unwrap_or_default(),
 			removable: match mock {
 				Some(m) if m.driver_removable => drivers::ALL.iter().map(|&d| (d, false)).collect(),
@@ -490,7 +491,7 @@ impl SetupApp {
 		let (tx, rx): (Sender<install::Msg>, Receiver<install::Msg>) = std::sync::mpsc::channel();
 		self.rx = Some(rx);
 		self.phase = Phase::Installing;
-		(self.total, self.done_entries, self.finishing, self.driver, self.copied) = (0, 0, false, false, false);
+		(self.total, self.done_entries, self.finishing, self.driver, self.copied) = (0, 0, false, None, false);
 		self.current.clear();
 		self.driver_notes = self.mock.map(mock::Mock::notes).unwrap_or_default();
 		let dir = self.dir.clone();
@@ -526,7 +527,7 @@ impl SetupApp {
 						self.current = name;
 					}
 					install::Msg::Finishing => self.finishing = true,
-					install::Msg::Driver => self.driver = true,
+					install::Msg::Driver(hint) => self.driver = Some(hint),
 					install::Msg::DriverNotes(n) => self.driver_notes = n,
 					install::Msg::Done => {
 						let missing = match self.mock {
@@ -984,13 +985,8 @@ impl SetupApp {
 				}
 			}
 			Phase::Installing => {
-				let (label, counter, frac, file) = if self.driver {
-					(
-						i18n::t("installing.driver"),
-						format!("{0} / {0}", self.total),
-						1.0,
-						i18n::t("installing.driverHint").to_string(),
-					)
+				let (label, counter, frac, file) = if self.driver.is_some() {
+					(i18n::t("installing.driver"), format!("{0} / {0}", self.total), 1.0, String::new())
 				} else if self.finishing {
 					(
 						i18n::t("installing.shortcuts"),
@@ -1011,6 +1007,10 @@ impl SetupApp {
 					)
 				};
 				ui::progress(&p, at(PAD, y), bw, t, label, &counter, frac, &file);
+				if let Some(hint) = self.driver {
+					// Too long for the progress block's one file line.
+					ui::draw_job(&p, at(PAD, y + 40.0), ui::text_job(i18n::t(hint), ui::regular(13.0), t.muted, 19.0, bw, 0, false));
+				}
 			}
 			Phase::Done => {
 				let ok = |p: &egui::Painter, y: f32, text: &str, suffix: Option<String>| {
@@ -1116,7 +1116,8 @@ impl SetupApp {
 				}
 			}
 			Phase::Uninstalling => {
-				let hint = if self.removable.iter().any(|d| d.1) { "uninstalling.driver" } else { "installing.approveAdmin" };
+				let chosen: Vec<_> = self.removable.iter().filter(|d| d.1).map(|d| d.0).collect();
+				let hint = drivers::hint(&chosen);
 				ui::draw_job(&p, at(PAD, y), ui::text_job(i18n::t(hint), ui::regular(13.0), t.muted, 19.0, bw, 0, false));
 			}
 			Phase::Uninstalled => {

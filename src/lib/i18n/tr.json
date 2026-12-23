@@ -984,7 +984,7 @@
 	"usbip.title": "Sanal DualSense sürücüsü",
 	"usbip.missing": "Kurulu değil ya da çalışmıyor. O olmadan, bu bilgisayarda oynayan birinin DualSense kolu burada sıradan bir oyun kolu olur.",
 	"driver.repair": "Sürücüyü onar",
-	"usbip.busy": "Çalışıyor… Yönetici izni istenirse onayla. Fare ve klavye kısa süre durabilir.",
+	"usbip.busy": "Çalışıyor… Yönetici izni istenirse onayla. Ardından USB klavye, fare, ağ ve diskler 4-10 saniye durur.",
 	"driver.out.done": "Sürücü çalışıyor.",
 	"driver.out.restart": "Sürücü kuruldu. Bilgisayar bir kez yeniden başlatılınca çalışır.",
 	"driver.out.declined": "Hiçbir şey değişmedi: yönetici izni verilmedi.",

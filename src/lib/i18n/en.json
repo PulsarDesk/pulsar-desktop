@@ -984,7 +984,7 @@
 	"usbip.title": "Virtual DualSense driver",
 	"usbip.missing": "Not installed or not working. Without it, a DualSense of someone who plays on this PC is a plain gamepad here.",
 	"driver.repair": "Repair driver",
-	"usbip.busy": "Working… Approve if asked for admin rights. The mouse and keyboard can stop for a moment.",
+	"usbip.busy": "Working… Approve if asked for admin rights. USB keyboard, mouse, network and disks then pause for 4 to 10 seconds.",
 	"driver.out.done": "The driver works.",
 	"driver.out.restart": "The driver is installed. It works after the next restart of the computer.",
 	"driver.out.declined": "Nothing was changed: admin rights were not given.",
