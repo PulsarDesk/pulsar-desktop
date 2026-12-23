@@ -10,6 +10,16 @@
 ; Every step is guarded with IfFileExists, so a missing payload can never fail the
 ; install — it just skips that driver.
 
+; LZMA dictionary in MB. Tauri packs everything as one stream; its larger files are far apart
+; in it, and the default of 8 MB forgets the first ones. Unpacking takes as much memory. This
+; file is included before the first data. makensis warns that the command is "effectively
+; ignored", because Tauri's first function comes before it; it is not (0.5 MB smaller, and the
+; packed stream says 32 MB).
+!pragma warning push
+!pragma warning disable 8026
+SetCompressorDictSize 32
+!pragma warning pop
+
 ; LogicLib (${If}) + x64.nsh (${IsNativeARM64}). Tauri's main.nsi already includes these, but guard so this hook also
 ; compiles standalone.
 !include "LogicLib.nsh"
