@@ -57,7 +57,10 @@ pulsar-desktop/
     lib/screens/          #   Home, Devices, Settings/(4 tabs), Connecting, Session/,
                           #     Gaming/(6 comps), Games/, Approve, Connections,
                           #     FilesWindow, HostChat
-  scripts/                # fetch-drivers.mjs, fetch-ffmpeg.mjs (dev/tests only),
+  drivers/                # signed ViGEmBus driver files (x64, arm64), byte for byte
+  scripts/                # fetch-drivers.mjs, unpack-{vigembus,usbip}.py (driver files out of
+                          #   the official installers), pack-setup.py (pulsar-setup's package),
+                          #   fetch-ffmpeg.mjs (dev/tests only),
                           #   gen-update-manifest.mjs, bump-version.mjs,
                           #   rkmpp/ (Rockchip renderer variant for linux-arm64)
 ```

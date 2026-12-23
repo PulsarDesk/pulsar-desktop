@@ -16,26 +16,118 @@ Both are **bundled and auto-installed** (GPLv3 build is license-clear):
 - **Virtual gamepad** (pulsar-core `input`, `vigem.rs`): **ViGEmBus** (X360 + DS4
   via the vendored `vigem-client` fork). Linux uses uinput; macOS an `IOHIDUserDevice`
   virtual HID pad (`mac_hid.rs`, needs the virtual-HID entitlement — see status.md). No
-  ViGEmBus → the client gets a `PadUnavailable` notice (`vigem_missing`) and the host a toast.
+  ViGEmBus → the client gets a `PadUnavailable` notice (`vigem_missing`) and the host a toast,
+  both naming Settings › Controllers, where "Repair driver" installs it.
 - **Virtual DualSense** (pulsar-core `input::ds5`): **usbip-win2** — see below.
 
-**Bundling:** `interception.dll` ships next to the exe; the NSIS installer runs
-the Interception + ViGEmBus silent installers and `pulsar.exe --usbip-setup` (elevated) with a
-"restart required" notice. Payloads fetched by `scripts/fetch-drivers.mjs` into
-`src-tauri/resources/` (`bun scripts/fetch-drivers.mjs [--arch x64|arm64]`; default = this
-machine's arch). Every payload must also be listed under `bundle.resources` in
-`tauri.windows.conf.json`, or Tauri never copies it into `$INSTDIR` and the hook's
-`IfFileExists` silently skips it. (Until 2026-11-11 `ViGEmBus_Setup.exe` was fetched but not listed, so no NSIS
-install ever ran it. `install-interception.exe` is still neither extracted nor listed: the
-Interception step is a no-op, see the umbrella `windows-input-plan.md`.) For a plain `cargo check`/`build`, zero-byte stubs at the
-listed paths are enough (for `resources/usbip/usbip2_*` too; a build with stubs says "driver
-files changed" and installs nothing).
+**Bundling:** `interception.dll` ships next to the exe (x64); the NSIS installer runs
+`pulsar.exe --vigem-setup` and `--usbip-setup` (elevated). Payloads are put into
+`src-tauri/resources/` by `scripts/fetch-drivers.mjs` (`bun scripts/fetch-drivers.mjs
+[--arch x64|arm64]`; default = this machine's arch). Every payload must also be listed under
+`bundle.resources`, or Tauri never copies it into `$INSTDIR`. (`install-interception.exe` is
+neither extracted nor listed: the Interception step is a no-op, see the umbrella
+`windows-input-plan.md`.) For a plain `cargo check`/`build`, zero-byte stubs at the listed paths
+are enough (for the driver files too; a build with stubs says "driver files changed" and
+installs nothing).
+
+**Two resource lists:** `tauri.windows.conf.json` is x64. ARM64 has its own complete list,
+`tauri.windows-arm64.conf.json`, without the files that can only work on x64: `interception.dll`,
+the Virtual-Audio-Driver, and `nefconw.exe` (here only to install that driver). A test in
+`driver_setup/files.rs` keeps the two in step. CI passes it for the ARM64 job; locally on ARM64:
+`bun run tauri build --config src-tauri/tauri.windows-arm64.conf.json` (the same for `dev`; for a
+plain `cargo` run put the file's content into the `TAURI_CONFIG` environment variable).
 
 **Uninstall policy:** Pulsar's uninstallers (NSIS and `pulsar-setup --uninstall`) remove
-none of the drivers (Interception, ViGEmBus, Virtual-Audio-Driver): shared system components,
-and removing a kernel driver another app uses would break it. Exception: usbip-win2, which has
-no uninstaller when Pulsar installed it. Both uninstallers offer to remove it (default: no),
-and only when Pulsar installed it and nothing else uses it (below).
+no shared driver on their own. ViGEmBus and usbip-win2 have no uninstaller when Pulsar
+installed them, so both uninstallers offer to remove them (default: no), and only when Pulsar
+installed them and nothing else is known to use them (below). A driver that was kept can be
+removed later by hand: `pulsar.exe --vigem-remove` of a new install, or Device Manager › System
+devices › "Nefarius Virtual Gamepad Emulation Bus" › Uninstall device.
+
+## The driver engine (`src-tauri/src/driver_setup/`)
+
+One engine installs, repairs and removes both drivers. `catalog.rs` describes each driver (files
+with sha256, INFs, hardware ids, device name, registry record, oldest Windows); `files.rs` checks
+the files; `plan.rs` decides, pure; `win.rs` does. What differs in code is in the few `match
+d.kind` functions at the top of `win.rs`.
+
+`pulsar.exe --<driver>-setup [--repair]`, `--<driver>-remove`, `--<driver>-status`, with `vigem` or
+`usbip`; several of them and `--firewall-*` can run behind one prompt. With `--check` the first two
+only answer (no elevation): exit code 100 = there is something to do. The other codes are
+`Outcome::code`; with several drivers it is the first problem. A caller that needs each one's code
+passes `--run-id=<n>` and reads `HKLM\SOFTWARE\Pulsar\DriverSetup` (`vigem` / `usbip` =
+`<n>:<code>`).
+
+Rules for both:
+
+- An official installation, or another program's device: never changed, no record, never removed.
+- Our own driver there: nothing, also when it does not answer. A newer bundled version replaces
+  it when no pad is plugged in; "Repair driver" reinstalls it when it does not work.
+- Nothing there: install, unless Windows is too old or the files are for another arch (an x64
+  Pulsar on an ARM64 PC).
+- Steps: copy the files into a new folder only administrators can write (a per-user install
+  folder is writable for the user); check the hashes and Microsoft's signature on the catalogs
+  (the arm64 `.sys` files have no signature of their own, the catalog covers them); `pnputil
+  /add-driver`; create the device; put the driver on it; wait until it answers. A failure takes
+  the new device away again.
+- Our device is `ROOT\PULSAR_VIGEM\nnnn` / `ROOT\PULSAR_USBIP\nnnn`. The official ones are named after
+  their class (`ROOT\SYSTEM\nnnn`, `ROOT\USB\nnnn`), a number Windows gives again, so only the name
+  tells ours from another program's. With another program's device next to ours nothing is
+  updated: a driver update goes to all of them.
+- What was installed is written to `HKLM\SOFTWARE\Pulsar\VigemDriver` / `UsbipDriver`: version,
+  device id, the `oemNN.inf` names with their hashes (only packages that were not there before),
+  and a log of the last run (`--<driver>-status` prints it; the setupapi lines are in it).
+- Removing: our device, then our packages (`pnputil /delete-driver … /uninstall`, never
+  `/force`), each only if its INF still has the recorded hash. Kept while a pad is plugged in, or
+  when an official install, another device or another Pulsar install (its firewall rule tells)
+  needs it. `--<driver>-remove --ignore-other-installs` drops only that last condition.
+- One setup at a time (`Global\PulsarUsbipSetup`, the name older versions use too). Each driver has
+  a time limit (6 minutes). No reboot is ever started: 3010 = "works after the next restart",
+  said in plain words.
+
+**Callers:** NSIS (`installer-hooks.nsh`, already elevated) runs the setups on installs and
+updates and deletes older releases' bundled installers; its uninstaller asks (never in an update
+or a silent / passive uninstall). pulsar-setup (`src/drivers.rs`) runs `--check` first and then the
+drivers and the firewall rules behind ONE UAC prompt; `/S` never prompts, so it skips the drivers.
+Which drivers pulsar-setup installs is the list `drivers::INSTALLED`. A declined prompt or a
+failure never fails the Pulsar install. Settings › Controllers shows a row with "Repair driver"
+for each driver that does not work (`DriverRow.svelte`). pulsar-setup has English and Turkish texts
+only; the NSIS sentences are English like the rest of that hook.
+
+## ViGEmBus (virtual Xbox 360 and DualShock 4 on the host)
+
+**What ships:** the signed driver package of ViGEmBus 1.22.0 (`ViGEmBus.{inf,sys}`, `vigembus.cat`,
+package version 1.21.442.0), byte for byte, 0.27 MB; until 0.48 it was the 6 MB official
+installer. Upstream is archived (2023), so the files are committed in `drivers/vigembus/{x64,arm64}`
+and a build downloads nothing. Where they come from can be checked:
+`python -I scripts/unpack-vigembus.py <official installer> <folder>` takes them out of the official
+installer without running it, with the pins in `scripts/vigembus.json`; the test next to it compares
+the result with the committed files. `.gitattributes` keeps git from changing a byte.
+
+**What is special** (`catalog::VIGEM`):
+
+- Other programs use the same driver: DS4Windows, Sunshine, and HP's Omen software, which has a
+  changed ViGEmBus with a hardware id of its own. So a running device that offers ViGEm's
+  interface counts as "there is one", not just the two known hardware ids. The driver refuses a
+  second bus anyway.
+- "Official" = a program for all users named "ViGEm…" or "…Virtual Gamepad Emulation…" in Windows'
+  list. One from an earlier Pulsar counts too: it stays, with its entry in that list.
+- The official installer run after ours: two devices, one of them works; both stay
+  (`Driver::alone` is false). Removing then takes only our device and starts the other one.
+- The official uninstaller removes every ViGEmBus device, ours too. The row then offers the
+  repair, and the next setup installs ours again.
+- An official ViGEmBus before 1.17 works, but its DualShock 4 has no PS button. Pulsar does not
+  update it; the row says to install 1.22.0.
+- Windows does not say which programs use the bus. A pad that is plugged in blocks the removal;
+  for the rest, the uninstall question names DS4Windows and Sunshine.
+- No filter, so no USB hub restart and no rule about USB disks. Windows 10, on ARM64 1709.
+
+**Checking the driver on a PC:** pulsar-core's `vigem_check` example (`status`, `check`, `cycles`,
+`crash`) plugs in both pads, reads buttons and sticks back through Windows and sends rumble; the
+same for the DualSense is `usbip_check`.
+
+**Licence:** BSD-3-Clause; `ViGEmBus.sys` contains parts of Microsoft's DMF (MIT). Both notices ship
+as `resources/vigem/LICENSE-ViGEmBus.txt`.
 
 ## usbip-win2 (virtual wired DualSense on the host)
 
@@ -62,52 +154,23 @@ that one's `%ProgramFiles%\USBip\usbip.exe`, as before. `ds5/host.rs::available(
 `fetch-drivers.mjs` downloads the official installer of the target arch, checks its sha256 and
 runs `scripts/unpack-usbip.py` (Python 3, standard library). That never runs the installer: it
 unpacks the one block with the drivers and checks each file's sha256. All pins are in
-`scripts/usbip-win2.json`; `src-tauri/src/usbip_driver/files.rs` has the file hashes again and a
+`scripts/usbip-win2.json`; `src-tauri/src/driver_setup/catalog.rs` has the file hashes again and a
 test compares the two. The app checks the hashes at run time.
 
-**Installing** (`src-tauri/src/usbip_driver/`: `plan.rs` decides, pure; `win.rs` does):
-`pulsar.exe --usbip-setup [--repair]`, `--usbip-remove`, `--usbip-status`. With `--check` the
-first two only answer (no elevation): exit code 100 = there is something to do. The other codes
-are `Outcome::code`. Rules:
+**What is special** (`catalog::USBIP`; the rules above apply):
 
-- An official usbip-win2 (its uninstall key `{199505b0-b93d-4521-a8c7-897818e0205a}_is1` or
-  `usbip.exe` in `%ProgramFiles%\USBip`) or a controller another program made: never changed.
-- Our own driver there: nothing, also when it does not answer. A newer bundled version replaces
-  it when nothing is attached; "Repair driver" reinstalls it when it does not work.
-- Nothing there: install, unless Windows runs from a USB disk (or the disk type can't be read:
-  VHD boot, some RAID drivers), Windows is older than 1903, or the files are for another arch.
-  With the filter on its hubs, a Windows on a USB disk may not start any more (upstream #201).
-- Steps: copy the files into a new folder only administrators can write (a per-user install
-  folder is writable for the user); check the hashes and Microsoft's signature on both catalogs
-  (the arm64 `.sys` files have no signature of their own, the catalog covers them); `pnputil
-  /add-driver` for both; install the filter (Windows restarts the USB hubs: mouse and keyboard
-  can stop for a second or two); create the controller device; put the driver on it; wait until
-  it answers. A failure takes the new device away again.
-- Our controller is `ROOT\PULSAR_USBIP\nnnn`. The official one is `ROOT\USB\nnnn`, a number Windows
-  gives again, so only the name tells ours from another program's. With another program's
-  controller next to ours nothing is updated: a driver update goes to all of them.
-- What was installed is written to `HKLM\SOFTWARE\Pulsar\UsbipDriver`: version, device id, the
-  `oemNN.inf` names with their hashes (only packages that were not there before), and a log of
-  the last run (`--usbip-status` prints it; the setupapi lines are in it).
-- Removing: our device, then our packages (`pnputil /delete-driver … /uninstall`, never
-  `/force`), each only if its INF still has the recorded hash. Kept while a pad is attached, or
-  when an official usbip-win2, another controller or another Pulsar install (its firewall rule
-  tells) needs it. `--usbip-remove --ignore-other-installs` drops only that last condition.
+- "Official" = its uninstall key `{199505b0-b93d-4521-a8c7-897818e0205a}_is1` or `usbip.exe` in
+  `%ProgramFiles%\USBip`.
+- Not installed when Windows runs from a USB disk (or the disk type can't be read: VHD boot,
+  some RAID drivers): with the filter on its hubs, such a Windows may not start any more
+  (upstream #201). Needs Windows 10 1903.
+- Two packages; installing the filter makes Windows restart the USB hubs: mouse and keyboard can
+  stop for a second or two.
 - The official installer run next to ours leaves two controllers, which its `usbip.exe`
-  refuses. An elevated Pulsar removes its own one at the next start.
-- Everything has a time limit (6 minutes in all). No reboot is ever started: 3010 = "works after
-  the next restart", said in plain words.
-
-**Callers:** NSIS (`installer-hooks.nsh`, already elevated) runs the setup on installs and
-updates and deletes the old bundled `USBip-*.exe`; its uninstaller asks (never in an update or a
-silent / passive uninstall). pulsar-setup (`src/drivers.rs`) runs `--check` first and then the
-driver and the firewall rules behind ONE UAC prompt; `/S` never prompts, so it skips the driver.
-A declined prompt or a failure never fails the Pulsar install. Settings › Controllers ›
-DualSense shows a row with "Repair driver" when the driver does not work. pulsar-setup has
-English and Turkish texts only; the NSIS sentences are English like the rest of that hook.
+  refuses (`Driver::alone`). An elevated Pulsar removes its own one at the next start.
 
 **A new usbip-win2 version:** new pins (the block is the last `zlb\x1a` in the installer, the
-files follow each other in the order of `sizes`; `callTransform` is true for x64), `files.rs`,
+files follow each other in the order of `sizes`; `callTransform` is true for x64), `catalog.rs`,
 the structure layouts in pulsar-core `vhci_win.rs` against the tag's `include/usbip/vhci.h`, and a
 test on real hardware. Its own `usbip.exe` needs nothing from us.
 
@@ -122,7 +185,7 @@ per program, named `Pulsar (<file>)` and scoped to its path: `pulsar.exe --firew
 `--firewall-remove` (`src-tauri/src/firewall.rs`, needs elevation). NSIS runs them in its
 post-install / pre-uninstall hooks (already elevated). pulsar-setup checks the rule
 (`netsh … show rule`, no elevation needed) and when it is missing runs the app through ONE UAC
-prompt (`src/firewall.rs`, shared with the driver); the headless `/S` path skips it. An elevated app also re-checks at
+prompt (`src/firewall.rs`, shared with the drivers); the headless `/S` path skips it. An elevated app also re-checks at
 startup. Rules are per path, so the per-user installs of several Windows users on one PC each
 keep their own rule; removal deletes only this install's.
 Linux (ufw/firewalld, LAN discovery only) and macOS (Application Firewall, one admin prompt):
@@ -153,8 +216,16 @@ leaves them for the next elevated one). It does not delete `ffmpeg.exe`: a dev c
 there on purpose. Other packages need nothing: dpkg / rpm delete files the new version no longer
 owns, the macOS updater swaps the whole `.app`, an AppImage is one file.
 A local full `tauri build` needs it too:
-`cargo build --release -p pulsar-setup && cp target/release/pulsar-setup.exe src-tauri/resources/pulsar-update.exe`.
+`cargo build --profile setup -p pulsar-setup && cp target/setup/pulsar-setup.exe src-tauri/resources/pulsar-update.exe`.
 Mock run for screenshots: `pulsar-setup --updating 0.0.0 --mock-updating`.
+
+**Installer size:** pulsar-setup carries the app as one xz stream over all files
+(`scripts/pack-setup.py` packs, `crates/pulsar-setup/src/payload.rs` unpacks; the format is described in both).
+A sha256 over the whole package is checked before the old Pulsar is closed, so a damaged or
+cut-off download changes nothing; each file is checked again while unpacking.
+`pulsar-setup.exe --check-payload` unpacks everything into nowhere and exits 0 or 1 (CI runs it on the
+finished x64 installer). The exe is built with the `setup` profile (opt-level "s"). NSIS uses a 32 MB
+dictionary (`SetCompressorDictSize` in `installer-hooks.nsh`); unpacking needs that much memory.
 
 ## Mouse input inside a Duo seat (investigated 2026-11-11)
 

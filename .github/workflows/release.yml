@@ -145,12 +145,16 @@ jobs:
       # nefcon / usbip-win2) land in src-tauri/resources/ and are listed under
       # bundle.resources in tauri.windows.conf.json — without them the tauri bundler
       # FAILS. usbip-win2 (two signed drivers, unpacked with the runner's Python and
-      # checked by hash) is per arch: matrix.fetch_args carries
+      # checked by hash) and ViGEmBus (committed in drivers/) are per arch: matrix.fetch_args carries
       # `--arch arm64` for the cross-built ARM64 job; empty = the runner's x64. ARM64 has a
       # shorter list of its own, tauri.windows-arm64.conf.json (in matrix.args).
       - name: Fetch bundled Windows drivers (ViGEm/Interception/Virtual-Audio-Driver/nefcon/usbip-win2)
         if: startsWith(matrix.os, 'windows')
-        run: bun scripts/fetch-drivers.mjs ${{ matrix.fetch_args }}
+        shell: bash
+        run: |
+          python -I scripts/unpack-vigembus.test.py
+          python -I scripts/unpack-usbip.test.py
+          bun scripts/fetch-drivers.mjs ${{ matrix.fetch_args }}
 
       # pulsar-render is the DEFAULT video renderer on Windows and Linux, and the
       # native OVERLAY renderer on macOS. It's a separate workspace crate — tauri-action
@@ -437,8 +441,9 @@ jobs:
           # Tauri renames the main binary to the productName.
           cp "$TDIR/Pulsar.exe" setup-payload/pulsar.exe 2>/dev/null || cp "$TDIR/pulsar.exe" setup-payload/pulsar.exe
           cp src-tauri/resources/pulsar-render.exe setup-payload/resources/
-          # The usbip-win2 drivers of this arch + their licence (`pulsar.exe --usbip-setup` installs them).
-          cp -r src-tauri/resources/usbip setup-payload/resources/
+          # The virtual controllers' drivers of this arch + their licences
+          # (`pulsar.exe --vigem-setup --usbip-setup` installs them).
+          cp -r src-tauri/resources/vigem src-tauri/resources/usbip setup-payload/resources/
           SARCH=x64
           case '${{ matrix.name }}' in windows-arm64) SARCH=arm64 ;; esac
           # x64 only (see scripts/fetch-drivers.mjs).
