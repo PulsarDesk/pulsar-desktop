@@ -40,11 +40,12 @@ ffmpeg CLI; an installed one is the last fallback, always in stereo.
   active source passes, switched once the endpoint capture delivers PCM, so a
   switch never doubles; the old source fades out over 5 ms and the new one in
   (`SwitchFader`), so it doesn't click. With a **host-silent redirect armed**
-  (game mode's usual case) the default is the virtual sink, whose slider is the
+  (game mode's usual case), or the virtual sink picked by hand, the default is the virtual sink, whose slider is the
   host's volume (compensated the same way) and whose loopback isn't real-time
   (above): it is paced — no silence fill, `DriftResampler` jitter buffer (30 ms
   target, +5 ms per underrun up to 60 ms, back down after 30 s calm; ratio =
-  measured source rate ±3 % × a ±0.5 % fill trim; crossfaded drop past target +
+  measured source rate ±3 % (idle time does not count, or the next sound plays
+  flat) × a ±0.5 % fill trim; crossfaded drop past target +
   60 ms; faded silence on underrun) drained by a wall-clock pacer in 5 ms
   blocks. Stats every 10 s: `audio: virtual-sink jitter buffer`. A default-device change restarts the
   endpoint capture on the new id (process loopback meanwhile). The endpoint is
