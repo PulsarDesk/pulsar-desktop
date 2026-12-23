@@ -16,7 +16,7 @@ pub fn rules_present(dir: &Path) -> bool {
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		let exe = dir.join("pulsar.exe").display().to_string().to_lowercase();
-		let Ok(out) = std::process::Command::new("netsh")
+		let Ok(out) = std::process::Command::new(crate::install::system_program("netsh.exe"))
 			.args(["advfirewall", "firewall", "show", "rule", "name=Pulsar (pulsar.exe)", "verbose"])
 			.creation_flags(CREATE_NO_WINDOW)
 			.output()

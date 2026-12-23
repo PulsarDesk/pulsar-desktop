@@ -167,7 +167,7 @@ pub fn uninstall(drivers: &[crate::drivers::Driver]) -> Vec<crate::drivers::Note
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		const DETACHED_PROCESS: u32 = 0x0000_0008;
-		let _ = std::process::Command::new("cmd")
+		let _ = std::process::Command::new(system_program("cmd.exe"))
 			.args([
 				"/C",
 				&format!(
@@ -270,6 +270,24 @@ pub fn watch_update(old_pid: u32, tx: &Sender<UpdMsg>) {
 	}
 }
 
+/// A program of Windows by its full path. A bare name is looked up next to this installer first,
+/// which is the Downloads folder: anything could lie there under that name.
+#[cfg(windows)]
+pub fn system_program(name: &str) -> PathBuf {
+	use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+	let mut b = [0u16; 260];
+	// SAFETY: writes at most `b.len()` characters.
+	let n = unsafe { GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) } as usize;
+	let dir = match b.get(..n) {
+		Some(d) if n > 0 => PathBuf::from(String::from_utf16_lossy(d)),
+		_ => PathBuf::from(r"C:\Windows\System32"),
+	};
+	match name {
+		"powershell.exe" => dir.join(r"WindowsPowerShell\v1.0").join(name),
+		_ => dir.join(name),
+	}
+}
+
 struct Proc {
 	name: String,
 	pid: u32,
@@ -282,7 +300,7 @@ fn processes() -> Vec<Proc> {
 	{
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-		let Ok(out) = std::process::Command::new("tasklist")
+		let Ok(out) = std::process::Command::new(system_program("tasklist.exe"))
 			.args(["/FO", "CSV", "/NH"])
 			.creation_flags(CREATE_NO_WINDOW)
 			.output()
@@ -352,12 +370,11 @@ pub fn install_webview2() -> Result<(), String> {
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		let tmp = std::env::temp_dir().join("MicrosoftEdgeWebview2Setup.exe");
-		let script = format!(
-			"$ErrorActionPreference='Stop'; try {{ Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile '{0}' }} catch {{ exit 1001 }}; $p = Start-Process -Wait -PassThru '{0}' -ArgumentList '/silent','/install'; exit $p.ExitCode",
-			tmp.display()
-		);
-		let status = std::process::Command::new("powershell")
-			.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+		// The path goes in as a variable: a quote in it (a user named O'Brien) would end the text.
+		let script = "$ErrorActionPreference='Stop'; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $env:PULSAR_WV2 } catch { exit 1001 }; $p = Start-Process -Wait -PassThru $env:PULSAR_WV2 -ArgumentList '/silent','/install'; exit $p.ExitCode";
+		let status = std::process::Command::new(system_program("powershell.exe"))
+			.args(["-NoProfile", "-NonInteractive", "-Command", script])
+			.env("PULSAR_WV2", &tmp)
 			.creation_flags(CREATE_NO_WINDOW)
 			.status()
 			.map_err(|e| e.to_string())?;
@@ -382,7 +399,7 @@ pub fn pulsar_running() -> bool {
 	{
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-		std::process::Command::new("tasklist")
+		std::process::Command::new(system_program("tasklist.exe"))
 			.args(["/FI", "IMAGENAME eq pulsar.exe", "/NH"])
 			.creation_flags(CREATE_NO_WINDOW)
 			.output()
@@ -401,7 +418,7 @@ fn kill_running() {
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		for exe in ["pulsar.exe", "pulsar-render.exe"] {
-			let _ = std::process::Command::new("taskkill")
+			let _ = std::process::Command::new(system_program("taskkill.exe"))
 				.args(["/F", "/IM", exe])
 				.creation_flags(CREATE_NO_WINDOW)
 				.status();
@@ -429,28 +446,31 @@ fn shortcut_paths() -> Vec<(PathBuf, bool)> {
 	v
 }
 
+/// WScript.Shell COM via powershell: no extra COM plumbing in Rust for a two-line shortcut write.
+/// The paths go in as variables, not as text: a quote in one (a user named O'Brien) would end it.
+#[cfg(windows)]
+fn make_shortcut(lnk: &Path, target: &Path, dir: &Path) {
+	use std::os::windows::process::CommandExt;
+	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+	let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:PULSAR_LNK); $s.TargetPath=$env:PULSAR_TARGET; $s.WorkingDirectory=$env:PULSAR_DIR; $s.Description='Pulsar'; $s.Save()";
+	let _ = std::process::Command::new(system_program("powershell.exe"))
+		.args(["-NoProfile", "-NonInteractive", "-Command", script])
+		.env("PULSAR_LNK", lnk)
+		.env("PULSAR_TARGET", target)
+		.env("PULSAR_DIR", dir)
+		.creation_flags(CREATE_NO_WINDOW)
+		.status();
+}
+
 fn write_shortcuts(dir: &Path, desktop: bool) {
 	#[cfg(windows)]
 	{
-		use std::os::windows::process::CommandExt;
-		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		let target = dir.join("pulsar.exe");
 		for (lnk, is_desktop) in shortcut_paths() {
 			if is_desktop && !desktop {
 				continue;
 			}
-			// WScript.Shell COM via powershell — no extra COM plumbing in Rust for a
-			// two-line shortcut write.
-			let script = format!(
-				"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.Description='Pulsar'; $s.Save()",
-				lnk.display(),
-				target.display(),
-				dir.display()
-			);
-			let _ = std::process::Command::new("powershell")
-				.args(["-NoProfile", "-NonInteractive", "-Command", &script])
-				.creation_flags(CREATE_NO_WINDOW)
-				.status();
+			make_shortcut(&lnk, &target, dir);
 		}
 	}
 	#[cfg(not(windows))]
@@ -606,5 +626,39 @@ mod writable_tests {
 		let dir = std::env::temp_dir().join(format!("pulsar-writable-{}", std::process::id())).join("Pulsar");
 		assert!(super::writable(&dir).is_ok());
 		assert!(!dir.exists(), "a folder created only for the probe is removed again");
+	}
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_shortcut_in_a_folder_with_quotes() {
+		let dir = std::env::temp_dir().join(format!("pulsar O'Brien \u{2019}x\u{2019} {}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let target = dir.join("pulsar.exe");
+		std::fs::write(&target, b"x").unwrap();
+		let lnk = dir.join("Pulsar.lnk");
+		make_shortcut(&lnk, &target, &dir);
+		assert!(std::fs::metadata(&lnk).is_ok_and(|m| m.len() > 0));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn programs_of_windows_are_started_by_full_path() {
+		for p in ["cmd.exe", "tasklist.exe", "taskkill.exe", "netsh.exe", "powershell.exe"] {
+			let full = system_program(p);
+			assert!(full.is_absolute() && full.is_file(), "{}", full.display());
+		}
+		for (file, src) in [
+			("install.rs", include_str!("install.rs")),
+			("firewall.rs", include_str!("firewall.rs")),
+			("drivers.rs", include_str!("drivers.rs")),
+			("main.rs", include_str!("main.rs")),
+		] {
+			// In two parts, so that this line is not found.
+			assert!(!src.contains(concat!("Command::", "new(\"")), "{file}: a bare program name");
+		}
 	}
 }
