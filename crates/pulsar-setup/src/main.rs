@@ -5,7 +5,8 @@
 //!   /S, --silent    headless install/update into the registered (or default) dir
 //!   --check-payload unpack the embedded app package without writing anything; exit code 0 =
 //!                   every file is intact (CI runs it on the finished installer)
-//!   --uninstall     remove the install (branded confirm → progressless removal)
+//!   --uninstall     remove the install (branded confirm → progressless removal); with /S no
+//!                   window and no prompt: drivers and firewall rules stay
 //!   --updating <ver> --old-pid <pid> --app <exe>
 //!                   the in-app updater's progress window (the app runs the NSIS installer
 //!                   quietly and exits): waits for the new build to start, then closes;
@@ -40,6 +41,11 @@ fn main() {
 	let has = |f: &str| args.iter().any(|a| a.eq_ignore_ascii_case(f));
 
 	if has("/S") || has("--silent") {
+		if has("--uninstall") {
+			install::silent_uninstall();
+			remove::finish();
+			return;
+		}
 		// Headless: updater / scripted install. Exit code carries the outcome.
 		std::process::exit(match install::silent_install() {
 			Ok(()) => 0,

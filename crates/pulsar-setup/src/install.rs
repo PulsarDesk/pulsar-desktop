@@ -159,12 +159,24 @@ pub fn uninstall(drivers: &[crate::drivers::Driver]) -> Vec<crate::drivers::Note
 		flags.push("--firewall-remove".to_string());
 	}
 	let notes = crate::drivers::run(&dir, flags, drivers, true);
-	remove_shortcuts(&dir);
+	remove_app(&dir);
+	notes
+}
+
+/// `--uninstall /S`: no window and no UAC prompt, so the drivers and our firewall rules stay
+/// (harmless).
+pub fn silent_uninstall() {
+	kill_running();
+	remove_app(&installed_dir());
+}
+
+/// Shortcuts, registry entry and files, for a Pulsar that no longer runs.
+fn remove_app(dir: &Path) {
+	remove_shortcuts(dir);
 	remove_uninstall_registry();
 	// The list of what was installed: this uninstaller is the installer, package included.
 	let package = Payload::open(payload::embedded()).map(|p| p.files).unwrap_or_default();
-	crate::remove::delete_files(&dir, package.iter().map(|f| f.path.as_str()));
-	notes
+	crate::remove::delete_files(dir, package.iter().map(|f| f.path.as_str()));
 }
 
 /// The install an uninstall removes: the registered one, else the folder of this exe.
