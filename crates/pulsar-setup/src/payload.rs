@@ -112,8 +112,27 @@ fn create(path: &Path) -> Result<(std::fs::File, PathBuf), String> {
 	if let Some(parent) = path.parent() {
 		std::fs::create_dir_all(parent).map_err(|e| err(parent, e))?;
 	}
-	let file = std::fs::File::create(path).map_err(|e| err(path, e))?;
-	Ok((file, path.to_path_buf()))
+	// The old program was ended a moment ago: Windows keeps its file locked until it is really gone,
+	// and a virus scanner can hold a new file for a moment. Giving up would leave half an update.
+	let start = std::time::Instant::now();
+	loop {
+		match std::fs::File::create(path) {
+			Ok(file) => return Ok((file, path.to_path_buf())),
+			Err(e) if locked(&e) && start.elapsed() < LOCK_WAIT => {
+				std::thread::sleep(std::time::Duration::from_millis(100));
+			}
+			Err(e) => return Err(err(path, e)),
+		}
+	}
+}
+
+/// How long a file of the old install may stay locked.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// ERROR_ACCESS_DENIED (a program that still runs), ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION,
+/// ERROR_USER_MAPPED_FILE.
+fn locked(e: &std::io::Error) -> bool {
+	cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224))
 }
 
 #[cfg(test)]
@@ -158,6 +177,27 @@ mod tests {
 		std::fs::write(dir.join("resources").join("b.dll"), b"a longer old one").unwrap();
 		p.unpack(Some(&dir), |_, _| {}).unwrap();
 		assert_eq!(std::fs::read(dir.join("resources").join("b.dll")).unwrap(), b"dll");
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// An update right after the old Pulsar was ended.
+	#[cfg(windows)]
+	#[test]
+	fn a_file_that_is_still_locked_is_waited_for() {
+		use std::os::windows::fs::OpenOptionsExt;
+		let data = pack(&[("pulsar.exe", b"new")]);
+		let dir = temp("locked");
+		std::fs::create_dir_all(&dir).unwrap();
+		let exe = dir.join("pulsar.exe");
+		std::fs::write(&exe, b"the old one").unwrap();
+		let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&exe).unwrap();
+		let release = std::thread::spawn(move || {
+			std::thread::sleep(std::time::Duration::from_millis(400));
+			drop(held);
+		});
+		Payload::open(&data).unwrap().unpack(Some(&dir), |_, _| {}).unwrap();
+		release.join().unwrap();
+		assert_eq!(std::fs::read(&exe).unwrap(), b"new");
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
