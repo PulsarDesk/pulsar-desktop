@@ -1075,7 +1075,8 @@ pub(crate) async fn bring_online(
 			// incoming connection with `None` so the Wayland ScreenCast picker prompts
 			// on EVERY new connection (re-consent per remote viewer). The token the
 			// portal returns is still reused WITHIN this session for re-streams
-			// (resolution/codec/monitor changes) so those don't re-prompt.
+			// (resolution/codec/monitor changes) so those don't re-prompt. A PAIRED device's
+			// monitor share is remembered across connections (`pairing::screen`).
 			#[cfg(target_os = "linux")]
 			let restore_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 			// Per-session too: which client request the portal picker was last answered for
@@ -1975,6 +1976,8 @@ pub(crate) async fn bring_online(
 					restore_token.clone(),
 					#[cfg(target_os = "linux")]
 					wayland_pick.clone(),
+					#[cfg(target_os = "linux")]
+					peer_pubkey.map(|k| (k, peer_pq)),
 					#[cfg(target_os = "linux")]
 					cap_slot.clone(),
 					#[cfg(target_os = "linux")]

@@ -16,7 +16,7 @@
 //! monitors (two monitors in one) are refused. The same single-enabled-output rule as the other
 //! Wayland paths applies (the ScreenCast portal does not say which monitor is shared).
 //!
-//! The D-Bus calls run on their own thread: zbus' blocking API spins its own runtime, which must
+//! The D-Bus calls run on their own thread: blocking D-Bus calls spins its own runtime, which must
 //! not happen on a tokio worker (the StreamReq handler may be one).
 //!
 //! Untested on GNOME hardware (written against Mutter's DisplayConfig XML, type-checked on WSL).
@@ -146,7 +146,7 @@ const PATH: &str = "/org/gnome/Mutter/DisplayConfig";
 /// `ApplyMonitorsConfig` method: 1 = temporary (not saved to monitors.xml).
 const METHOD_TEMPORARY: u32 = 1;
 
-type Props = HashMap<String, zbus::zvariant::OwnedValue>;
+type Props = HashMap<String, zbus::OwnedVariant>;
 type RawMode = (String, i32, i32, f64, f64, Vec<f64>, Props);
 type RawMonitor = ((String, String, String, String), Vec<RawMode>, Props);
 type RawLogical = (i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, Props);
@@ -156,7 +156,7 @@ fn flag(p: &Props, key: &str) -> bool {
 	p.get(key).and_then(|v| bool::try_from(v).ok()).unwrap_or(false)
 }
 
-/// Run `f` on a fresh thread (zbus' blocking API must not run on a tokio worker).
+/// Run `f` on a fresh thread (blocking D-Bus calls must not run on a tokio worker).
 fn off_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
 	std::thread::Builder::new()
 		.name("mutter-dbus".into())
@@ -166,7 +166,7 @@ fn off_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 
 		.map_err(|_| "Mutter D-Bus thread panicked".to_string())?
 }
 
-fn read_state(conn: &zbus::blocking::Connection) -> Result<GState, String> {
+fn read_state(conn: &crate::dbus::Connection) -> Result<GState, String> {
 	let reply = conn
 		.call_method(Some(DEST), PATH, Some(DEST), "GetCurrentState", &())
 		.map_err(|e| format!("Mutter GetCurrentState: {e}"))?;
@@ -206,8 +206,8 @@ fn read_state(conn: &zbus::blocking::Connection) -> Result<GState, String> {
 	})
 }
 
-fn apply_config(conn: &zbus::blocking::Connection, serial: u32, cfg: Vec<GApplyLogical>) -> Result<(), String> {
-	type MonProps = HashMap<String, zbus::zvariant::Value<'static>>;
+fn apply_config(conn: &crate::dbus::Connection, serial: u32, cfg: Vec<GApplyLogical>) -> Result<(), String> {
+	type MonProps = HashMap<String, zbus::Variant<'static>>;
 	let logical: Vec<(i32, i32, f64, u32, bool, Vec<(String, String, MonProps)>)> = cfg
 		.into_iter()
 		.map(|(x, y, s, t, p, mons)| (x, y, s, t, p, mons.into_iter().map(|(c, m)| (c, m, MonProps::new())).collect()))
@@ -226,7 +226,7 @@ fn apply_config(conn: &zbus::blocking::Connection, serial: u32, cfg: Vec<GApplyL
 /// Read the layout (for planning).
 pub(crate) fn state() -> Result<GState, String> {
 	off_thread(|| {
-		let conn = zbus::blocking::Connection::session().map_err(|e| format!("session bus: {e}"))?;
+		let conn = crate::dbus::Connection::session().map_err(|e| format!("session bus: {e}"))?;
 		read_state(&conn)
 	})
 }
@@ -236,7 +236,7 @@ pub(crate) fn state() -> Result<GState, String> {
 pub(crate) fn set_mode(connector: &str, mode_id: &str, scale: f64) -> Result<(), String> {
 	let (connector, mode_id) = (connector.to_string(), mode_id.to_string());
 	off_thread(move || {
-		let conn = zbus::blocking::Connection::session().map_err(|e| format!("session bus: {e}"))?;
+		let conn = crate::dbus::Connection::session().map_err(|e| format!("session bus: {e}"))?;
 		let st = read_state(&conn)?;
 		let cfg = config(&st, &connector, &mode_id, scale)
 			.ok_or_else(|| format!("Mutter: no mode {mode_id} on {connector}"))?;

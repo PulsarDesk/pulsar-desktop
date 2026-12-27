@@ -29,9 +29,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tauri::AppHandle;
-use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type as MsgType;
 use zbus::MatchRule;
+
+use crate::dbus::Connection;
 
 use super::{set, DISPLAY_OFF, SCREEN_SAVER, SUSPENDED};
 
@@ -111,7 +112,7 @@ const LOGIND_PATH: &str = "/org/freedesktop/login1";
 const LOGIND_MANAGER: &str = "org.freedesktop.login1.Manager";
 
 /// A logind delay lock on "sleep": suspend waits until the fd is closed (dropped).
-fn take_delay_lock(conn: &Connection) -> Option<zbus::zvariant::OwnedFd> {
+fn take_delay_lock(conn: &Connection) -> Option<zbus::wire::OwnedFd> {
 	let reply = conn
 		.call_method(
 			Some(LOGIND),
@@ -122,19 +123,19 @@ fn take_delay_lock(conn: &Connection) -> Option<zbus::zvariant::OwnedFd> {
 		)
 		.map_err(|e| tracing::warn!("power: logind delay lock refused: {e}"))
 		.ok()?;
-	reply.body().deserialize::<zbus::zvariant::OwnedFd>().ok()
+	reply.body().deserialize::<zbus::wire::OwnedFd>().ok()
 }
 
 fn watch_logind(app: &AppHandle) -> zbus::Result<()> {
 	let conn = Connection::system()?;
 	let rule = MatchRule::builder()
 		.msg_type(MsgType::Signal)
-		.sender(LOGIND)?
-		.interface(LOGIND_MANAGER)?
-		.member("PrepareForSleep")?
-		.path(LOGIND_PATH)?
-		.build();
-	let signals = MessageIterator::for_match_rule(rule, &conn, Some(16))?;
+		.sender(LOGIND)
+		.interface(LOGIND_MANAGER)
+		.member("PrepareForSleep")
+		.path(LOGIND_PATH)
+		.build()?;
+	let signals = conn.matching(rule, 16)?;
 	let mut lock = take_delay_lock(&conn);
 	tracing::info!(delay_lock = lock.is_some(), "power: logind PrepareForSleep watch active");
 	for msg in signals {
@@ -173,8 +174,8 @@ fn watch_logind(app: &AppHandle) -> zbus::Result<()> {
 /// both `/ScreenSaver` and `/org/freedesktop/ScreenSaver`: a repeat is a no-op).
 fn watch_screen_saver(app: &AppHandle, iface: &'static str) -> zbus::Result<()> {
 	let conn = Connection::session()?;
-	let rule = MatchRule::builder().msg_type(MsgType::Signal).interface(iface)?.member("ActiveChanged")?.build();
-	let signals = MessageIterator::for_match_rule(rule, &conn, Some(16))?;
+	let rule = MatchRule::builder().msg_type(MsgType::Signal).interface(iface).member("ActiveChanged").build()?;
+	let signals = conn.matching(rule, 16)?;
 	tracing::info!(iface, "power: screen saver watch active");
 	for msg in signals {
 		let Ok(msg) = msg else { continue };

@@ -3,7 +3,9 @@
 //! * Windows: a logon task for this user (`Pulsar autostart (<user>)`, highest privileges) when
 //!   Pulsar runs elevated — Pulsar relaunches itself elevated by default, so a plain Run-key
 //!   start would ask UAC at every sign-in. Not elevated: the per-user Run key instead.
-//! * Linux: `~/.config/autostart/pulsar.desktop` (XDG autostart).
+//! * Linux: `~/.config/autostart/Pulsar.desktop` (XDG autostart), named like the menu entry the
+//!   packages install: the desktop derives the app's id from it, and portal permissions belong to
+//!   that id. It was `pulsar.desktop` up to 0.49 ([`migrate`]).
 //! * macOS: `~/Library/LaunchAgents/com.pulsardesk.pulsar.plist` (RunAtLoad).
 //!
 //! "In the background" adds `--background`: the app starts to the tray with no window
@@ -21,6 +23,29 @@ fn exe() -> Result<PathBuf, String> {
 		return Ok(PathBuf::from(img));
 	}
 	std::env::current_exe().map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+const ENTRY: &str = "Pulsar.desktop";
+#[cfg(target_os = "linux")]
+const OLD_ENTRY: &str = "pulsar.desktop";
+
+/// Give an autostart entry from an older version its new name.
+#[cfg(target_os = "linux")]
+pub(crate) fn migrate() {
+	if let Ok(home) = dirs_home() {
+		migrate_in(&home.join(".config/autostart"));
+	}
+}
+
+#[cfg(target_os = "linux")]
+fn migrate_in(dir: &std::path::Path) {
+	let (old, new) = (dir.join(OLD_ENTRY), dir.join(ENTRY));
+	if old.is_file() && !new.exists() {
+		if let Err(e) = std::fs::rename(&old, &new) {
+			tracing::warn!("autostart: entry not renamed: {e}");
+		}
+	}
 }
 
 #[cfg(windows)]
@@ -84,7 +109,8 @@ pub(crate) fn set_autostart(enabled: bool, background: bool) -> Result<(), Strin
 	#[cfg(target_os = "linux")]
 	{
 		let dir = dirs_home()?.join(".config/autostart");
-		let file = dir.join("pulsar.desktop");
+		let _ = std::fs::remove_file(dir.join(OLD_ENTRY));
+		let file = dir.join(ENTRY);
 		if !enabled {
 			let _ = std::fs::remove_file(&file);
 			return Ok(());
@@ -145,7 +171,8 @@ pub(crate) fn autostart_status() -> (bool, bool) {
 	}
 	#[cfg(target_os = "linux")]
 	{
-		let file = dirs_home().map(|h| h.join(".config/autostart/pulsar.desktop"));
+		migrate();
+		let file = dirs_home().map(|h| h.join(".config/autostart").join(ENTRY));
 		match file.ok().and_then(|f| std::fs::read_to_string(f).ok()) {
 			Some(s) => (true, s.contains(BACKGROUND_FLAG)),
 			None => (false, false),
@@ -169,4 +196,27 @@ fn dirs_home() -> Result<PathBuf, String> {
 /// This launch is a background start (`--background`).
 pub(crate) fn is_background_launch() -> bool {
 	std::env::args().any(|a| a == BACKGROUND_FLAG)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn an_old_entry_gets_the_new_name_once() {
+		let dir = std::env::temp_dir().join(format!("pulsar-autostart-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		migrate_in(&dir);
+		assert!(!dir.join(ENTRY).exists());
+		std::fs::write(dir.join(OLD_ENTRY), "a").unwrap();
+		migrate_in(&dir);
+		assert!(!dir.join(OLD_ENTRY).exists());
+		assert_eq!(std::fs::read_to_string(dir.join(ENTRY)).unwrap(), "a");
+		// One that is there already wins.
+		std::fs::write(dir.join(OLD_ENTRY), "b").unwrap();
+		migrate_in(&dir);
+		assert_eq!(std::fs::read_to_string(dir.join(ENTRY)).unwrap(), "a");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
 }

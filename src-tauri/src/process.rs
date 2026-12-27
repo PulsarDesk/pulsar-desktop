@@ -204,6 +204,18 @@ pub(crate) fn wayland_wants_repick(requested: u32, last: WaylandPick, monitors: 
 		&& last.picked.is_some_and(|p| p != requested)
 }
 
+/// Wayland: the client asks for the monitor that streams, so it followed the pick
+/// (`DataMsg::StreamedDisplay`): from here on, asking for another one is a new request, also for
+/// the one it first asked for. Not before: its requests on the way still name the old monitor.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn wayland_followed(requested: u32, pick: &mut WaylandPick) -> bool {
+	let followed = pick.picked == Some(requested);
+	if followed {
+		pick.requested = pick.picked;
+	}
+	followed
+}
+
 /// Current refresh rate (Hz) of the GDI display `dev_name` ("DISPLAY1"); 0 = unknown.
 #[cfg(windows)]
 fn display_refresh_hz(dev_name: &str) -> u32 {
@@ -2956,7 +2968,7 @@ mod probe_run_tests {
 
 #[cfg(test)]
 mod display_pick_tests {
-	use super::{avfoundation_screen, display_label, wayland_wants_repick, WaylandPick};
+	use super::{avfoundation_screen, display_label, wayland_followed, wayland_wants_repick, WaylandPick};
 
 	#[test]
 	fn avfoundation_screen_names_and_clamps() {
@@ -2985,6 +2997,15 @@ mod display_pick_tests {
 		assert!(!wayland_wants_repick(1, WaylandPick::default(), 2));
 		assert!(!wayland_wants_repick(1, pick(0, None), 2));
 		assert!(!wayland_wants_repick(1, pick(0, Some(0)), 1));
+		// A remembered share streams 1 although the client asked for 0. Its requests on the way
+		// change nothing; once it followed, 0 is a new request and opens the picker.
+		let mut p = pick(0, Some(1));
+		assert!(!wayland_followed(0, &mut p));
+		assert!(!wayland_wants_repick(0, p, 2));
+		assert!(wayland_followed(1, &mut p));
+		assert!(!wayland_wants_repick(1, p, 2));
+		assert!(wayland_wants_repick(0, p, 2));
+		assert!(!wayland_followed(1, &mut pick(1, None)));
 	}
 
 	#[test]

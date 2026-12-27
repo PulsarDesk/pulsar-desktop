@@ -254,8 +254,15 @@ caps answer, the settings list and the stream start use the same order.
   ScreenCast portal (`ashpd`) → PipeWire → **in-process** GStreamer
   (`pipewiresrc ! queue leaky=downstream ! <encoder> name=venc ! rtph26xpay`;
   bitrate/keyframe/short-GOP applied live, no restart).
-  `x11grab` of rootless Xwayland is **always black**, so this is required. Restore
-  token skips the share dialog after first connect. The encoder is the gst family
+  `x11grab` of rootless Xwayland is **always black**, so this is required. The restore
+  token skips the share dialog for re-streams of the same session; a new connection asks again.
+  **Paired devices** (issue #28, untested on hardware): the token of the MONITOR the host user
+  shared is kept with the pairing (`PairedDevice::screen`, portal permission "until revoked",
+  `capture::start_remembered`), so their next connection starts without the dialog, also after a
+  restart. It goes with the pairing; a window share is never remembered; once the
+  client followed the pick (`process::wayland_followed`), asking for another monitor opens the
+  dialog; a device that pairs in
+  the middle of a session is asked once more. The encoder is the gst family
   `process::pick_gst` takes from what this box validated (`validated_gst_encoders`, one-frame
   probes in `GstEncoder::PRIORITY` order: `mpph26xenc` → `vah26xenc` → `vaapih26xenc` →
   `nvh26xenc` → `x264enc`), so VA-API / MPP / NVIDIA hosts encode in hardware; x264 is only the

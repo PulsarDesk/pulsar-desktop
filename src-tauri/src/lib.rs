@@ -33,6 +33,8 @@ mod screen_permission;
 mod dpi_watch;
 mod display_watch;
 mod drm_node;
+#[cfg(target_os = "linux")]
+mod dbus;
 #[cfg(not(windows))]
 mod scale_watch;
 mod clipboard_sync;
@@ -544,6 +546,8 @@ pub fn run() {
 		.plugin(tauri_plugin_process::init())
 		.plugin(tauri_plugin_updater::Builder::new().build())
 		.setup(|app| {
+			#[cfg(target_os = "linux")]
+			autostart::migrate();
 			use tauri::menu::{Menu, MenuItem};
 			use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 

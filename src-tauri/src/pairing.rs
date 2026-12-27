@@ -54,6 +54,11 @@ pub(crate) struct PairedDevice {
 	/// The host user blocked its control: its sessions may only watch, until allowed again.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub blocked: bool,
+	/// Linux Wayland: the portal's restore token of the monitor the host user shared with this
+	/// device, so its next connection shows that monitor without the dialog. Goes with the
+	/// pairing. Empty = the dialog asks.
+	#[serde(default, skip_serializing_if = "String::is_empty")]
+	pub screen: String,
 }
 
 /// The paired-devices list as stored in `<app_config_dir>/paired_devices.json`.
@@ -125,6 +130,9 @@ impl TrustStore {
 				d.name = clip(name);
 			}
 			d.id = clip(id);
+			if d.pq != pq {
+				d.screen.clear();
+			}
 			d.pq = pq;
 			return false;
 		}
@@ -151,6 +159,7 @@ impl TrustStore {
 			last_seen: 0,
 			pq,
 			blocked,
+			screen: String::new(),
 		});
 		true
 	}
@@ -168,7 +177,8 @@ impl TrustStore {
 	pub fn leave(&mut self, key: &[u8; 32]) -> bool {
 		let k = key_hex(key);
 		let Some(i) = self.devices.iter().position(|d| d.key == k) else { return false };
-		let d = self.devices.remove(i);
+		let mut d = self.devices.remove(i);
+		d.screen.clear();
 		if d.blocked {
 			self.left_blocked.push(d);
 		}
@@ -198,6 +208,32 @@ impl TrustStore {
 			d.blocked = on;
 		}
 		true
+	}
+
+	/// The remembered screen share of a device that is trusted right now.
+	#[cfg(any(target_os = "linux", test))]
+	pub fn screen(&self, key: &[u8; 32], pq: Option<&[u8; 32]>) -> Option<String> {
+		let k = key_hex(key);
+		let d = self.devices.iter().find(|d| d.key == k)?;
+		(self.is_trusted_pq(key, pq, true) && !d.screen.is_empty()).then(|| d.screen.clone())
+	}
+
+	/// Remember (or, with `None`, forget) the screen share of a device that is trusted right now.
+	/// Returns whether that changed anything.
+	#[cfg(any(target_os = "linux", test))]
+	pub fn set_screen(&mut self, key: &[u8; 32], pq: Option<&[u8; 32]>, token: Option<String>) -> bool {
+		if !self.is_trusted_pq(key, pq, true) {
+			return false;
+		}
+		let k = key_hex(key);
+		let token = token.unwrap_or_default();
+		match self.devices.iter_mut().find(|d| d.key == k) {
+			Some(d) if d.screen != token => {
+				d.screen = token;
+				true
+			}
+			_ => false,
+		}
 	}
 
 	/// Stamp a connection the pairing let in.
@@ -342,6 +378,25 @@ fn now_ms() -> u64 {
 pub(crate) fn is_paired(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>) -> bool {
 	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	TrustStore::load(&store_path(app)).is_trusted_pq(key, pq, true)
+}
+
+/// The Wayland screen share remembered for this paired client (`None` = the dialog asks).
+#[cfg(target_os = "linux")]
+pub(crate) fn screen(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>) -> Option<String> {
+	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	TrustStore::load(&store_path(app)).screen(key, pq)
+}
+
+/// Remember what the portal answered for this client, if it is (still) paired: a revoke while the
+/// dialog was open leaves nothing behind.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_screen(app: &AppHandle, key: &[u8; 32], pq: Option<&[u8; 32]>, token: Option<String>) {
+	let path = store_path(app);
+	let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let mut s = TrustStore::load(&path);
+	if s.set_screen(key, pq, token) {
+		s.save(&path);
+	}
 }
 
 /// Keys of clients that once proved the connect password or a 2FA code here (same format as
@@ -764,6 +819,65 @@ mod tests {
 
 	const A: [u8; 32] = [0xAB; 32];
 	const B: [u8; 32] = [0x01; 32];
+
+	#[test]
+	fn a_remembered_screen_belongs_to_one_trusted_device() {
+		let mut s = TrustStore::default();
+		// Not paired: nothing is kept.
+		assert!(!s.set_screen(&A, None, Some("t".into())));
+		s.add(&A, None, "pc", "1", 1);
+		s.add(&B, None, "tv", "2", 1);
+		assert_eq!(s.screen(&A, None), None);
+		assert!(s.set_screen(&A, None, Some("t1".into())));
+		assert!(!s.set_screen(&A, None, Some("t1".into())));
+		assert_eq!(s.screen(&A, None).as_deref(), Some("t1"));
+		assert_eq!(s.screen(&B, None), None);
+		// The person shared a window this time: the monitor is forgotten.
+		assert!(s.set_screen(&A, None, None));
+		assert_eq!(s.screen(&A, None), None);
+	}
+
+	#[test]
+	fn a_remembered_screen_goes_with_the_pairing() {
+		let (pq, other) = ([0x5A; 32], [0x77; 32]);
+		let mut s = TrustStore::default();
+		s.add(&A, Some(&pq), "pc", "1", 1);
+		assert!(s.set_screen(&A, Some(&pq), Some("t".into())));
+		// The key with another identity neither reads nor replaces it.
+		assert_eq!(s.screen(&A, Some(&other)), None);
+		assert_eq!(s.screen(&A, None), None);
+		assert!(!s.set_screen(&A, Some(&other), Some("x".into())));
+		// Pairing again keeps it for the same identity only.
+		s.add(&A, Some(&pq), "pc", "1", 2);
+		assert_eq!(s.screen(&A, Some(&pq)).as_deref(), Some("t"));
+		s.add(&A, Some(&other), "pc", "1", 3);
+		assert_eq!(s.screen(&A, Some(&other)), None);
+		// Removed by the host user.
+		s.set_screen(&A, Some(&other), Some("t".into()));
+		assert!(s.remove_hex(&key_hex(&A)));
+		s.add(&A, Some(&other), "pc", "1", 4);
+		assert_eq!(s.screen(&A, Some(&other)), None);
+		// Left by itself while blocked: only the block stays.
+		s.set_screen(&A, Some(&other), Some("t".into()));
+		s.set_blocked(&A, true);
+		assert!(s.leave(&A));
+		assert!(s.left_blocked[0].screen.is_empty());
+		s.add(&A, Some(&other), "pc", "1", 5);
+		assert_eq!(s.screen(&A, Some(&other)), None);
+	}
+
+	#[test]
+	fn a_remembered_screen_survives_a_restart_and_old_files_have_none() {
+		let path = tmp("screen");
+		let mut s = TrustStore::default();
+		s.add(&A, None, "pc", "1", 1);
+		s.save(&path);
+		assert!(!std::fs::read_to_string(&path).unwrap().contains("screen"));
+		assert_eq!(TrustStore::load(&path).screen(&A, None), None);
+		s.set_screen(&A, None, Some("t".into()));
+		s.save(&path);
+		assert_eq!(TrustStore::load(&path).screen(&A, None).as_deref(), Some("t"));
+	}
 
 	#[test]
 	fn a_bound_post_quantum_identity_must_match() {

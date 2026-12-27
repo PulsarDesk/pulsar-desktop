@@ -442,7 +442,7 @@ mod imp {
 	use std::sync::Mutex;
 	use std::time::Duration;
 
-	use zbus::blocking::Connection;
+	use crate::dbus::Connection;
 
 	/// The X server's screen-saver / DPMS timers are reset this often while held.
 	const X_POKE: Duration = Duration::from_secs(20);
@@ -475,7 +475,7 @@ mod imp {
 	/// An `Inhibit` call that answers with a cookie.
 	fn call_u32<B>(conn: &Connection, dest: &str, path: &str, iface: &str, args: &B) -> Option<u32>
 	where
-		B: serde::Serialize + zbus::zvariant::DynamicType,
+		B: serde::Serialize + zbus::wire::DynamicType,
 	{
 		conn.call_method(Some(dest), path, Some(iface), "Inhibit", args).ok()?.body().deserialize::<u32>().ok()
 	}
@@ -520,7 +520,7 @@ mod imp {
 			)
 			.ok()?
 			.body()
-			.deserialize::<zbus::zvariant::OwnedFd>()
+			.deserialize::<zbus::wire::OwnedFd>()
 			.ok()
 		});
 		let x11 = XScreenSaver::open();

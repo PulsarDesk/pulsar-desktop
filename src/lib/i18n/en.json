@@ -1027,7 +1027,7 @@
 	"approve.pairNote": "You can remove it any time in Settings → Security.",
 	"approve.pairAllow": "Pair",
 	"settings.paired": "Paired devices",
-	"settings.pairedDesc": "These devices connect without a password or approval (2FA code still asked if on).",
+	"settings.pairedDesc": "These devices connect without a password or approval (2FA code still asked if on). On Linux with Wayland, a monitor you once shared with a paired device is shared with it again without asking.",
 	"settings.pairedEmpty": "No paired devices.",
 	"settings.pairedRevoke": "Remove",
 	"settings.pairedRevokeTitle": "Remove pairing",

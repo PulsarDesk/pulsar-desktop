@@ -26,10 +26,10 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 
 # Linux: rtkit (org.freedesktop.RealtimeKit1) raises a thread's nice level for an unprivileged
-# user, the way PipeWire / PulseAudio get theirs. The same zbus 5 + features the app already uses
+# user, the way PipeWire / PulseAudio get theirs. The same zbus 6 + features the app already uses
 # (src-tauri/Cargo.toml), so the features unify and nothing new enters the lock file.
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+zbus = { version = "6.9", default-features = false, features = ["tokio-multithread"] }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -726,11 +726,10 @@ mod imp {
 	}
 
 	fn rtkit_call(req: Req) {
-		static CONN: OnceLock<Option<zbus::blocking::Connection>> = OnceLock::new();
+		static CONN: OnceLock<Option<zbus::Connection>> = OnceLock::new();
 		let conn = CONN.get_or_init(|| {
-			zbus::blocking::connection::Builder::system()
-				.and_then(|b| b.method_timeout(Duration::from_secs(2)).build())
-				.ok()
+			let b = zbus::connection::Builder::system().method_timeout(Duration::from_secs(2));
+			zbus::block_on(b.build()).ok()
 		});
 		let Some(conn) = conn else {
 			RTKIT_DEAD.store(true, Ordering::Relaxed);
@@ -740,15 +739,15 @@ mod imp {
 		const PATH: &str = "/org/freedesktop/RealtimeKit1";
 		let r = match req {
 			Req::Thread(tid, nice) => {
-				conn.call_method(Some(DEST), PATH, Some(DEST), "MakeThreadHighPriority", &(tid as u64, nice))
+				zbus::block_on(conn.call_method(Some(DEST), PATH, Some(DEST), "MakeThreadHighPriority", &(tid as u64, nice)))
 			}
-			Req::Child(pid, nice) => conn.call_method(
+			Req::Child(pid, nice) => zbus::block_on(conn.call_method(
 				Some(DEST),
 				PATH,
 				Some(DEST),
 				"MakeThreadHighPriorityWithPID",
 				&(pid as u64, pid as u64, nice),
-			),
+			)),
 		};
 		if let Err(zbus::Error::MethodError(name, _, _)) = &r {
 			if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"

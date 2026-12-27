@@ -1027,7 +1027,7 @@
 	"approve.pairNote": "随时可在“设置 → 安全”中移除。",
 	"approve.pairAllow": "配对",
 	"settings.paired": "已配对设备",
-	"settings.pairedDesc": "这些设备无需密码或确认即可连接。若开启了双重验证，仍需输入验证码。",
+	"settings.pairedDesc": "这些设备无需密码或确认即可连接。若开启了双重验证，仍需输入验证码。在使用 Wayland 的 Linux 上，您与已配对设备共享过一次的显示器会再次共享给它，不再询问。",
 	"settings.pairedEmpty": "暂无已配对设备。",
 	"settings.pairedRevoke": "移除",
 	"settings.pairedRevokeTitle": "移除配对",

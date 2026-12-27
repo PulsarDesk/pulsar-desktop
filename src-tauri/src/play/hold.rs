@@ -1031,7 +1031,8 @@ pub(super) async fn hold_session(
 								// later requests (reconnect, ABR, codec) ask for what is shown, and
 								// every picker (renderer overlay, webview menu) highlights it.
 								tracing::info!(display = d, requested = cur_display, "host streams another monitor");
-								if d != cur_display {
+								let followed = d != cur_display;
+								if followed {
 									cur_display = d;
 									cur_window = None;
 									// The ABR ladder's native size follows the monitor really
@@ -1057,6 +1058,11 @@ pub(super) async fn hold_session(
 									}
 								}
 								let _ = app_ev.emit("host-display-streamed", (id, d));
+								// Tell the host we followed, so that picking the first monitor again
+								// is a new request there (it absorbs this one, nothing restarts).
+								if followed && request_stream(&mut sess, &make_req!()).await.is_err() {
+									break;
+								}
 							}
 							DataMsg::HostPointer { active, x, y } => {
 								// The person at the host is on their own mouse (remote mode): the

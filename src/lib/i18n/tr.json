@@ -1027,7 +1027,7 @@
 	"approve.pairNote": "İstediğin zaman Ayarlar → Güvenlik'ten kaldırabilirsin.",
 	"approve.pairAllow": "Eşleştir",
 	"settings.paired": "Eşleşmiş cihazlar",
-	"settings.pairedDesc": "Bu cihazlar şifre ve onay olmadan bağlanır (2FA açıksa kod istenir).",
+	"settings.pairedDesc": "Bu cihazlar şifre ve onay olmadan bağlanır (2FA açıksa kod istenir). Wayland kullanan Linux'ta, eşleşmiş bir cihazla bir kez paylaştığın monitör onunla sorulmadan yeniden paylaşılır.",
 	"settings.pairedEmpty": "Eşleşmiş cihaz yok.",
 	"settings.pairedRevoke": "Kaldır",
 	"settings.pairedRevokeTitle": "Eşleşmeyi kaldır",

@@ -2544,6 +2544,8 @@ pub(super) fn make_on_stream(
 	// Wayland: the request the portal picker was last answered for + the monitor it streams
 	// (per session, beside `restore_token`).
 	#[cfg(target_os = "linux")] wayland_pick: Arc<Mutex<crate::process::WaylandPick>>,
+	// The client's identity: while it is paired, its Wayland screen share is remembered.
+	#[cfg(target_os = "linux")] device: Option<crate::twofa::DeviceKey>,
 	#[cfg(target_os = "linux")] cap_slot: Arc<Mutex<Option<pulsar_core::capture::WaylandCapture>>>,
 	#[cfg(target_os = "linux")] libav_slot: Arc<Mutex<Option<super::libav::LibavHost>>>,
 	#[cfg(target_os = "linux")] cap_gen: Arc<std::sync::atomic::AtomicU64>,
@@ -2781,9 +2783,14 @@ pub(super) fn make_on_stream(
 		// renegotiates its size on a mode change itself (not verified on hardware).
 		#[cfg(target_os = "linux")]
 		if (pulsar_core::capture::is_wayland() && !super::mock_capture()) {
+			let followed = crate::process::wayland_followed(req.display_idx, &mut wayland_pick.lock().unwrap());
 			let slot = cap_slot.lock().unwrap();
 			if let (Some(cap), Some(prev)) = (slot.as_ref().filter(|_| !forced), last_wl_req.as_ref()) {
 				let mut probe = prev.clone();
+				// It moved to the monitor that streams already.
+				if followed {
+					probe.display_idx = req.display_idx;
+				}
 				probe.bitrate_kbps = req.bitrate_kbps;
 				probe.loss_recovery = req.loss_recovery;
 				if probe == req {
@@ -3313,8 +3320,11 @@ pub(super) fn make_on_stream(
 				*wl_window_token.lock().unwrap() = None;
 				pulsar_core::capture::Source::Screen
 			};
+			// A paired device's monitor share outlives the session (`pairing::set_screen`): its
+			// next connection starts without the dialog. Never a window, never another client.
+			let trusted = device.filter(|(k, pq)| !wl_window && crate::pairing::is_paired(&app_h, k, pq.as_ref()));
 			// The token of the kind being opened (both live for this session only; a new
-			// connection opens the dialog again).
+			// connection opens the dialog again, a paired device's excepted).
 			let token_slot = if wl_window { wl_window_token.clone() } else { restore_token.clone() };
 			// Screen casts: the portal can't be told which monitor to share: its restore token
 			// silently brings the last pick back. When the client asks for a different monitor
@@ -3335,9 +3345,19 @@ pub(super) fn make_on_stream(
 					);
 					None
 				} else {
-					token_slot.lock().unwrap().clone()
+					let own = token_slot.lock().unwrap().clone();
+					own.or_else(|| trusted.and_then(|(k, pq)| crate::pairing::screen(&app_h, &k, pq.as_ref())))
 				}
 			};
+			// A new dialog, or the share remembered for this pairing. One the host user gave before
+			// the device paired (again) stays one for this session: the next connection asks once.
+			let trusted = trusted
+				.filter(|(k, pq)| token.is_none() || crate::pairing::screen(&app_h, k, pq.as_ref()) == token);
+			let remember = trusted.map(|(k, pq)| {
+				let app = app_h.clone();
+				Box::new(move |token| crate::pairing::set_screen(&app, &k, pq.as_ref(), token))
+					as pulsar_core::capture::RememberFn
+			});
 			// No token = the picker dialog shows: its answer belongs to THIS request.
 			let picker_shown = token.is_none();
 			let requested_idx = req.display_idx;
@@ -3410,24 +3430,39 @@ pub(super) fn make_on_stream(
 				// cleanup and the abort guard bump cap_gen), drop the start future
 				// instead of leaving the dialog up — capture.rs's SessionCloseGuard
 				// then closes the portal session and dismisses the picker.
+				// Restoring a share takes its permission out of the portal and puts it back when
+				// the cast starts: one at a time (a wait that a dialog cannot hold up for long),
+				// and given a moment to finish when superseded, or the next start has to ask.
+				let restoring = token.is_some();
+				let mut superseded: Option<std::time::Instant> = None;
 				let started = {
-					let start_fut = pulsar_core::capture::start_full_with_au(
-						&ip,
-						port,
-						&fragment,
-						token,
-						system_gst,
-						source,
-						frames,
-						on_au,
-					);
+					let start_fut = async {
+						static RESTORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+						let _one = if restoring {
+							tokio::time::timeout(std::time::Duration::from_secs(3), RESTORE.lock()).await.ok()
+						} else {
+							None
+						};
+						// Superseded (or the device revoked) while waiting: leave the share alone.
+						if cap_gen.load(Ordering::SeqCst) != gen {
+							return None;
+						}
+						let res = pulsar_core::capture::start_remembered(
+							&ip, port, &fragment, token, system_gst, source, frames, on_au, remember,
+						)
+						.await;
+						Some(res)
+					};
 					tokio::pin!(start_fut);
 					loop {
 						tokio::select! {
-							res = &mut start_fut => break Some(res),
+							res = &mut start_fut => break res,
 							_ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
 								if cap_gen.load(Ordering::SeqCst) != gen {
-									break None;
+									let since = *superseded.get_or_insert_with(std::time::Instant::now);
+									if !restoring || since.elapsed() >= std::time::Duration::from_secs(2) {
+										break None;
+									}
 								}
 							}
 						}
@@ -3436,9 +3471,13 @@ pub(super) fn make_on_stream(
 				let Some(start_res) = started else { return };
 				match start_res {
 					Ok((cap, new_token)) => {
-						if let Some(t) = new_token {
-							*restore_token.lock().unwrap() = Some(t);
+						// Superseded while it finished: the newer start's pick and token count.
+						if cap_gen.load(Ordering::SeqCst) != gen {
+							cap.stop().await;
+							return;
 						}
+						// None = the portal kept nothing, and the token used here is spent.
+						*restore_token.lock().unwrap() = new_token;
 						// Which monitor the portal pick actually streams (its geometry in the
 						// output layout), for the next re-stream's repick decision. Screen casts
 						// only: a window cast has no monitor (and its own token).
@@ -3554,6 +3593,10 @@ pub(super) fn make_on_stream(
 						// LOG it (not just the UI event): a headless/CLI host has no webview for the
 						// toast, so a Wayland capture failure (portal/pipewire/gst) was otherwise invisible.
 						tracing::error!(err = %e, "wayland capture::start failed");
+						// Superseded while it finished: the newer start (or the end of the session) counts.
+						if cap_gen.load(Ordering::SeqCst) != gen {
+							return;
+						}
 						// The AV1 encoder itself failed (not the portal, which was never asked or
 						// was dismissed).
 						let encoder_failed = e.downcast_ref::<pulsar_core::capture::StartError>().is_some();

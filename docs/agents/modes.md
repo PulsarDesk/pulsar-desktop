@@ -735,7 +735,7 @@ pointer input back for 1.2 s), the client marks the host's pointer and shows its
 
 `src-tauri/src/autostart.rs`: Windows = a logon task "Pulsar autostart (<user>)" at highest
 privileges when Pulsar is elevated (a Run-key start would ask UAC at every sign-in), else the
-HKCU Run key; Linux = `~/.config/autostart/pulsar.desktop`; macOS =
+HKCU Run key; Linux = `~/.config/autostart/Pulsar.desktop`; macOS =
 `~/Library/LaunchAgents/com.pulsardesk.pulsar.plist`. "In the background" adds `--background`:
 no splash, the window stays hidden (tray) — shown anyway when there is no tray (`splash.rs`
 `stay_hidden` / `show_hidden_background`).
