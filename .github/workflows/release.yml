@@ -593,11 +593,11 @@ jobs:
           done < <(find artifacts -type f)
           echo "visible:"; printf '  %s\n' "${visible[@]}"
           echo "updater-only:"; printf '  %s\n' "${hidden[@]}"
-          gh release upload "${{ steps.semrel.outputs.new_release_git_tag }}" "${visible[@]}" --clobber
+          bash scripts/release-upload.sh "${{ steps.semrel.outputs.new_release_git_tag }}" "${visible[@]}"
           gh release view "$CTAG" >/dev/null 2>&1 || \
             gh release create "$CTAG" --prerelease --title "Auto-update channel: $CTAG" \
               --notes "Holds the rolling auto-update manifest and its update bundles. Do not delete."
-          if [ ${#hidden[@]} -gt 0 ]; then gh release upload "$CTAG" "${hidden[@]}" --clobber; fi
+          if [ ${#hidden[@]} -gt 0 ]; then bash scripts/release-upload.sh "$CTAG" "${hidden[@]}"; fi
 
       - name: Publish update manifest to the channel release
         if: steps.semrel.outputs.new_release_published == 'true'
@@ -620,7 +620,7 @@ jobs:
           cat "$CH"
           # Fixed-tag channel release holds the rolling manifest (stable URL: the app's
           # updater endpoint points here) and the current updater-only bundles.
-          gh release upload "$CTAG" "$CH" --clobber
+          bash scripts/release-upload.sh "$CTAG" "$CH"
           # Drop the previous version's updater-only bundles (the manifest no longer names
           # them). Version-less names (Pulsar_<arch>.app.tar.gz) were just overwritten.
           V="${{ steps.semrel.outputs.new_release_version }}"
@@ -639,5 +639,5 @@ jobs:
               "${NOTES:-Pulsar ${{ steps.semrel.outputs.new_release_version }}}" \
               opi5
             cat latest-opi5.json
-            gh release upload "$CTAG" latest-opi5.json --clobber
+            bash scripts/release-upload.sh "$CTAG" latest-opi5.json
           fi
