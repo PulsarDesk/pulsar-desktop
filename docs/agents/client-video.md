@@ -564,6 +564,11 @@ memory}`) — the mobile client runs the same code; hold.rs feeds `RepairTracker
   renderer no longer declares "stream stopped" itself — hold.rs sends `stopped 1|0` after 5 s
   without video while control lives (`video_stopped`). The renderer shows a "recovering" pill
   while the depacketizer waits for a keyframe/RFI (`win/mod.rs`, `stream/rtp.rs` `WAITING`).
+  Under it, whose side the trouble is on (`src-tauri/src/link_cause.rs`): while packets are lost for
+  good or the round trip is far over the usual, the app pings its own router twice a second and sends
+  `linkcause wifi24|wifi|wired|beyond|none`. Two slow or lost pings of the last ten blame the own link
+  until 10 s pass without trouble; six good ones say "beyond"; a router that never answers says nothing.
+  Only the viewer's side is measured: "beyond" is the internet or the host.
 - **ABR inputs**: `Sample.recv_bytes`/`window_ms` = first-copy video payload per window
   (goodput). Soft pins: the first request asks for `ctl.point()`, not the pick; a shortfall
   toast ("the link can't carry your pick") at most once per 30 s (`shortfall_due`).

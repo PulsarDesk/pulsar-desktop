@@ -597,6 +597,8 @@ fn stdin_control() {
 			if let Ok(us) = rest.trim().parse::<u64>() {
 				crate::stream::rtp::set_max_delay_us(us);
 			}
+		} else if let Some(rest) = l.strip_prefix("linkcause ") {
+			crate::overlay::set_link_cause(rest.trim());
 		} else if let Some(rest) = l.strip_prefix("rtt ") {
 			// Keepalive RTT from the app — overrides the latency tile (linux.rs parity), sizes
 			// the reorder buffer's early give-up on an unrepairable hole, and proves the

@@ -1102,11 +1102,33 @@ pub fn draw_switching(ctx: &egui::Context) {
 		});
 }
 
+/// Whose side the connection trouble is on, as the app found out (stdin `linkcause`): an index into
+/// [`LINK_CAUSES`], 0 = not known.
+static LINK_CAUSE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The app's word (link_cause.rs) and the text for it.
+const LINK_CAUSES: [(&str, &str); 5] = [
+	("none", ""),
+	("wifi24", "causeWifi24"),
+	("wifi", "causeWifi"),
+	("wired", "causeWired"),
+	("beyond", "causeBeyond"),
+];
+
+pub fn set_link_cause(word: &str) {
+	let i = LINK_CAUSES.iter().position(|(w, _)| *w == word).unwrap_or(0);
+	LINK_CAUSE.store(i, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Non-blocking "recovering connection" pill (spinner + label, top centre) drawn over the
 /// frozen last frame while the session is alive but no decodable frame arrives — a keyframe /
 /// RFI recovery wait on a lossy link. Unlike [`draw_stalled`] it covers nothing important and
 /// takes no input: the picture resumes under it on its own.
 pub fn draw_recovering(ctx: &egui::Context) {
+	let cause = LINK_CAUSES[LINK_CAUSE.load(std::sync::atomic::Ordering::Relaxed)].1;
+	recovering_pill(ctx, if cause.is_empty() { "" } else { t(cause) });
+}
+
+fn recovering_pill(ctx: &egui::Context, cause: &str) {
 	egui::Area::new(egui::Id::unique("recovering"))
 		// Background layer: over the video but UNDER the open menu.
 		.order(egui::Order::Background)
@@ -1128,6 +1150,9 @@ pub fn draw_recovering(ctx: &egui::Context) {
 								.color(egui::Color32::WHITE),
 						);
 					});
+					if !cause.is_empty() {
+						ui.label(egui::RichText::new(cause).size(12.0).color(egui::Color32::from_gray(200)));
+					}
 				});
 		});
 	// The spinner animates only while egui is asked to repaint.
@@ -5432,5 +5457,74 @@ mod audio_device_tests {
 		assert_eq!(parse_call_line("callstate out 1 x").unwrap().phase, CallPhase::Out);
 		assert!(parse_call_line("chat in hi").is_none());
 		assert!(parse_call_line("callstates in 1").is_none());
+	}
+
+	/// The longest advice stays inside the window: on one line in a normal one, wrapped in a small one.
+	#[test]
+	fn the_recovering_notice_fits_the_window() {
+		for (w, h, one_line) in [(1280.0, 720.0, true), (320.0, 240.0, false)] {
+			let ctx = egui::Context::default();
+			let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+			let mut found = Vec::new();
+			for _ in 0..3 {
+				let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+				let mut full = ctx.run_ui(input, |ui| recovering_pill(ui.ctx(), t("causeBeyond")));
+				full.textures_delta.clear();
+				found.clear();
+				for s in &full.shapes {
+					collect(&s.shape, &mut found);
+				}
+			}
+			assert_eq!(found.len(), 2, "{w}x{h}");
+			for (rect, rows) in &found {
+				assert!(screen.contains_rect(*rect), "{w}x{h}: {rect:?}");
+				assert!(!one_line || *rows == 1, "{w}x{h}: {rows} lines");
+			}
+		}
+		fn collect(shape: &egui::Shape, out: &mut Vec<(egui::Rect, usize)>) {
+			match shape {
+				egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.rows.len())),
+				egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+				_ => {}
+			}
+		}
+	}
+
+	/// The notice names the side at fault once the app found it, and drops it again.
+	#[test]
+	fn the_recovering_notice_says_whose_side_it_is() {
+		fn text(shape: &egui::Shape, out: &mut String) {
+			match shape {
+				egui::Shape::Text(t) => out.push_str(t.galley.text()),
+				egui::Shape::Vec(v) => v.iter().for_each(|s| text(s, out)),
+				_ => {}
+			}
+		}
+		let shown = || {
+			let ctx = egui::Context::default();
+			let mut out = String::new();
+			// The first pass only measures the area.
+			for _ in 0..2 {
+				let mut full = ctx.run_ui(egui::RawInput::default(), |ui| draw_recovering(ui.ctx()));
+				// No painter here: discard the font-atlas upload.
+				full.textures_delta.clear();
+				out.clear();
+				full.shapes.iter().for_each(|s| text(&s.shape, &mut out));
+			}
+			out
+		};
+		for (word, key) in LINK_CAUSES {
+			set_link_cause(word);
+			let s = shown();
+			assert!(s.contains(t("recovering")), "{word}: {s}");
+			if key.is_empty() {
+				assert_eq!(s, t("recovering"), "{word}");
+			} else {
+				assert_ne!(t(key), key, "{key} has no text");
+				assert!(s.contains(t(key)), "{word}: {s}");
+			}
+		}
+		set_link_cause("something new");
+		assert!(!shown().contains(t("causeBeyond")));
 	}
 }

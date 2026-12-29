@@ -82,6 +82,7 @@ mod pad_model;
 mod ringtone;
 mod sys_battery;
 mod relay_stats;
+mod link_cause;
 mod net_detail;
 mod qs_system;
 mod sys_power;

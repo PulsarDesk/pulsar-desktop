@@ -42,6 +42,13 @@ pub(crate) struct NetDetail {
 	wifi: Option<WifiInfo>,
 }
 
+impl NetDetail {
+	/// On Wi-Fi, and the band ("2.4", "5", "6") when it is known.
+	pub(crate) fn wifi_band(&self) -> (bool, Option<&str>) {
+		(matches!(self.kind, NetLink::Wifi), self.wifi.as_ref().and_then(|w| w.band.as_deref()))
+	}
+}
+
 /// The last route seen, for the pings (re-read with each `network_detail`).
 static GATEWAY: Mutex<Option<std::net::Ipv4Addr>> = Mutex::new(None);
 

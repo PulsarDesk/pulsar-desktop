@@ -397,6 +397,17 @@ pub(super) async fn hold_session(
 	// captured endpoint — see play.rs). Preserved across every re-request; the user can flip it
 	// mid-session from the overlay (sets cur_mute below).
 	let mut cur_mute = game_mode;
+	// Tells the renderer whose side the trouble is on, for its "recovering connection" notice.
+	let link_cause = {
+		let render_stdin = render_stdin.clone();
+		crate::link_cause::LinkCause::start(move |cause| {
+			use std::io::Write as _;
+			if let Some(si) = render_stdin.lock().unwrap().as_mut() {
+				let _ = writeln!(si, "linkcause {cause}");
+				let _ = si.flush();
+			}
+		})
+	};
 	// Host monitor index (0 = primary). Seeded from the INITIAL request — a same-host
 	// second pane starts on a FREE monitor (not 0) — and changed live by the session menu's
 	// monitor picker (Restream::Display); preserved across every re-request below.
@@ -830,6 +841,7 @@ pub(super) async fn hold_session(
 								let keyframe_free =
 									cur_recovery == LossRecovery::IntraRefresh || rfi_reach(host_rfi, &cur_codec);
 								let rtt_med = repair_st.rtt().median(rtt as f32);
+								link_cause.rtt(rtt as f32, rtt_med as f32);
 								// The first pongs carry session setup (seen 850-1000 ms on a 28 ms
 								// path, 2026-12-19): deciding on them latched the fast drop on — NACK
 								// off for the whole session (the hysteresis never let a 28 ms median
@@ -1224,6 +1236,7 @@ pub(super) async fn hold_session(
 				// The renderer fell back to waiting for a keyframe (a gap its reorder window could
 				// not wait out, or a resync) while this loop may count the loss as repaired: ask now.
 				if host_nack && crate::render_stats::RENDER_WANTS_IDR.swap(false, std::sync::atomic::Ordering::Relaxed) {
+					link_cause.trouble();
 					if kf_pacer.try_request(std::time::Instant::now(), std::time::Duration::ZERO, repair_st.rtt().ema()) {
 						let _ = send_data(&sess, &DataMsg::MediaNack(vec![0])).await;
 						tracing::info!("renderer lost its reference picture → keyframe request");
@@ -1267,6 +1280,7 @@ pub(super) async fn hold_session(
 						}
 						// Sent on every sweep that writes a packet off: the renderer arms one hold per
 						// loss episode and treats the rest as that episode going on.
+						link_cause.trouble();
 						let hold = loss_hold_ms(cur_recovery, rfi && !ir);
 						if let Some(ms) = hold {
 							use std::io::Write as _;

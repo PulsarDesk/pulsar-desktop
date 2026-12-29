@@ -572,6 +572,7 @@ pub fn run() {
 				// The host pointer is hidden / left the screen — stop drawing the side cursor.
 				Some("cursorhide") => *CURSOR_POS.lock().unwrap() = None,
 				// Network RTT from the keepalive ping/pong (ms, the "Gecikme" tile).
+				Some("linkcause") => crate::overlay::set_link_cause(it.next().unwrap_or("")),
 				Some("rtt") => {
 					if let Some(ms) = it.next().and_then(|v| v.parse::<f32>().ok()) {
 						RTT_DMS.store((ms * 10.0) as u32, Ordering::Relaxed);
